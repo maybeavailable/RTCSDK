@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <mutex>
 #include <sstream>
 
@@ -183,57 +184,113 @@ bool SrtpSessionPair::SetupKeys(
   return true;
 }
 
-bool SrtpSessionPair::ProtectRtp(std::vector<uint8_t>* packet_buf) {
-  if (!IsActive() || packet_buf == nullptr || packet_buf->size() < 12) {
+namespace {
+
+size_t ProtectionTrailerSize(SrtpPacketType type) {
+  // SRTCP also appends a 32-bit index.
+  return type == SrtpPacketType::kRtcp ? SRTP_MAX_TRAILER_LEN + 4
+                                       : SRTP_MAX_TRAILER_LEN;
+}
+
+bool ValidSrtpSize(SrtpPacketType type, size_t size, size_t trailer_size) {
+  const size_t header_size = type == SrtpPacketType::kRtcp ? 8 : 12;
+  constexpr size_t kMaxLength = std::numeric_limits<int>::max();
+  return size >= header_size && size <= kMaxLength - trailer_size;
+}
+
+// Own the writable storage until ICE or the receive observer returns.
+class SrtpPacketStorage {
+ public:
+  SrtpPacketStorage(PacketSlabPool& pool, size_t capacity) {
+    if (capacity <= kMaxSlabPacketCapacity - kDefaultSlabHeadroomBytes) {
+      slab_ = pool.Acquire();
+      bytes_ = MakeArrayView(slab_->MutableData(), slab_->Tailroom());
+    } else {
+      oversized_.resize(capacity);
+      bytes_ = oversized_;
+    }
+  }
+
+  ArrayView<uint8_t> bytes() const { return bytes_; }
+
+ private:
+  PacketSlabPool::PacketPtr slab_;
+  std::vector<uint8_t> oversized_;
+  ArrayView<uint8_t> bytes_;
+};
+
+bool ProtectVector(SrtpSessionPair& session, SrtpPacketType type,
+                   std::vector<uint8_t>* packet) {
+  const size_t trailer = ProtectionTrailerSize(type);
+  if (!session.IsActive() || !packet ||
+      !ValidSrtpSize(type, packet->size(), trailer)) {
     return false;
   }
-  int len = static_cast<int>(packet_buf->size());
-  packet_buf->resize(packet_buf->size() + SRTP_MAX_TRAILER_LEN);
-  if (srtp_protect(send_ctx_, packet_buf->data(), &len) != srtp_err_status_ok) {
+  const size_t plaintext_size = packet->size();
+  packet->resize(plaintext_size + trailer);
+  const size_t size = session.Protect(type, *packet, plaintext_size);
+  if (size == 0) {
     return false;
   }
-  packet_buf->resize(static_cast<size_t>(len));
+  packet->resize(size);
   return true;
+}
+
+bool UnprotectVector(SrtpSessionPair& session, SrtpPacketType type,
+                     std::vector<uint8_t>* packet) {
+  if (!packet) {
+    return false;
+  }
+  const size_t size = session.Unprotect(type, *packet);
+  if (size == 0) {
+    return false;
+  }
+  packet->resize(size);
+  return true;
+}
+
+}  // namespace
+
+size_t SrtpSessionPair::Protect(SrtpPacketType type, ArrayView<uint8_t> storage,
+                                size_t plaintext_size) {
+  const size_t trailer = ProtectionTrailerSize(type);
+  if (!IsActive() || !ValidSrtpSize(type, plaintext_size, trailer) ||
+      storage.size() < plaintext_size + trailer) {
+    return 0;
+  }
+  int len = static_cast<int>(plaintext_size);
+  const auto status = type == SrtpPacketType::kRtcp
+                          ? srtp_protect_rtcp(send_ctx_, storage.data(), &len)
+                          : srtp_protect(send_ctx_, storage.data(), &len);
+  return status == srtp_err_status_ok ? static_cast<size_t>(len) : 0;
+}
+
+size_t SrtpSessionPair::Unprotect(SrtpPacketType type,
+                                  ArrayView<uint8_t> packet) {
+  if (!IsActive() || !ValidSrtpSize(type, packet.size(), 0)) {
+    return 0;
+  }
+  int len = static_cast<int>(packet.size());
+  const auto status = type == SrtpPacketType::kRtcp
+                          ? srtp_unprotect_rtcp(recv_ctx_, packet.data(), &len)
+                          : srtp_unprotect(recv_ctx_, packet.data(), &len);
+  return status == srtp_err_status_ok ? static_cast<size_t>(len) : 0;
+}
+
+bool SrtpSessionPair::ProtectRtp(std::vector<uint8_t>* packet_buf) {
+  return ProtectVector(*this, SrtpPacketType::kRtp, packet_buf);
 }
 
 bool SrtpSessionPair::ProtectRtcp(std::vector<uint8_t>* packet_buf) {
-  if (!IsActive() || packet_buf == nullptr || packet_buf->size() < 8) {
-    return false;
-  }
-  int len = static_cast<int>(packet_buf->size());
-  packet_buf->resize(packet_buf->size() + SRTP_MAX_TRAILER_LEN + 4);
-  if (srtp_protect_rtcp(send_ctx_, packet_buf->data(), &len) !=
-      srtp_err_status_ok) {
-    return false;
-  }
-  packet_buf->resize(static_cast<size_t>(len));
-  return true;
+  return ProtectVector(*this, SrtpPacketType::kRtcp, packet_buf);
 }
 
 bool SrtpSessionPair::UnprotectRtp(std::vector<uint8_t>* packet_buf) {
-  if (!IsActive() || packet_buf == nullptr || packet_buf->size() < 12) {
-    return false;
-  }
-  int len = static_cast<int>(packet_buf->size());
-  if (srtp_unprotect(recv_ctx_, packet_buf->data(), &len) !=
-      srtp_err_status_ok) {
-    return false;
-  }
-  packet_buf->resize(static_cast<size_t>(len));
-  return true;
+  return UnprotectVector(*this, SrtpPacketType::kRtp, packet_buf);
 }
 
 bool SrtpSessionPair::UnprotectRtcp(std::vector<uint8_t>* packet_buf) {
-  if (!IsActive() || packet_buf == nullptr || packet_buf->size() < 8) {
-    return false;
-  }
-  int len = static_cast<int>(packet_buf->size());
-  if (srtp_unprotect_rtcp(recv_ctx_, packet_buf->data(), &len) !=
-      srtp_err_status_ok) {
-    return false;
-  }
-  packet_buf->resize(static_cast<size_t>(len));
-  return true;
+  return UnprotectVector(*this, SrtpPacketType::kRtcp, packet_buf);
 }
 
 // ======================= DtlsSrtpTransport DTLS-SRTP 安全传输层 =======================
@@ -721,39 +778,36 @@ void DtlsSrtpTransport::OnIcePacketReceived(ArrayView<const uint8_t> packet,
     return;
   }
 
-  if ((packet[0] & 0xC0) == 0x80 && srtp_.IsActive()) {
-    if (IsRtcpPacketWire(packet)) {
-      if (packet.size() < 8) {
-        return;
-      }
-      const uint32_t rtcp_ssrc = ReadBigEndian32(packet.data() + 4);
-      if (inbound_ssrcs_.find(rtcp_ssrc) == inbound_ssrcs_.end() &&
-          inbound_ssrcs_.size() >= kMaxInboundSsrcs) {
-        return;
-      }
-      std::vector<uint8_t> buf(packet.begin(), packet.end());
-      if (srtp_.UnprotectRtcp(&buf)) {
-        inbound_ssrcs_.insert(rtcp_ssrc);
-        if (observer_ != nullptr) {
-          observer_->OnDecryptedRtcpPacket(buf, receive_time);
-        }
-      }
+  if ((packet[0] & 0xC0) != 0x80 || !srtp_.IsActive()) {
+    return;
+  }
+  const bool rtcp = IsRtcpPacketWire(packet);
+  const auto type = rtcp ? SrtpPacketType::kRtcp : SrtpPacketType::kRtp;
+  if (!ValidSrtpSize(type, packet.size(), 0)) {
+    return;
+  }
+  const uint32_t ssrc = ReadBigEndian32(packet.data() + (rtcp ? 4 : 8));
+  if (inbound_ssrcs_.find(ssrc) == inbound_ssrcs_.end() &&
+      inbound_ssrcs_.size() >= kMaxInboundSsrcs) {
+    return;
+  }
+
+  SrtpPacketStorage storage(*packet_pool_, packet.size());
+  auto wire = storage.bytes().subview(0, packet.size());
+  std::memcpy(wire.data(), packet.data(), wire.size());
+  const size_t size = srtp_.Unprotect(type, wire);
+  if (size == 0) {
+    return;
+  }
+  inbound_ssrcs_.insert(ssrc);
+  if (observer_ != nullptr) {
+    const auto plaintext = wire.subview(0, size);
+    if (rtcp) {
+      observer_->OnDecryptedRtcpPacket(plaintext, receive_time);
     } else {
-      if (packet.size() < 12) {
-        return;
-      }
-      const uint32_t rtp_ssrc = ReadBigEndian32(packet.data() + 8);
-      if (inbound_ssrcs_.find(rtp_ssrc) == inbound_ssrcs_.end() &&
-          inbound_ssrcs_.size() >= kMaxInboundSsrcs) {
-        return;
-      }
-      std::vector<uint8_t> buf(packet.begin(), packet.end());
-      if (srtp_.UnprotectRtp(&buf)) {
-        inbound_ssrcs_.insert(rtp_ssrc);
-        RtpPacket pkt;
-        if (pkt.Parse(buf, rtp_ext_map_) && observer_ != nullptr) {
-          observer_->OnDecryptedRtpPacket(pkt, receive_time);
-        }
+      RtpPacket pkt;
+      if (pkt.Parse(plaintext, rtp_ext_map_)) {
+        observer_->OnDecryptedRtpPacket(pkt, receive_time);
       }
     }
   }
@@ -761,26 +815,33 @@ void DtlsSrtpTransport::OnIcePacketReceived(ArrayView<const uint8_t> packet,
 
 bool DtlsSrtpTransport::SendRtpPacket(const RtpPacket& packet) {
   RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!srtp_.IsActive()) {
+  constexpr auto type = SrtpPacketType::kRtp;
+  const size_t trailer = ProtectionTrailerSize(type);
+  const size_t size = packet.SerializedSize();
+  if (!srtp_.IsActive() || !ValidSrtpSize(type, size, trailer)) {
     return false;
   }
-  std::vector<uint8_t> wire = packet.Serialize();
-  if (!srtp_.ProtectRtp(&wire)) {
-    return false;
-  }
-  return ice_channel_->SendPacket(wire) > 0;
+  SrtpPacketStorage storage(*packet_pool_, size + trailer);
+  const auto wire = storage.bytes();
+  const size_t written = packet.SerializeTo(wire.data(), size);
+  const size_t protected_size = srtp_.Protect(type, wire, written);
+  return protected_size > 0 &&
+         ice_channel_->SendPacket(wire.subview(0, protected_size)) > 0;
 }
 
 bool DtlsSrtpTransport::SendRtcpPacket(ArrayView<const uint8_t> compound_rtcp) {
   RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!srtp_.IsActive() || compound_rtcp.empty()) {
+  constexpr auto type = SrtpPacketType::kRtcp;
+  const size_t trailer = ProtectionTrailerSize(type);
+  if (!srtp_.IsActive() || !ValidSrtpSize(type, compound_rtcp.size(), trailer)) {
     return false;
   }
-  std::vector<uint8_t> wire(compound_rtcp.begin(), compound_rtcp.end());
-  if (!srtp_.ProtectRtcp(&wire)) {
-    return false;
-  }
-  return ice_channel_->SendPacket(wire) > 0;
+  SrtpPacketStorage storage(*packet_pool_, compound_rtcp.size() + trailer);
+  const auto wire = storage.bytes();
+  std::memcpy(wire.data(), compound_rtcp.data(), compound_rtcp.size());
+  const size_t protected_size = srtp_.Protect(type, wire, compound_rtcp.size());
+  return protected_size > 0 &&
+         ice_channel_->SendPacket(wire.subview(0, protected_size)) > 0;
 }
 
 bool DtlsSrtpTransport::SendDtlsApplicationData(

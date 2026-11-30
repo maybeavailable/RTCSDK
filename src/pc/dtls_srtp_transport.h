@@ -25,6 +25,7 @@
 #include "api/video_types.h"
 #include "modules/rtp_rtcp/rtp_packet.h"
 #include "p2p/stun_turn_ice.h"
+#include "rtc_base/packet_slab_pool.h"
 
 namespace rtc {
 
@@ -57,6 +58,8 @@ enum class SrtpCipherProfile {
   kAeadAes128Gcm = 2,
 };
 
+enum class SrtpPacketType { kRtp, kRtcp };
+
 class SrtpSessionPair {
  public:
   SrtpSessionPair();
@@ -71,6 +74,11 @@ class SrtpSessionPair {
   void Reset();
 
   bool IsActive() const { return active_.load(std::memory_order_acquire); }
+
+  // Return the resulting byte count, or zero on failure.
+  size_t Protect(SrtpPacketType type, ArrayView<uint8_t> storage,
+                 size_t plaintext_size);
+  size_t Unprotect(SrtpPacketType type, ArrayView<uint8_t> packet);
 
   bool ProtectRtp(std::vector<uint8_t>* packet_buf);
   bool ProtectRtcp(std::vector<uint8_t>* packet_buf);
@@ -173,6 +181,9 @@ class DtlsSrtpTransport final : public IceTransportObserver {
   std::vector<uint8_t> dtls_app_rx_buf_;
   std::set<uint32_t> inbound_ssrcs_;
 
+  // ICE sends and observer callbacks consume their packet on the network queue.
+  // A few slots also allow synchronous sends from inside receive callbacks.
+  const std::shared_ptr<PacketSlabPool> packet_pool_ = PacketSlabPool::Create(4);
   SrtpSessionPair srtp_;
   RtpHeaderExtensionMap rtp_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
   ScopedTaskSafety safety_;

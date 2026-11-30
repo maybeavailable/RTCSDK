@@ -419,6 +419,42 @@ TEST(TransportCryptoTest, StunIntegrityAndLibsrtpGcmRoundTrip) {
   EXPECT_EQ(cipher_buf, plain_orig);
 }
 
+TEST(TransportCryptoTest, InPlaceSrtpAndSrtcpAtSlabCapacity) {
+  auto pool = PacketSlabPool::Create(1);
+  SrtpSessionPair sender;
+  SrtpSessionPair receiver;
+  const std::vector<uint8_t> key(28, 0x42);
+  ASSERT_TRUE(sender.SetupKeys(SrtpCipherProfile::kAeadAes128Gcm, key, key));
+  ASSERT_TRUE(receiver.SetupKeys(SrtpCipherProfile::kAeadAes128Gcm, key, key));
+
+  for (auto type : {SrtpPacketType::kRtp, SrtpPacketType::kRtcp}) {
+    auto slab = pool->Acquire();
+    const auto storage = MakeArrayView(slab->MutableData(), slab->Tailroom());
+    const bool rtcp = type == SrtpPacketType::kRtcp;
+    const size_t trailer = SRTP_MAX_TRAILER_LEN + (rtcp ? 4 : 0);
+    const size_t plaintext_size = storage.size() - trailer;
+    std::vector<uint8_t> plaintext(plaintext_size, 0x5a);
+    plaintext[0] = 0x80;
+    plaintext[1] = rtcp ? 204 : 96;
+    if (rtcp) {
+      // APP packets have a 32-bit word length.
+      plaintext.resize(plaintext_size - plaintext_size % 4);
+      WriteBigEndian16(plaintext.data() + 2, plaintext.size() / 4 - 1);
+    }
+    ASSERT_TRUE(slab->Assign(plaintext));
+    const size_t required = plaintext.size() + trailer;
+    EXPECT_EQ(sender.Protect(type, storage.subview(0, required - 1),
+                             plaintext.size()), 0u);
+    const size_t encrypted = sender.Protect(type, storage.subview(0, required),
+                                            plaintext.size());
+    ASSERT_EQ(encrypted, plaintext.size() + (rtcp ? 20u : 16u));
+    ASSERT_EQ(receiver.Unprotect(type, storage.subview(0, encrypted)),
+              plaintext.size());
+    EXPECT_EQ(std::memcmp(storage.data(), plaintext.data(), plaintext.size()), 0);
+  }
+  EXPECT_EQ(pool->FreeSlots(), 1u);
+}
+
 // 8. 验证 IETF MoQ 变长整数（VarInt）、控制消息编解码器及 LOC 帧封装器
 TEST(MoqTransportTest, VarIntControlAndLocPackagerRoundTrip) {
   std::vector<uint8_t> varints;
