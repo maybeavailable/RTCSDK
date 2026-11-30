@@ -1,7 +1,7 @@
 #ifndef INCLUDE_RTC_VIDEO_TYPES_HPP_
 #define INCLUDE_RTC_VIDEO_TYPES_HPP_
 
-// 纯现代 C++17 实时视频与数据通道 SDK 公共基础类型定义。
+// C++17 实时视频与数据通道 SDK 公共基础类型定义。
 
 #include <cstddef>
 #include <cstdint>
