@@ -696,6 +696,16 @@ std::unique_ptr<RtpPacket> PacingController::GetPendingPacket(
 
 // ======================= TaskQueuePacedSender 任务队列平滑发送器 =======================
 
+void PacingController::Clear() {
+  packet_queue_.Clear(clock_->CurrentTime());
+  media_debt_bytes_ = 0;
+  media_debt_subbyte_rem_ = 0;
+  padding_debt_ = DataSize::Zero();
+  padding_debt_subbyte_rem_ = 0;
+  outstanding_data_ = DataSize::Zero();
+  last_send_time_ = Timestamp::MinusInfinity();
+}
+
 TaskQueuePacedSender::TaskQueuePacedSender(Clock* clock,
                                            PacingPacketSender* packet_sender,
                                            TaskQueueBoost* pacer_queue)
@@ -703,15 +713,32 @@ TaskQueuePacedSender::TaskQueuePacedSender(Clock* clock,
       pacer_queue_(pacer_queue),
       pacer_checker_(pacer_queue),
       pacing_controller_(clock, packet_sender),
-      process_timer_(pacer_queue->io_context()),
+      process_timer_(
+          std::make_unique<boost::asio::steady_timer>(pacer_queue->io_context())),
       safety_(PendingTaskSafetyFlag::CreateDetached()) {}
 
 TaskQueuePacedSender::~TaskQueuePacedSender() {
   pacer_queue_->Invoke([this]() {
     RTC_DCHECK_RUN_ON(&pacer_checker_);
     safety_.flag()->SetNotAlive();
-    boost::system::error_code ec;
-    process_timer_.cancel(ec);
+    if (process_timer_) {
+      boost::system::error_code ec;
+      process_timer_->cancel(ec);
+      process_timer_.reset();
+    }
+  });
+}
+
+void TaskQueuePacedSender::Clear() {
+  pacer_queue_->Invoke([this]() {
+    RTC_DCHECK_RUN_ON(&pacer_checker_);
+    if (process_timer_) {
+      boost::system::error_code ec;
+      process_timer_->cancel(ec);
+    }
+    next_process_time_ = Timestamp::MinusInfinity();
+    pacing_controller_.Clear();
+    RefreshQueueMetricsOnPacerQueue();
   });
 }
 
@@ -770,8 +797,17 @@ void TaskQueuePacedSender::EnqueuePackets(
                                              item.first);
           }
         }
+        RefreshQueueMetricsOnPacerQueue();
         MaybeProcessPackets(Timestamp::MinusInfinity());
       }));
+}
+
+void TaskQueuePacedSender::RefreshQueueMetricsOnPacerQueue() {
+  RTC_DCHECK_RUN_ON(&pacer_checker_);
+  queued_bytes_.store(pacing_controller_.QueueSizeData().bytes(),
+                      std::memory_order_relaxed);
+  expected_queue_time_us_.store(pacing_controller_.ExpectedQueueTime().us(),
+                                std::memory_order_relaxed);
 }
 
 void TaskQueuePacedSender::MaybeProcessPackets(
@@ -794,27 +830,32 @@ void TaskQueuePacedSender::MaybeProcessPackets(
     }
     next_send_time = updated_next;
   }
+  RefreshQueueMetricsOnPacerQueue();
 
   if (next_send_time.IsPlusInfinity()) {
-    if (next_process_time_.IsFinite()) {
+    if (next_process_time_.IsFinite() && process_timer_) {
       boost::system::error_code ec;
-      process_timer_.cancel(ec);
+      process_timer_->cancel(ec);
     }
     next_process_time_ = Timestamp::MinusInfinity();
     return;
   }
-  const TimeDelta delay =
+  constexpr int64_t kMaxSafePacerDelayUs = 60LL * 1'000'000;
+  const TimeDelta raw_delay =
       std::max(PacingController::kMinSleepTime, next_send_time - now);
+  const TimeDelta delay =
+      TimeDelta::Micros(std::min<int64_t>(raw_delay.us(), kMaxSafePacerDelayUs));
   const Timestamp target_wakeup = now + delay;
-  if (next_process_time_.IsMinusInfinity() ||
-      target_wakeup < next_process_time_ || scheduled_process_time.IsFinite()) {
+  if (process_timer_ &&
+      (next_process_time_.IsMinusInfinity() ||
+       target_wakeup < next_process_time_ || scheduled_process_time.IsFinite())) {
     next_process_time_ = target_wakeup;
     boost::system::error_code ec;
-    process_timer_.cancel(ec);
-    process_timer_.expires_after(std::chrono::microseconds(delay.us()));
+    process_timer_->cancel(ec);
+    process_timer_->expires_after(std::chrono::microseconds(delay.us()));
     auto flag = safety_.flag();
     TaskQueueBoost* pq = pacer_queue_;
-    process_timer_.async_wait(
+    process_timer_->async_wait(
         [this, flag = std::move(flag), pq,
          target_wakeup](const boost::system::error_code& wait_ec) {
           if (wait_ec || !flag->alive() || pq->IsStopped()) {

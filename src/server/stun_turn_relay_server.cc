@@ -53,13 +53,13 @@ struct StunTurnRelayServer::TurnAllocation
   uint16_t relay_port = 0;
   boost::asio::ip::address_v4 local_bound_ipv4;
   boost::asio::ip::udp::endpoint advertised_relay_ep;
-  std::array<uint8_t, 2048> relay_rx_buf{};
+  std::array<uint8_t, 16384> relay_rx_buf{};
   boost::asio::ip::udp::endpoint relay_sender_ep;
   bool closed = false;
 
-  // 对端 IPv4 权限表（RFC 5766 第 8 节：按 IP 授权，不区分端口，有效期 300s）。
+  // 对端 IPv4 权限表（RFC 8656 第 9 节：按 IP 授权，不区分端口，有效期 300s）。
   std::map<uint32_t, Timestamp> ip_permissions;
-  // 4 字节 ChannelData 通道双向映射表（0x4000..0x7FFE，有效期 600s）。
+  // 4 字节 ChannelData 通道双向映射表（0x4000..0x4FFF，有效期 600s）。
   std::map<uint16_t, ChannelBindingInfo> channel_to_peer;
   std::map<boost::asio::ip::udp::endpoint, uint16_t> peer_to_channel;
 };
@@ -70,6 +70,7 @@ StunTurnRelayServer::StunTurnRelayServer(StunTurnServerConfig config)
       queue_("stun-turn-srv", TaskQueuePriority::kHigh),
       checker_(&queue_),
       control_socket_(queue_.io_context()),
+      rx_buf_(65536, 0),
       next_relay_port_cursor_(config_.min_relay_port),
       safety_(PendingTaskSafetyFlag::CreateDetached()) {
   RAND_bytes(nonce_secret_.data(), static_cast<int>(nonce_secret_.size()));
@@ -405,7 +406,14 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
       return;
     }
 
-    if (req.requested_transport().value_or(17) != 17) {
+    // RFC 8656 第 7.2 节：Allocate 请求必须显式携带 REQUESTED-TRANSPORT 属性，缺失返回 400 Bad Request。
+    if (!req.requested_transport().has_value()) {
+      SendErrorResponse(StunMessageType::kAllocateErrorResponse,
+                        req.transaction_id(), 400,
+                        "Missing REQUESTED-TRANSPORT", false, from, ikey);
+      return;
+    }
+    if (*req.requested_transport() != 17) {
       SendErrorResponse(StunMessageType::kAllocateErrorResponse,
                         req.transaction_id(), 442,
                         "Unsupported Transport Protocol", false, from, ikey);
@@ -458,10 +466,9 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
       return;
     }
     relay_sock->set_option(
-        boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024),
-        bind_ec);
+        boost::asio::socket_base::receive_buffer_size(256 * 1024), bind_ec);
     relay_sock->set_option(
-        boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024), bind_ec);
+        boost::asio::socket_base::send_buffer_size(256 * 1024), bind_ec);
 
     const uint32_t port_span =
         static_cast<uint32_t>(config_.max_relay_port - config_.min_relay_port) +
@@ -692,8 +699,8 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
     }
     const uint16_t ch = *req.channel_number();
     const auto peer_ep = *req.xor_peer_address();
-    // RFC 5766 第 11.1 节：合法通道号范围为 0x4000..0x7FFE。
-    if (ch < 0x4000u || ch > 0x7FFEu) {
+    // RFC 8656 第 12.1 节与 RFC 7983 第 7 节：合法通道号范围为 0x4000..0x4FFF。
+    if (ch < 0x4000u || ch > 0x4FFFu) {
       SendErrorResponse(StunMessageType::kChannelBindErrorResponse,
                         req.transaction_id(), 400,
                         "Channel Number Out Of Range", false, from, ikey);

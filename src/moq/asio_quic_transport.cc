@@ -215,12 +215,15 @@ std::optional<QuicTransportParameters> QuicTransportParameters::Decode(
   QuicTransportParameters tp;
   tp.max_datagram_frame_size = 0;
   tp.reset_stream_at_supported = false;
+  std::set<uint64_t> seen_ids;
   size_t off = 0;
   while (off < data.size()) {
     uint64_t id = 0;
     uint64_t len = 0;
+    // RFC 9000 第 7.4 节：重复出现的传输参数 ID 必须按传输参数错误处理。
     if (!QuicVarInt::Read(data, &off, &id) ||
-        !QuicVarInt::Read(data, &off, &len) || len > data.size() - off) {
+        !QuicVarInt::Read(data, &off, &len) || len > data.size() - off ||
+        !seen_ids.insert(id).second) {
       return std::nullopt;
     }
     const ArrayView<const uint8_t> val_slice =
@@ -415,6 +418,33 @@ bool QuicCryptoUtils::DeriveTrafficKeysFromSecret(
     return false;
   }
   out_keys->valid = true;
+  return true;
+}
+
+bool QuicCryptoUtils::DeriveNextTrafficKeys(const QuicTrafficKeys& current_keys,
+                                            QuicTrafficKeys* out_next_keys) {
+  if (!current_keys.valid || out_next_keys == nullptr) {
+    return false;
+  }
+  ArrayView<const uint8_t> empty_ctx;
+  std::array<uint8_t, 32> next_secret{};
+  if (!HkdfExpandLabel(current_keys.secret, "quic ku", empty_ctx,
+                       next_secret.data(), next_secret.size())) {
+    out_next_keys->valid = false;
+    return false;
+  }
+  QuicTrafficKeys updated{};
+  updated.secret = next_secret;
+  updated.hp_key = current_keys.hp_key;
+  if (!HkdfExpandLabel(next_secret, "quic key", empty_ctx,
+                       updated.aead_key.data(), updated.aead_key.size()) ||
+      !HkdfExpandLabel(next_secret, "quic iv", empty_ctx,
+                       updated.aead_iv.data(), updated.aead_iv.size())) {
+    out_next_keys->valid = false;
+    return false;
+  }
+  updated.valid = true;
+  *out_next_keys = updated;
   return true;
 }
 
@@ -997,21 +1027,21 @@ bool QuicStreamReceiveBuffer::ValidateAndAccountReceive(
   *out_quic_error_code = 0;
   if (offset > kMaxQuicStreamOffset || length > kMaxQuicStreamOffset ||
       offset > kMaxQuicStreamOffset - length) {
-    *out_quic_error_code = 0x03u;  // FLOW_CONTROL_ERROR
+    *out_quic_error_code = 0x03u;  // 流量控制错误
     return false;
   }
   const uint64_t end_offset = offset + length;
   if (flow_window_configured_ && end_offset > max_receive_offset_) {
-    *out_quic_error_code = 0x03u;  // FLOW_CONTROL_ERROR
+    *out_quic_error_code = 0x03u;  // 流量控制错误
     return false;
   }
   if (final_offset_.has_value()) {
     if ((fin && *final_offset_ != end_offset) || end_offset > *final_offset_) {
-      *out_quic_error_code = 0x06u;  // FINAL_SIZE_ERROR
+      *out_quic_error_code = 0x06u;  // 最终流大小错误
       return false;
     }
   } else if (fin && end_offset < highest_received_offset_) {
-    *out_quic_error_code = 0x06u;  // FINAL_SIZE_ERROR
+    *out_quic_error_code = 0x06u;  // 最终流大小错误
     return false;
   }
   if (length > 0 && !stop_sending_requested_ && offset > next_deliver_offset_ &&
@@ -1142,6 +1172,7 @@ class QuicSessionEvents {
                                  uint64_t app_error_code) = 0;
   virtual void OnPeerDatagramReceived(ArrayView<const uint8_t> data) = 0;
   virtual void OnHighestOneRttNonProbingPacket() {}
+  virtual void OnPeerPathResponse(const std::array<uint8_t, 8>& /*token*/) {}
 };
 
 std::vector<std::string> SplitAlpnList(std::string_view csv) {
@@ -1487,7 +1518,7 @@ bool VerifyServerCertificateChain(
     const QuicTlsVerifyConfig& cfg,
     const std::string& sni_host,
     uint64_t* out_tls_alert) {
-  *out_tls_alert = 0x012au;  // bad_certificate
+  *out_tls_alert = 0x012au;  // 证书无效告警
   if (cert_chain_der.empty() || cert_chain_der.front().empty()) {
     return false;
   }
@@ -1505,7 +1536,7 @@ bool VerifyServerCertificateChain(
 
   if (X509_cmp_current_time(X509_get0_notBefore(leaf)) > 0 ||
       X509_cmp_current_time(X509_get0_notAfter(leaf)) < 0) {
-    *out_tls_alert = 0x012du;  // certificate_expired
+    *out_tls_alert = 0x012du;  // 证书已过期或尚未生效告警
     X509_free(leaf);
     return false;
   }
@@ -1545,7 +1576,7 @@ bool VerifyServerCertificateChain(
     if (X509_cmp_current_time(X509_get0_notBefore(leaf)) > 0 ||
         X509_cmp_current_time(X509_get0_notAfter(leaf)) < 0) {
       RTC_LOG(kError) << "QUIC pinned server certificate is expired or not yet valid";
-      *out_tls_alert = 0x012du;  // certificate_expired
+      *out_tls_alert = 0x012du;  // 证书已过期或尚未生效告警
       sk_X509_pop_free(intermediates, X509_free);
       X509_free(leaf);
       return false;
@@ -1570,7 +1601,7 @@ bool VerifyServerCertificateChain(
               1) {
         RTC_LOG(kError) << "QUIC failed to load CA certificate path: "
                         << cfg.ca_cert_path;
-        *out_tls_alert = 0x0130u;  // unknown_ca
+        *out_tls_alert = 0x0130u;  // 未知根证书颁发机构告警
         X509_STORE_free(store);
         sk_X509_pop_free(intermediates, X509_free);
         X509_free(leaf);
@@ -1597,7 +1628,7 @@ bool VerifyServerCertificateChain(
     if (verify_rc != 1) {
       RTC_LOG(kError) << "QUIC X.509 certificate verification failed: "
                       << X509_verify_cert_error_string(verify_err);
-      *out_tls_alert = 0x0130u;  // unknown_ca
+      *out_tls_alert = 0x0130u;  // 未知根证书颁发机构告警
       sk_X509_pop_free(intermediates, X509_free);
       X509_free(leaf);
       return false;
@@ -1614,7 +1645,7 @@ bool VerifyServerCertificateChain(
       if (host_ok != 1) {
         RTC_LOG(kError) << "QUIC X.509 SAN host/IP verification failed for "
                         << sni_host;
-        *out_tls_alert = 0x012au;  // bad_certificate
+        *out_tls_alert = 0x012au;  // 证书主题备用名称校验失败告警
         sk_X509_pop_free(intermediates, X509_free);
         X509_free(leaf);
         return false;
@@ -1992,6 +2023,20 @@ class QuicSessionCore {
 
   const std::string& negotiated_alpn() const { return negotiated_alpn_; }
 
+  void SendPathChallengeProbe(const std::array<uint8_t, 8>& token,
+                              Timestamp now,
+                              size_t min_dgram) {
+    if (closed_ || !tx_keys_[LevelIndex(QuicEncryptionLevel::kOneRtt)].valid) {
+      return;
+    }
+    std::vector<uint8_t> payload;
+    payload.reserve(10);
+    QuicVarInt::Append(kFramePathChallenge, &payload);
+    payload.insert(payload.end(), token.begin(), token.end());
+    EmitSinglePacket(QuicEncryptionLevel::kOneRtt, payload,
+                     /*ack_eliciting=*/true, {}, now, min_dgram);
+  }
+
   bool ProcessUdpDatagram(ArrayView<const uint8_t> datagram, Timestamp now) {
     if (closed_) {
       return false;
@@ -2044,6 +2089,56 @@ class QuicSessionCore {
       auto unprot = QuicCryptoUtils::UnprotectPacket(
           rem.subview(0, pkt_len), rx_keys_[lvl_idx],
           ack_sets_[lvl_idx].largest_received(), local_scid_.size());
+      if (level == QuicEncryptionLevel::kOneRtt) {
+        if (unprot.has_value()) {
+          // RFC 9001 第 6.2 节：若当前阶段密钥解密成功，KEY_PHASE 位须与本地阶段一致。
+          const bool pkt_phase = (unprot->unmasked_first_byte & 0x04u) != 0;
+          if (pkt_phase != current_key_phase_) {
+            unprot.reset();
+          }
+        } else {
+          // RFC 9001 第 6.2 与 6.5 节：尝试使用下一阶段或上一阶段（乱序旧包）1-RTT 密钥解密。
+          if (next_one_rtt_rx_keys_.valid) {
+            auto next_unprot = QuicCryptoUtils::UnprotectPacket(
+                rem.subview(0, pkt_len), next_one_rtt_rx_keys_,
+                ack_sets_[lvl_idx].largest_received(), local_scid_.size());
+            if (next_unprot.has_value()) {
+              const bool pkt_phase =
+                  (next_unprot->unmasked_first_byte & 0x04u) != 0;
+              const bool higher_than_largest =
+                  (ack_sets_[lvl_idx].largest_received() < 0) ||
+                  (next_unprot->packet_number >
+                   static_cast<uint64_t>(ack_sets_[lvl_idx].largest_received()));
+              if (pkt_phase != current_key_phase_ &&
+                  (next_unprot->unmasked_first_byte & 0x18u) == 0 &&
+                  higher_than_largest) {
+                prev_one_rtt_rx_keys_ = rx_keys_[lvl_idx];
+                rx_keys_[lvl_idx] = next_one_rtt_rx_keys_;
+                QuicCryptoUtils::DeriveNextTrafficKeys(rx_keys_[lvl_idx],
+                                                       &next_one_rtt_rx_keys_);
+                QuicCryptoUtils::DeriveNextTrafficKeys(
+                    tx_keys_[lvl_idx], &tx_keys_[lvl_idx]);
+                current_key_phase_ = pkt_phase;
+                key_phase_lowest_pn_ = next_unprot->packet_number;
+                unprot = std::move(next_unprot);
+              }
+            }
+          }
+          if (!unprot.has_value() && prev_one_rtt_rx_keys_.valid) {
+            auto prev_unprot = QuicCryptoUtils::UnprotectPacket(
+                rem.subview(0, pkt_len), prev_one_rtt_rx_keys_,
+                ack_sets_[lvl_idx].largest_received(), local_scid_.size());
+            if (prev_unprot.has_value()) {
+              const bool pkt_phase =
+                  (prev_unprot->unmasked_first_byte & 0x04u) != 0;
+              if (pkt_phase != current_key_phase_ &&
+                  prev_unprot->packet_number < key_phase_lowest_pn_) {
+                unprot = std::move(prev_unprot);
+              }
+            }
+          }
+        }
+      }
       offset += pkt_len;
       if (!unprot.has_value()) {
         if (!is_long) {
@@ -2137,16 +2232,12 @@ class QuicSessionCore {
 
     DetectLostPacketsAllSpaces(now);
 
-    // RFC 9002 第 6.2 节：探测超时（PTO）处理。
+    // RFC 9002 第 6.2 与 7.6.2 节：PTO 超时仅触发探测包重传，持续拥塞仅在确认驱动的丢包检测中判定。
     if (bytes_in_flight_ > 0 || !handshake_established_) {
       const TimeDelta pto = ComputePtoDuration();
       if (last_ack_eliciting_tx_time_.IsFinite() &&
           (now - last_ack_eliciting_tx_time_) >= pto) {
         ++pto_count_;
-        // RFC 9002 第 7.6.2 节：未获得首个 RTT 样本前严禁宣告持续拥塞。
-        if (pto_count_ >= 3 && has_rtt_sample_ && cc_) {
-          cc_->OnPersistentCongestion(now.us());
-        }
         last_ack_eliciting_tx_time_ = now;
         RequeueOldestInFlightForPto();
         FlushPackets(now, true);
@@ -2360,17 +2451,52 @@ class QuicSessionCore {
     }
   }
 
+  void NotePeerStreamSeen(uint64_t stream_id, bool is_uni) {
+    unopened_peer_streams_.erase(stream_id);
+    int64_t& highest =
+        is_uni ? highest_seen_peer_uni_sid_ : highest_seen_peer_bidi_sid_;
+    const int64_t sid_i64 = static_cast<int64_t>(stream_id);
+    if (sid_i64 <= highest) {
+      return;
+    }
+    const uint64_t first_sid =
+        is_uni ? (is_server_ ? 2ULL : 3ULL) : (is_server_ ? 0ULL : 1ULL);
+    uint64_t cur = (highest < 0)
+                       ? first_sid
+                       : (static_cast<uint64_t>(highest) + 4ULL);
+    // RFC 9000 第 2.1 节：对端打开高编号流时隐式打开更小编号流，记录尚未到达的低编号流以防乱序误判已退役。
+    if (stream_id > cur && (stream_id - cur) / 4ULL > 4096ULL) {
+      cur = stream_id - 4096ULL * 4ULL;
+    }
+    for (; cur < stream_id; cur += 4ULL) {
+      if (retired_inbound_streams_.count(cur) == 0 &&
+          inbound_streams_.find(cur) == inbound_streams_.end()) {
+        while (unopened_peer_streams_.size() >= 4096) {
+          unopened_peer_streams_.erase(unopened_peer_streams_.begin());
+        }
+        unopened_peer_streams_.insert(cur);
+      }
+    }
+    highest = sid_i64;
+  }
+
   bool IsInboundStreamRetired(uint64_t stream_id) const {
     if (retired_inbound_streams_.count(stream_id) > 0) {
       return true;
     }
-    if (inbound_streams_.find(stream_id) != inbound_streams_.end()) {
+    if (inbound_streams_.find(stream_id) != inbound_streams_.end() ||
+        unopened_peer_streams_.count(stream_id) > 0) {
       return false;
     }
     const bool is_peer_initiated =
         ((stream_id & 0x01u) == (is_server_ ? 0u : 1u));
     const bool is_uni = (stream_id & 0x02u) != 0;
     if (is_peer_initiated) {
+      const int64_t highest_seen =
+          is_uni ? highest_seen_peer_uni_sid_ : highest_seen_peer_bidi_sid_;
+      if (static_cast<int64_t>(stream_id) > highest_seen) {
+        return false;
+      }
       const int64_t watermark =
           is_uni ? max_retired_peer_uni_sid_ : max_retired_peer_bidi_sid_;
       return static_cast<int64_t>(stream_id) <= watermark;
@@ -2414,6 +2540,7 @@ class QuicSessionCore {
     if (announced_inbound_streams_.erase(stream_id) > 0) {
       was_active_or_new = true;
     }
+    unopened_peer_streams_.erase(stream_id);
     pending_max_stream_data_sids_.erase(stream_id);
 
     const bool newly_retired =
@@ -2743,6 +2870,12 @@ class QuicSessionCore {
       tx_keys_[LevelIndex(QuicEncryptionLevel::kOneRtt)] = client_ap;
       rx_keys_[LevelIndex(QuicEncryptionLevel::kOneRtt)] = server_ap;
     }
+    current_key_phase_ = false;
+    key_phase_lowest_pn_ = 0;
+    prev_one_rtt_rx_keys_ = QuicTrafficKeys{};
+    QuicCryptoUtils::DeriveNextTrafficKeys(
+        rx_keys_[LevelIndex(QuicEncryptionLevel::kOneRtt)],
+        &next_one_rtt_rx_keys_);
     return true;
   }
 
@@ -2876,9 +3009,9 @@ class QuicSessionCore {
       return false;
     }
     if (!parsed_tp.has_value() || parsed_tp->has_original_destination_cid ||
-        (parsed_tp->has_initial_source_cid &&
-         parsed_tp->initial_source_cid != peer_dcid_)) {
-      CloseTransportConnection(0x08u);  // TRANSPORT_PARAMETER_ERROR
+        !parsed_tp->has_initial_source_cid ||
+        parsed_tp->initial_source_cid != peer_dcid_) {
+      CloseTransportConnection(0x08u);  // 传输参数校验错误
       events_->OnConnectionClosed(-106);
       return false;
     }
@@ -3184,9 +3317,9 @@ class QuicSessionCore {
           }
           if (!srv_tp.has_value() || !srv_tp->has_original_destination_cid ||
               srv_tp->original_destination_cid != initial_dcid_ ||
-              (srv_tp->has_initial_source_cid &&
-               srv_tp->initial_source_cid != peer_dcid_)) {
-            CloseTransportConnection(0x08u);  // TRANSPORT_PARAMETER_ERROR
+              !srv_tp->has_initial_source_cid ||
+              srv_tp->initial_source_cid != peer_dcid_) {
+            CloseTransportConnection(0x08u);  // 传输参数校验错误
             events_->OnConnectionClosed(-106);
             return;
           }
@@ -3571,6 +3704,9 @@ class QuicSessionCore {
         if (IsInboundStreamRetired(stream_id)) {
           continue;
         }
+        if (is_peer_initiated) {
+          NotePeerStreamSeen(stream_id, is_uni);
+        }
 
         auto& rx_buf = inbound_streams_[stream_id];
         rx_buf.ConfigureFlowControlWindow(InitialLocalReceiveStreamWindow(stream_id));
@@ -3739,6 +3875,9 @@ class QuicSessionCore {
         if (IsInboundStreamRetired(stream_id)) {
           continue;
         }
+        if (is_peer_initiated) {
+          NotePeerStreamSeen(stream_id, is_uni);
+        }
 
         auto& rx_buf = inbound_streams_[stream_id];
         rx_buf.ConfigureFlowControlWindow(InitialLocalReceiveStreamWindow(stream_id));
@@ -3857,12 +3996,23 @@ class QuicSessionCore {
           events_->OnConnectionClosed(-105);
           return false;
         }
+        const size_t dgram_hdr_bytes = 1;  // 0x30 / 0x31 均为单字节 VarInt
+        const size_t pre_len_off = off;
         uint64_t dgram_len = payload.size() - off;
         if (frame_type == kFrameDatagramLen) {
           if (!QuicVarInt::Read(payload, &off, &dgram_len) ||
               dgram_len > payload.size() - off) {
             return false;
           }
+        }
+        const uint64_t wire_frame_size =
+            static_cast<uint64_t>(dgram_hdr_bytes + (off - pre_len_off)) +
+            dgram_len;
+        // RFC 9221 第 3 节：超出本地 max_datagram_frame_size 的数据报帧必须关闭连接。
+        if (wire_frame_size > local_tp_.max_datagram_frame_size) {
+          CloseTransportConnection(0x0au);
+          events_->OnConnectionClosed(-105);
+          return false;
         }
         const ArrayView<const uint8_t> dgram_slice =
             payload.subview(off, static_cast<size_t>(dgram_len));
@@ -4008,7 +4158,10 @@ class QuicSessionCore {
         if (off + 8 > payload.size()) {
           return false;
         }
+        std::array<uint8_t, 8> resp{};
+        std::memcpy(resp.data(), payload.data() + off, 8);
         off += 8;
+        events_->OnPeerPathResponse(resp);
       } else if (frame_type == kFrameHandshakeDone) {
         if (is_server_) {
           CloseTransportConnection(0x0au);
@@ -4075,7 +4228,8 @@ class QuicSessionCore {
       UpdateRtt(latest_rtt,
                 level == QuicEncryptionLevel::kOneRtt
                     ? TimeDelta::Micros(static_cast<int64_t>(capped_ack_delay_us))
-                    : TimeDelta::Zero());
+                    : TimeDelta::Zero(),
+                now);
     }
 
     const size_t prior_in_flight = bytes_in_flight_;
@@ -4150,11 +4304,12 @@ class QuicSessionCore {
       rtt_sample.rttvar_us = rttvar_.us();
       cc_->OnCongestionEvent(now.us(), prior_in_flight, bytes_in_flight_,
                              rtt_sample, acked_vec, lost_vec);
+      MaybeDeclarePersistentCongestion(lost_vec, now);
     }
     return true;
   }
 
-  void UpdateRtt(TimeDelta latest_rtt, TimeDelta ack_delay) {
+  void UpdateRtt(TimeDelta latest_rtt, TimeDelta ack_delay, Timestamp now) {
     latest_rtt_ = latest_rtt;
     if (!min_rtt_.IsFinite() || latest_rtt < min_rtt_) {
       min_rtt_ = latest_rtt;
@@ -4165,6 +4320,7 @@ class QuicSessionCore {
     }
     if (!has_rtt_sample_) {
       has_rtt_sample_ = true;
+      first_rtt_sample_time_ = now;
       smoothed_rtt_ = adjusted_rtt;
       rttvar_ = adjusted_rtt * 0.5;
     } else {
@@ -4215,6 +4371,39 @@ class QuicSessionCore {
     }
   }
 
+  void MaybeDeclarePersistentCongestion(
+      const std::vector<QuicLostPacket>& lost_vec,
+      Timestamp now) {
+    if (!has_rtt_sample_ || !first_rtt_sample_time_.IsFinite() || !cc_ ||
+        lost_vec.size() < 2) {
+      return;
+    }
+    int64_t min_sent_us = std::numeric_limits<int64_t>::max();
+    int64_t max_sent_us = std::numeric_limits<int64_t>::min();
+    const int64_t cutoff_us = first_rtt_sample_time_.us();
+    size_t eligible = 0;
+    for (const auto& lp : lost_vec) {
+      // RFC 9002 第 7.6.2 节：仅纳入首个 RTT 样本采集之后发送的已丢失包。
+      if (lp.sent_time_us >= cutoff_us) {
+        min_sent_us = std::min(min_sent_us, lp.sent_time_us);
+        max_sent_us = std::max(max_sent_us, lp.sent_time_us);
+        ++eligible;
+      }
+    }
+    if (eligible < 2 || max_sent_us <= min_sent_us) {
+      return;
+    }
+    const TimeDelta max_ack_delay = TimeDelta::Millis(static_cast<int64_t>(
+        peer_tp_received_ ? peer_tp_.max_ack_delay_ms : 25));
+    const TimeDelta pc_duration =
+        (smoothed_rtt_ + std::max(rttvar_ * 4, TimeDelta::Millis(1)) +
+         max_ack_delay) *
+        3;
+    if ((max_sent_us - min_sent_us) >= pc_duration.us()) {
+      cc_->OnPersistentCongestion(now.us());
+    }
+  }
+
   void DetectLostPacketsAllSpaces(Timestamp now) {
     for (QuicEncryptionLevel lvl :
          {QuicEncryptionLevel::kInitial, QuicEncryptionLevel::kHandshake,
@@ -4228,6 +4417,7 @@ class QuicSessionCore {
             rttvar_.us()};
         cc_->OnCongestionEvent(now.us(), prior_in_flight, bytes_in_flight_,
                                rtt_sample, {}, lost_vec);
+        MaybeDeclarePersistentCongestion(lost_vec, now);
       }
     }
   }
@@ -4288,11 +4478,12 @@ class QuicSessionCore {
   }
 
   TimeDelta ComputePtoDuration() const {
+    // RFC 9002 第 6.2.1 节：握手确认完成前计算 PTO 不得叠加 max_ack_delay。
     const TimeDelta max_ack_delay =
         handshake_established_
             ? TimeDelta::Millis(static_cast<int64_t>(
                   peer_tp_received_ ? peer_tp_.max_ack_delay_ms : 25))
-            : TimeDelta::Millis(5);
+            : TimeDelta::Zero();
     const TimeDelta base =
         smoothed_rtt_ +
         std::max(rttvar_ * 4, TimeDelta::Millis(1)) +
@@ -4381,7 +4572,8 @@ class QuicSessionCore {
   std::vector<uint8_t> BuildUnmaskedHeaderPrefix(QuicEncryptionLevel level) const {
     std::vector<uint8_t> prefix;
     if (level == QuicEncryptionLevel::kOneRtt) {
-      prefix.push_back(0x43u);
+      prefix.push_back(
+          static_cast<uint8_t>(0x43u | (current_key_phase_ ? 0x04u : 0x00u)));
       prefix.insert(prefix.end(), peer_dcid_.begin(), peer_dcid_.end());
       return prefix;
     }
@@ -5178,6 +5370,10 @@ class QuicSessionCore {
 
   QuicTrafficKeys rx_keys_[3]{};
   QuicTrafficKeys tx_keys_[3]{};
+  bool current_key_phase_ = false;
+  uint64_t key_phase_lowest_pn_ = 0;
+  QuicTrafficKeys prev_one_rtt_rx_keys_{};
+  QuicTrafficKeys next_one_rtt_rx_keys_{};
   uint64_t next_tx_pn_[3]{0, 0, 0};
   int64_t largest_acked_pn_[3]{-1, -1, -1};
   QuicAckRangeSet ack_sets_[3]{};
@@ -5205,12 +5401,16 @@ class QuicSessionCore {
   std::set<uint64_t> announced_inbound_streams_;
   std::set<uint64_t> retired_inbound_streams_;
   std::deque<uint64_t> retired_inbound_order_;
+  std::set<uint64_t> unopened_peer_streams_;
+  int64_t highest_seen_peer_uni_sid_ = -1;
+  int64_t highest_seen_peer_bidi_sid_ = -1;
   int64_t max_retired_peer_uni_sid_ = -1;
   int64_t max_retired_peer_bidi_sid_ = -1;
   int64_t max_retired_local_bidi_sid_ = -1;
 
   // RFC 9002 RTT 测量、PTO 与拥塞控制器状态。
   bool has_rtt_sample_ = false;
+  Timestamp first_rtt_sample_time_ = Timestamp::MinusInfinity();
   TimeDelta latest_rtt_ = TimeDelta::Millis(30);
   TimeDelta smoothed_rtt_ = TimeDelta::Millis(30);
   TimeDelta rttvar_ = TimeDelta::Millis(15);
@@ -5267,6 +5467,10 @@ class AsioQuicClientEngine::Impl final
 
   void SetObserver(IMoqQuicEngineObserver* observer) {
     observer_.store(observer, std::memory_order_release);
+    if (observer == nullptr && network_queue_ != nullptr &&
+        !network_queue_->IsStopped() && !network_queue_->IsCurrent()) {
+      network_queue_->Invoke([]() {});
+    }
   }
 
   void SetTlsVerifyConfig(bool verify_peer,
@@ -5337,6 +5541,8 @@ class AsioQuicClientEngine::Impl final
       api_closed_sids_.clear();
       api_buffered_bytes_.clear();
     }
+    next_bidi_id_.store(0, std::memory_order_release);
+    next_uni_id_.store(2, std::memory_order_release);
     max_dgram_payload_.store(kQuicMaxDatagramSize - 32,
                              std::memory_order_release);
     {
@@ -6336,6 +6542,14 @@ class AsioQuicServer::ServerImpl
                          ArrayView<const uint8_t> datagram,
                          Timestamp now) {
       current_rx_sender_ep_ = sender_ep;
+      if (sender_ep.address() != peer_endpoint_.address()) {
+        if (pending_migration_ep_.has_value() &&
+            *pending_migration_ep_ == sender_ep) {
+          migration_rx_bytes_ += datagram.size();
+        } else {
+          last_unvalidated_rx_bytes_ = datagram.size();
+        }
+      }
       core_.ProcessUdpDatagram(datagram, now);
       UpdateCachedSnapshot();
     }
@@ -6352,11 +6566,54 @@ class AsioQuicServer::ServerImpl
 
     // QuicSessionEvents 接口重写：
     void SendUdpDatagram(ArrayView<const uint8_t> bytes) override {
+      if (sending_migration_probe_ && pending_migration_ep_.has_value()) {
+        parent_->SendFromSession(*pending_migration_ep_, bytes);
+        return;
+      }
       parent_->SendFromSession(peer_endpoint_, bytes);
     }
 
     void OnHighestOneRttNonProbingPacket() override {
-      peer_endpoint_ = current_rx_sender_ep_;
+      if (current_rx_sender_ep_ == peer_endpoint_) {
+        return;
+      }
+      // RFC 9000 第 9.3.2 节：同一已验证源 IP 下的 NAT 端口重绑定可直接更新；
+      // 若源 IP 变更，须先通过 PATH_CHALLENGE/PATH_RESPONSE 完成路径验证以防源地址伪造。
+      if (current_rx_sender_ep_.address() == peer_endpoint_.address()) {
+        peer_endpoint_ = current_rx_sender_ep_;
+        return;
+      }
+      const Timestamp now = parent_->clock_->CurrentTime();
+      const bool same_pending = pending_migration_ep_.has_value() &&
+                                *pending_migration_ep_ == current_rx_sender_ep_;
+      if (!same_pending || !last_migration_probe_time_.IsFinite() ||
+          (now - last_migration_probe_time_) >= TimeDelta::Millis(100)) {
+        if (!same_pending) {
+          pending_migration_ep_ = current_rx_sender_ep_;
+          migration_rx_bytes_ = last_unvalidated_rx_bytes_;
+          RAND_bytes(pending_migration_token_.data(),
+                     pending_migration_token_.size());
+        }
+        last_migration_probe_time_ = now;
+        const size_t min_probe_sz =
+            (migration_rx_bytes_ * 3 >= kQuicMinClientInitialSize)
+                ? kQuicMinClientInitialSize
+                : 0;
+        sending_migration_probe_ = true;
+        core_.SendPathChallengeProbe(pending_migration_token_, now,
+                                     min_probe_sz);
+        sending_migration_probe_ = false;
+      }
+    }
+
+    void OnPeerPathResponse(const std::array<uint8_t, 8>& token) override {
+      if (pending_migration_ep_.has_value() &&
+          CRYPTO_memcmp(token.data(), pending_migration_token_.data(), 8) ==
+              0) {
+        peer_endpoint_ = *pending_migration_ep_;
+        pending_migration_ep_.reset();
+        migration_rx_bytes_ = 0;
+      }
     }
 
     void OnHandshakeEstablished() override {
@@ -6463,6 +6720,12 @@ class AsioQuicServer::ServerImpl
     const QuicCid client_initial_dcid_;
     boost::asio::ip::udp::endpoint peer_endpoint_;
     boost::asio::ip::udp::endpoint current_rx_sender_ep_;
+    std::optional<boost::asio::ip::udp::endpoint> pending_migration_ep_;
+    std::array<uint8_t, 8> pending_migration_token_{};
+    Timestamp last_migration_probe_time_ = Timestamp::MinusInfinity();
+    size_t migration_rx_bytes_ = 0;
+    size_t last_unvalidated_rx_bytes_ = 0;
+    bool sending_migration_probe_ = false;
     QuicSessionCore core_;
     bool disconnect_notified_ = false;
     std::atomic<uint64_t> next_bidi_id_{1};

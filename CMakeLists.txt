@@ -54,6 +54,7 @@ set(RTC_CORE_SOURCES
   src/modules/rtp_rtcp/rtcp_packets.cc
   src/modules/pacing/pacing_module.cc
   src/modules/congestion_controller/goog_cc/goog_cc_controller.cc
+  src/modules/congestion_controller/scream/scream_controller.cc
   src/modules/video_coding/video_coding_module.cc
   src/p2p/stun_turn_ice.cc
   src/pc/dtls_srtp_transport.cc

@@ -176,9 +176,31 @@ struct P2pWsSignalingServer::ClientConn
         self->srv->OnClientDisconnected(self->id);
         return;
       }
+      // RFC 6455 第 5.6 / 8.1 节：严格校验文本帧类型与合法 UTF-8 载荷。
+      if (!self->ws.got_text()) {
+        self->rx_buf.consume(self->rx_buf.size());
+        self->ws.async_close(
+            boost::beast::websocket::close_code::unknown_data,
+            [self](boost::system::error_code /*close_ec*/) {
+              if (!self->closed) {
+                self->srv->OnClientDisconnected(self->id);
+              }
+            });
+        return;
+      }
       const std::string text =
           boost::beast::buffers_to_string(self->rx_buf.data());
       self->rx_buf.consume(self->rx_buf.size());
+      if (!IsValidUtf8(text)) {
+        self->ws.async_close(
+            boost::beast::websocket::close_code::bad_payload,
+            [self](boost::system::error_code /*close_ec*/) {
+              if (!self->closed) {
+                self->srv->OnClientDisconnected(self->id);
+              }
+            });
+        return;
+      }
       self->srv->OnClientMessage(self, text);
       if (!self->closed && !self->closing_after_write) {
         self->DoRead();

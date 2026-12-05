@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
         cc_algo = RTC_QUIC_CC_COPA;
       } else if (cc_str == "newreno" || cc_str == "NewReno") {
         cc_algo = RTC_QUIC_CC_NEWRENO;
+      } else if (cc_str == "scream" || cc_str == "SCReAM") {
+        cc_algo = RTC_QUIC_CC_SCREAM;
       } else {
         cc_algo = RTC_QUIC_CC_BBR;
       }

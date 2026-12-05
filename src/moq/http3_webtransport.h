@@ -353,6 +353,7 @@ class WebTransportClientEngine final
   uint64_t wt_peer_max_data_ = 16 * 1024 * 1024;
   uint64_t wt_peer_max_streams_uni_ = 16384;
   uint64_t wt_peer_max_streams_bidi_ = 1024;
+  uint64_t wt_tx_bytes_sent_ = 0;
 
   struct LocalWtStreamState {
     bool is_uni = false;
@@ -388,7 +389,8 @@ class Http3ServerConnection final
                         IQuicServerVisitor* wt_visitor,
                         std::vector<std::string> supported_wt_protocols,
                         Http3RequestHandler http_handler,
-                        uint64_t virtual_session_id_base = 0);
+                        uint64_t virtual_session_id_base = 0,
+                        TaskQueueBoost* network_queue = nullptr);
   ~Http3ServerConnection();
 
   void Start();
@@ -456,6 +458,7 @@ class Http3ServerConnection final
   std::vector<std::string> supported_wt_protocols_;
   Http3RequestHandler http_handler_;
   uint64_t next_virtual_session_id_ = 0;
+  TaskQueueBoost* const network_queue_ = nullptr;
 
   bool conn_closed_ = false;
   bool peer_settings_received_ = false;
@@ -518,6 +521,7 @@ class AsioHttp3WebTransportServer final : public IQuicServerVisitor {
                                 ArrayView<const uint8_t> data) override;
 
  private:
+  TaskQueueBoost* const network_queue_;
   IQuicServerVisitor* const wt_visitor_;
   std::vector<std::string> supported_wt_protocols_;
   Http3ServerConnection::Http3RequestHandler http_handler_;

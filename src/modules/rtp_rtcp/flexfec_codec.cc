@@ -384,8 +384,8 @@ std::optional<RtpPacket> FlexfecSender::BuildFlexibleMaskParityPacket(
   //   - 第 0 块（16 位）：[k0 (1b) | Mask[0..14] (15b)]
   //   - 第 1 块（32 位，可选）：[k1 (1b) | Mask[15..45] (31b)]
   //   - 第 2 块（64 位，可选）：
-  //       RFC 8627：[Mask[46..109] (64b)]（无 k2 位）
-  //       flexfec-03：[k2=0 (1b) | Mask[46..108] (63b)]
+  //       RFC 8627 标准模式：[掩码位 46..109（64 位，无 k2 扩展位）]
+  //       flexfec-03 兼容模式：[k2=0（1 位）| 掩码位 46..108（63 位）]
   uint16_t mask_word0 = 0;
   uint32_t mask_word1 = 0;
   uint64_t mask_word2 = 0;
@@ -426,7 +426,7 @@ std::optional<RtpPacket> FlexfecSender::BuildFlexibleMaskParityPacket(
 
   size_t hdr_off = 8;
   if (use_flexfec_03_) {
-    // draft-ietf-payload-flexfec-03：SSRCCount=1 (8b) | reserved=0 (24b) | SSRC_i (32b)
+    // 兼容 flexfec-03 头部扩展：源流计数=1（8 位）| 保留零位（24 位）| 受保护 SSRC（32 位）。
     fec_payload[8] = 1;
     fec_payload[9] = 0;
     fec_payload[10] = 0;
@@ -475,6 +475,15 @@ std::optional<RtpPacket> FlexfecSender::BuildFixedMatrixParityPacket(
   // RFC 8627 图 14：L=0（含 L=0,D=0）属于保留/非法配置，禁止发送。
   if (group.empty() || columns_l == 0) {
     return std::nullopt;
+  }
+  const uint64_t max_ts_span_90k =
+      (static_cast<uint64_t>(repair_window_us_) * 90ULL) / 1000ULL;
+  for (const RtpPacket* pkt : group) {
+    if (pkt == nullptr ||
+        AbsRtpTimestampDiff(pkt->timestamp(), group.front()->timestamp()) >
+            max_ts_span_90k) {
+      return std::nullopt;
+    }
   }
 
   uint8_t hdr0_xor = 0;
@@ -568,7 +577,8 @@ void FlexfecReceiver::PruneBuffers() {
            received_media_wire_.begin()->first < min_keep_seq) {
       received_media_wire_.erase(received_media_wire_.begin());
     }
-    const int64_t min_fec_seq = newest_unwrapped_seq_ - 256;
+    const int64_t min_fec_seq = newest_unwrapped_seq_ -
+                                static_cast<int64_t>(kMaxCachedMediaPackets);
     for (auto it = pending_fecs_.begin(); it != pending_fecs_.end();) {
       if (it->protected_seqs.empty()) {
         it = pending_fecs_.erase(it);
@@ -659,6 +669,12 @@ std::vector<RtpPacket> FlexfecReceiver::OnRtpPacket(const RtpPacket& packet) {
     }
     const uint32_t orig_ssrc = ReadBigEndian32(p + 8);
     if (orig_ssrc != protected_media_ssrc_) {
+      return recovered_list;
+    }
+    const uint32_t orig_ts = ReadBigEndian32(p + 4);
+    const uint64_t max_ts_span_90k =
+        (static_cast<uint64_t>(repair_window_us_) * 90ULL) / 1000ULL;
+    if (AbsRtpTimestampDiff(packet.timestamp(), orig_ts) > max_ts_span_90k) {
       return recovered_list;
     }
     const uint16_t orig_seq = ReadBigEndian16(p + 2);

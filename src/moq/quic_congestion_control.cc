@@ -496,7 +496,7 @@ void Bbr2QuicCongestionController::EnterProbeBwUp(int64_t now_us) {
 
 void Bbr2QuicCongestionController::OnCongestionEvent(
     int64_t now_us,
-    size_t /*prior_in_flight_bytes*/,
+    size_t prior_in_flight_bytes,
     size_t bytes_in_flight,
     const QuicRttSample& rtt,
     const std::vector<QuicAckedPacket>& acked_packets,
@@ -566,7 +566,8 @@ void Bbr2QuicCongestionController::OnCongestionEvent(
         loss_round_handled_ = true;
       }
     } else if (state_ == State::kProbeBwUp) {
-      inflight_hi_ = std::max(TargetBdpBytes(1.0), bytes_in_flight);
+      inflight_hi_ = std::max(TargetBdpBytes(1.0),
+                              std::max(prior_in_flight_bytes, bytes_in_flight));
       EnterProbeBwDown(now_us);
       loss_round_handled_ = true;
     } else {
@@ -840,12 +841,14 @@ void CubicQuicCongestionController::MaybeExitSlowStartHyStart(
   }
   ++rtt_sample_count_;
 
-  if (rtt_sample_count_ >= 8 && last_round_min_rtt_us_ > 0) {
+  if (!in_css_ && rtt_sample_count_ >= 8 && last_round_min_rtt_us_ > 0) {
     const int64_t thresh_us =
         std::clamp<int64_t>(last_round_min_rtt_us_ / 8, 4000, 16'000);
     if (curr_round_min_rtt_us_ >= last_round_min_rtt_us_ + thresh_us) {
-      // RFC 9406 HyStart++ 检测到排队时延增长：平滑退出慢启动阶段。
-      ssthresh_bytes_ = cwnd_bytes_;
+      // RFC 9406 第 4.2 节 HyStart++：检测到排队时延增长，转入保守慢启动（CSS）阶段。
+      in_css_ = true;
+      css_baseline_min_rtt_us_ = curr_round_min_rtt_us_;
+      css_rounds_ = 0;
     }
   }
 }
@@ -913,18 +916,42 @@ void CubicQuicCongestionController::OnCongestionEvent(
   if (rtt.smoothed_rtt_us > 0) {
     last_smoothed_rtt_us_ = rtt.smoothed_rtt_us;
   }
+  if (rtt.min_rtt_us > 0 && (min_rtt_us_ == 0 || rtt.min_rtt_us < min_rtt_us_)) {
+    min_rtt_us_ = rtt.min_rtt_us;
+  }
+  if (rtt.latest_rtt_us > 0 &&
+      (min_rtt_us_ == 0 || rtt.latest_rtt_us < min_rtt_us_)) {
+    min_rtt_us_ = rtt.latest_rtt_us;
+  }
 
   if (!acked_packets.empty()) {
     for (const auto& p : acked_packets) {
       delivered_bytes_ += p.bytes;
     }
+    MaybeExitSlowStartHyStart(now_us, rtt);
     if (acked_packets.back().packet_number >= round_end_pn_) {
+      if (in_css_ && cwnd_bytes_ < ssthresh_bytes_) {
+        if (rtt_sample_count_ >= 8 && curr_round_min_rtt_us_ > 0 &&
+            curr_round_min_rtt_us_ < css_baseline_min_rtt_us_) {
+          // RFC 9406 第 4.2 节：本轮最小 RTT 低于 CSS 基准，判定为瞬态抖动，恢复标准慢启动。
+          in_css_ = false;
+          css_baseline_min_rtt_us_ = 0;
+          css_rounds_ = 0;
+        } else if (++css_rounds_ >= 5) {
+          // RFC 9406 第 4.2 节：CSS 持续满 5 个轮次（CSS_ROUNDS = 5），正式进入拥塞避免。
+          ssthresh_bytes_ = cwnd_bytes_;
+          in_css_ = false;
+          css_baseline_min_rtt_us_ = 0;
+          css_rounds_ = 0;
+        }
+      }
       round_end_pn_ = highest_sent_pn_;
-      last_round_min_rtt_us_ = curr_round_min_rtt_us_;
+      if (curr_round_min_rtt_us_ > 0) {
+        last_round_min_rtt_us_ = curr_round_min_rtt_us_;
+      }
       curr_round_min_rtt_us_ = 0;
       rtt_sample_count_ = 0;
     }
-    MaybeExitSlowStartHyStart(now_us, rtt);
   }
 
   // 处理丢包恢复阶段（乘性减小系数 beta = 0.7）。
@@ -939,6 +966,9 @@ void CubicQuicCongestionController::OnCongestionEvent(
     epoch_start_us_ = -1;
     app_limited_start_us_ = -1;
     last_cwnd_limited_us_ = -1;
+    in_css_ = false;
+    css_baseline_min_rtt_us_ = 0;
+    css_rounds_ = 0;
     const double cur_segs =
         static_cast<double>(cwnd_bytes_) / static_cast<double>(mss_);
     // RFC 9438 第 4.7 节：快速收敛（Fast Convergence）。
@@ -992,9 +1022,22 @@ void CubicQuicCongestionController::OnCongestionEvent(
   }
 
   if (cwnd_bytes_ < ssthresh_bytes_) {
-    cwnd_bytes_ = std::min(kMaxCwndBytes, cwnd_bytes_ + newly_acked);
+    if (in_css_) {
+      // RFC 9406 第 4.2 节：CSS 期间窗口增长速率除以 CSS_GROWTH_DIVISOR = 4。
+      cwnd_frac_accum_ += static_cast<double>(newly_acked) * 0.25;
+      if (cwnd_frac_accum_ >= 1.0) {
+        const size_t add_b = static_cast<size_t>(cwnd_frac_accum_);
+        cwnd_frac_accum_ -= static_cast<double>(add_b);
+        cwnd_bytes_ = std::min(kMaxCwndBytes, cwnd_bytes_ + add_b);
+      }
+    } else {
+      cwnd_bytes_ = std::min(kMaxCwndBytes, cwnd_bytes_ + newly_acked);
+    }
   } else {
-    UpdateCubicCongestionAvoidance(newly_acked, now_us, last_smoothed_rtt_us_);
+    // RFC 9438 第 4.2 节：CUBIC 曲线相位补偿应使用传播最小时延 min_rtt。
+    const int64_t cubic_rtt_us =
+        (min_rtt_us_ > 0) ? min_rtt_us_ : last_smoothed_rtt_us_;
+    UpdateCubicCongestionAvoidance(newly_acked, now_us, cubic_rtt_us);
   }
 }
 
@@ -1009,11 +1052,15 @@ void CubicQuicCongestionController::OnPersistentCongestion(int64_t /*now_us*/) {
   app_limited_start_us_ = -1;
   last_cwnd_limited_us_ = -1;
   recovery_start_time_us_ = -1;
+  in_css_ = false;
+  css_baseline_min_rtt_us_ = 0;
+  css_rounds_ = 0;
 }
 
 int64_t CubicQuicCongestionController::GetPacingRateBps(
     int64_t smoothed_rtt_us) const {
-  const double gain = (cwnd_bytes_ < ssthresh_bytes_) ? 2.0 : 1.25;
+  const double gain =
+      (cwnd_bytes_ < ssthresh_bytes_) ? (in_css_ ? 1.25 : 2.0) : 1.25;
   return ComputeRateBpsFromCwnd(
       cwnd_bytes_, smoothed_rtt_us > 0 ? smoothed_rtt_us : last_smoothed_rtt_us_,
       gain);
@@ -1030,6 +1077,7 @@ CubicQuicCongestionController::ExportMigrationState() const {
   st.ssthresh_bytes = ssthresh_bytes_;
   st.pacing_rate_bps = GetPacingRateBps(last_smoothed_rtt_us_);
   st.bandwidth_estimate_bps = GetBandwidthEstimateBps();
+  st.min_rtt_us = min_rtt_us_ > 0 ? min_rtt_us_ : last_smoothed_rtt_us_;
   st.smoothed_rtt_us = last_smoothed_rtt_us_;
   st.delivered_bytes = delivered_bytes_;
   return st;
@@ -1041,6 +1089,9 @@ void CubicQuicCongestionController::ImportMigrationState(
   cwnd_bytes_ = std::clamp(state.cwnd_bytes, 2 * mss_, kMaxCwndBytes);
   ssthresh_bytes_ = std::clamp(state.ssthresh_bytes, 2 * mss_, kMaxCwndBytes);
   delivered_bytes_ = state.delivered_bytes;
+  if (state.min_rtt_us > 0) {
+    min_rtt_us_ = state.min_rtt_us;
+  }
   if (state.smoothed_rtt_us > 0) {
     last_smoothed_rtt_us_ = state.smoothed_rtt_us;
   } else if (state.min_rtt_us > 0) {
@@ -1051,6 +1102,9 @@ void CubicQuicCongestionController::ImportMigrationState(
   epoch_start_us_ = -1;
   app_limited_start_us_ = -1;
   last_cwnd_limited_us_ = -1;
+  in_css_ = false;
+  css_baseline_min_rtt_us_ = 0;
+  css_rounds_ = 0;
 }
 
 // ======================= 4. Copa 拥塞控制算法 =======================
@@ -1436,6 +1490,335 @@ void NewRenoQuicCongestionController::ImportMigrationState(
   }
 }
 
+// ======================= 6. RFC 8298 / SCReAMv2 拥塞控制算法 =======================
+
+ScreamQuicCongestionController::ScreamQuicCongestionController(
+    size_t max_datagram_size)
+    : mss_(std::max<size_t>(512, max_datagram_size)),
+      cwnd_bytes_(10 * mss_),
+      cwnd_bytes_fp_(static_cast<double>(10 * mss_)) {}
+
+void ScreamQuicCongestionController::OnPacketSent(
+    int64_t now_us,
+    uint64_t /*packet_number*/,
+    size_t bytes,
+    bool in_flight,
+    size_t prior_in_flight_bytes) {
+  if (!in_flight) {
+    return;
+  }
+  const int64_t win_us = std::clamp<int64_t>(3 * smoothed_rtt_us_, 60'000, 800'000);
+  while (!inflight_samples_.empty() &&
+         (inflight_samples_.front().time_us + win_us < now_us ||
+          inflight_samples_.size() >= 96)) {
+    inflight_samples_.pop_front();
+  }
+  inflight_samples_.push_back(
+      TimedVal{now_us, static_cast<int64_t>(prior_in_flight_bytes + bytes)});
+}
+
+int64_t ScreamQuicCongestionController::UpdateStandingRttUs(int64_t now_us,
+                                                            int64_t window_us) {
+  while (!rtt_samples_.empty() &&
+         (rtt_samples_.front().time_us + window_us < now_us ||
+          rtt_samples_.size() > 64)) {
+    rtt_samples_.pop_front();
+  }
+  int64_t best = 0;
+  for (const auto& s : rtt_samples_) {
+    if (best == 0 || s.val < best) {
+      best = s.val;
+    }
+  }
+  return best;
+}
+
+size_t ScreamQuicCongestionController::MaxRecentInFlight(int64_t now_us) const {
+  const int64_t win_us = std::clamp<int64_t>(3 * smoothed_rtt_us_, 60'000, 800'000);
+  int64_t peak = 0;
+  for (const auto& s : inflight_samples_) {
+    if (s.time_us + win_us >= now_us) {
+      peak = std::max(peak, s.val);
+    }
+  }
+  return static_cast<size_t>(peak);
+}
+
+void ScreamQuicCongestionController::OnCongestionEvent(
+    int64_t now_us,
+    size_t prior_in_flight_bytes,
+    size_t bytes_in_flight,
+    const QuicRttSample& rtt,
+    const std::vector<QuicAckedPacket>& acked_packets,
+    const std::vector<QuicLostPacket>& lost_packets) {
+  if (rtt.smoothed_rtt_us > 0) {
+    smoothed_rtt_us_ = rtt.smoothed_rtt_us;
+  }
+  const int64_t sample_rtt =
+      (rtt.latest_rtt_us > 0) ? rtt.latest_rtt_us : rtt.smoothed_rtt_us;
+  if (sample_rtt > 0) {
+    const bool expired =
+        (base_min_rtt_us_ > 0) &&
+        (now_us > base_min_rtt_stamp_us_ + kRtpropExpiryUs);
+    if (base_min_rtt_us_ == 0 || sample_rtt <= base_min_rtt_us_ || expired) {
+      base_min_rtt_us_ = sample_rtt;
+      base_min_rtt_stamp_us_ = now_us;
+    }
+    rtt_samples_.push_back(TimedVal{now_us, sample_rtt});
+    const int64_t tau_us = std::max<int64_t>(8'000, smoothed_rtt_us_ / 2);
+    const int64_t standing = UpdateStandingRttUs(now_us, tau_us);
+    if (standing > 0) {
+      standing_rtt_us_ = standing;
+    }
+    const int64_t raw_qdelay =
+        std::max<int64_t>(0, standing_rtt_us_ - base_min_rtt_us_);
+    const double alpha = (raw_qdelay < qdelay_us_) ? 0.35 : 0.25;
+    qdelay_us_ = static_cast<int64_t>(
+        (1.0 - alpha) * static_cast<double>(qdelay_us_) +
+        alpha * static_cast<double>(raw_qdelay));
+  }
+
+  size_t newly_acked = 0;
+  for (const auto& pkt : acked_packets) {
+    newly_acked += pkt.bytes;
+    round_acked_bytes_ += pkt.bytes;
+    delivered_bytes_ += pkt.bytes;
+    delivered_time_us_ = now_us;
+
+    if (pkt.delivered_bytes_at_send >= next_round_delivered_) {
+      next_round_delivered_ = delivered_bytes_;
+      ++round_count_;
+      round_acked_bytes_ = pkt.bytes;
+      round_lost_bytes_ = 0;
+    }
+
+    const int64_t send_elapsed =
+        pkt.sent_time_us - pkt.first_sent_time_us_at_send;
+    const int64_t ack_elapsed = now_us - pkt.delivered_time_us_at_send;
+    const int64_t interval_us = std::max(send_elapsed, ack_elapsed);
+    if (interval_us >= 1000 && delivered_bytes_ > pkt.delivered_bytes_at_send) {
+      const uint64_t bytes_deliv =
+          delivered_bytes_ - pkt.delivered_bytes_at_send;
+      const int64_t rate_bps = static_cast<int64_t>(
+          (static_cast<double>(bytes_deliv) * 8'000'000.0) /
+          static_cast<double>(interval_us));
+      if (!pkt.is_app_limited || rate_bps > max_delivery_bps_.GetBest()) {
+        max_delivery_bps_.Update(rate_bps, round_count_);
+      }
+    }
+  }
+  for (const auto& l : lost_packets) {
+    round_lost_bytes_ += l.bytes;
+  }
+
+  // RFC 8298 §4.1.2.3 竞争流检测。
+  const size_t round_total = round_acked_bytes_ + round_lost_bytes_;
+  const double round_loss_ratio =
+      (round_total > 0)
+          ? (static_cast<double>(round_lost_bytes_) /
+             static_cast<double>(round_total))
+          : 0.0;
+  if (qdelay_us_ < base_qdelay_target_us_ * 3 / 10) {
+    sustained_queue_since_us_ = -1;
+    effective_qdelay_target_us_ = base_qdelay_target_us_;
+  } else if (qdelay_us_ >= base_qdelay_target_us_ / 2 &&
+             qdelay_us_ <= base_qdelay_target_us_ * 5 / 2 &&
+             round_loss_ratio < 0.05) {
+    if (sustained_queue_since_us_ < 0) {
+      sustained_queue_since_us_ = now_us;
+    } else if (now_us - sustained_queue_since_us_ >= 1'500'000) {
+      effective_qdelay_target_us_ =
+          std::min<int64_t>(90'000, base_qdelay_target_us_ * 18 / 10);
+    }
+  }
+
+  const int64_t rtt_cooldown_us = std::max<int64_t>(25'000, smoothed_rtt_us_);
+
+  // 1. 无线射频随机丢包容忍 vs 真实拥塞丢包退避。
+  if (!lost_packets.empty() &&
+      (last_loss_backoff_us_ < 0 ||
+       now_us - last_loss_backoff_us_ >= rtt_cooldown_us)) {
+    if (qdelay_us_ < effective_qdelay_target_us_ / 4 &&
+        round_loss_ratio <= 0.08) {
+      cwnd_bytes_fp_ = std::max<double>(static_cast<double>(3 * mss_),
+                                        cwnd_bytes_fp_ * 0.95);
+    } else {
+      in_fast_increase_ = false;
+      cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
+      cwnd_bytes_fp_ = std::max<double>(static_cast<double>(3 * mss_),
+                                        cwnd_bytes_fp_ * 0.75);
+    }
+    cwnd_bytes_ = static_cast<size_t>(cwnd_bytes_fp_);
+    last_loss_backoff_us_ = now_us;
+  }
+
+  // 2. 无线带宽断崖骤降保护：排队时延突破 1.5 倍目标值时立即收敛在途窗口。
+  if (qdelay_us_ > effective_qdelay_target_us_ * 3 / 2) {
+    in_fast_increase_ = false;
+    cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
+    if (last_delay_backoff_us_ < 0 ||
+        now_us - last_delay_backoff_us_ >= rtt_cooldown_us) {
+      const int64_t base_rtt =
+          std::max<int64_t>(8'000, base_min_rtt_us_ > 0 ? base_min_rtt_us_
+                                                        : smoothed_rtt_us_);
+      size_t anchor = std::max(prior_in_flight_bytes, bytes_in_flight);
+      const int64_t best_bps = max_delivery_bps_.GetBest();
+      if (best_bps > 0) {
+        const size_t deliv_bdp = static_cast<size_t>(
+            (static_cast<double>(best_bps) *
+             static_cast<double>(base_rtt + effective_qdelay_target_us_)) /
+            8'000'000.0);
+        anchor = std::max(anchor, deliv_bdp);
+      }
+      const size_t clamped_anchor =
+          std::max(3 * mss_, std::min(cwnd_bytes_, anchor));
+      cwnd_bytes_fp_ = std::max<double>(
+          static_cast<double>(3 * mss_),
+          static_cast<double>(clamped_anchor) * 0.82);
+      cwnd_bytes_ = static_cast<size_t>(cwnd_bytes_fp_);
+      last_delay_backoff_us_ = now_us;
+    }
+  }
+
+  // 3. Fast Increase 状态机。
+  if (qdelay_us_ < effective_qdelay_target_us_ * 35 / 100) {
+    if (low_qdelay_since_us_ < 0) {
+      low_qdelay_since_us_ = now_us;
+    } else if (now_us - low_qdelay_since_us_ >= 320'000 &&
+               (last_loss_backoff_us_ < 0 ||
+                now_us - last_loss_backoff_us_ >= 300'000)) {
+      in_fast_increase_ = true;
+    }
+  } else {
+    low_qdelay_since_us_ = -1;
+    if (qdelay_us_ >= effective_qdelay_target_us_ * 65 / 100) {
+      if (in_fast_increase_) {
+        cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
+      }
+      in_fast_increase_ = false;
+    }
+  }
+
+  if (newly_acked == 0) {
+    return;
+  }
+
+  const double target_q =
+      static_cast<double>(std::max<int64_t>(5'000, effective_qdelay_target_us_));
+  const double off_target = std::clamp(
+      (target_q - static_cast<double>(qdelay_us_)) / target_q, -1.5, 1.0);
+
+  if (off_target > 0.0) {
+    const size_t peak_inflight =
+        std::max({prior_in_flight_bytes, bytes_in_flight,
+                  MaxRecentInFlight(now_us)});
+    const bool is_utilized =
+        (peak_inflight + 2 * mss_ >= (cwnd_bytes_ * 55) / 100);
+    if (is_utilized) {
+      double scl_i = 1.0;
+      if (cwnd_last_max_bytes_ > 3 * mss_) {
+        const double diff =
+            std::abs(cwnd_bytes_fp_ -
+                     static_cast<double>(cwnd_last_max_bytes_)) /
+            static_cast<double>(cwnd_last_max_bytes_);
+        scl_i = std::clamp(0.2 + 2.5 * diff * diff, 0.2, 1.0);
+      }
+      if (in_fast_increase_) {
+        const double gain = off_target * (0.45 + 0.55 * scl_i);
+        cwnd_bytes_fp_ = std::min<double>(
+            static_cast<double>(kMaxCwndBytes),
+            cwnd_bytes_fp_ + gain * static_cast<double>(newly_acked));
+      } else {
+        const double inc =
+            (2.2 * off_target * static_cast<double>(newly_acked) *
+             static_cast<double>(mss_)) /
+            std::max<double>(static_cast<double>(mss_), cwnd_bytes_fp_);
+        cwnd_bytes_fp_ = std::min<double>(static_cast<double>(kMaxCwndBytes),
+                                          cwnd_bytes_fp_ + inc);
+      }
+    }
+  } else if (off_target < 0.0) {
+    cwnd_bytes_fp_ = std::max<double>(
+        static_cast<double>(3 * mss_),
+        cwnd_bytes_fp_ + 0.55 * off_target * static_cast<double>(newly_acked));
+  }
+  cwnd_bytes_ =
+      std::clamp<size_t>(static_cast<size_t>(cwnd_bytes_fp_), 3 * mss_,
+                         kMaxCwndBytes);
+}
+
+void ScreamQuicCongestionController::OnPersistentCongestion(int64_t /*now_us*/) {
+  cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
+  cwnd_bytes_ = 3 * mss_;
+  cwnd_bytes_fp_ = static_cast<double>(cwnd_bytes_);
+  in_fast_increase_ = true;
+  qdelay_us_ = 0;
+  low_qdelay_since_us_ = -1;
+}
+
+int64_t ScreamQuicCongestionController::GetBandwidthEstimateBps() const {
+  const int64_t base_rtt =
+      (base_min_rtt_us_ > 0) ? base_min_rtt_us_ : smoothed_rtt_us_;
+  const int64_t eff_rtt =
+      std::max<int64_t>(5'000,
+                        base_rtt + std::min(qdelay_us_, effective_qdelay_target_us_));
+  const int64_t cwnd_bps = ComputeRateBpsFromCwnd(cwnd_bytes_, eff_rtt, 1.0);
+  const int64_t best_deliv = max_delivery_bps_.GetBest();
+  if (qdelay_us_ > effective_qdelay_target_us_ && best_deliv > 0) {
+    return std::min<int64_t>(cwnd_bps,
+                             static_cast<int64_t>(best_deliv * 1.08));
+  }
+  return cwnd_bps;
+}
+
+int64_t ScreamQuicCongestionController::GetPacingRateBps(
+    int64_t smoothed_rtt_us) const {
+  (void)smoothed_rtt_us;
+  const double gain = (qdelay_us_ >= effective_qdelay_target_us_)
+                          ? 1.06
+                          : (in_fast_increase_ ? 1.35 : 1.20);
+  return std::max<int64_t>(
+      100'000, static_cast<int64_t>(static_cast<double>(GetBandwidthEstimateBps()) *
+                                    gain));
+}
+
+QuicCcMigrationState
+ScreamQuicCongestionController::ExportMigrationState() const {
+  QuicCcMigrationState st;
+  st.cwnd_bytes = cwnd_bytes_;
+  st.ssthresh_bytes = GetSlowStartThresholdBytes();
+  st.pacing_rate_bps = GetPacingRateBps(smoothed_rtt_us_);
+  st.bandwidth_estimate_bps = GetBandwidthEstimateBps();
+  st.min_rtt_us = base_min_rtt_us_;
+  st.smoothed_rtt_us = smoothed_rtt_us_;
+  st.delivered_bytes = delivered_bytes_;
+  return st;
+}
+
+void ScreamQuicCongestionController::ImportMigrationState(
+    const QuicCcMigrationState& state,
+    int64_t now_us) {
+  cwnd_bytes_ = std::clamp(state.cwnd_bytes, 3 * mss_, kMaxCwndBytes);
+  cwnd_bytes_fp_ = static_cast<double>(cwnd_bytes_);
+  cwnd_last_max_bytes_ = cwnd_bytes_;
+  delivered_bytes_ = state.delivered_bytes;
+  delivered_time_us_ = now_us;
+  in_fast_increase_ = false;
+  if (state.min_rtt_us > 0) {
+    base_min_rtt_us_ = state.min_rtt_us;
+    base_min_rtt_stamp_us_ = now_us;
+    standing_rtt_us_ = state.min_rtt_us;
+  }
+  if (state.smoothed_rtt_us > 0) {
+    smoothed_rtt_us_ = state.smoothed_rtt_us;
+  } else if (state.min_rtt_us > 0) {
+    smoothed_rtt_us_ = state.min_rtt_us;
+  }
+  if (state.bandwidth_estimate_bps > 0) {
+    max_delivery_bps_.Reset(state.bandwidth_estimate_bps, round_count_);
+  }
+}
+
 // ======================= 拥塞控制器工厂与辅助函数 =======================
 
 std::unique_ptr<IQuicCongestionController>
@@ -1453,6 +1836,9 @@ CreateBuiltinQuicCongestionController(rtc_quic_cc_algo_e algo,
     case RTC_QUIC_CC_NEWRENO:
       return std::make_unique<NewRenoQuicCongestionController>(
           max_datagram_size);
+    case RTC_QUIC_CC_SCREAM:
+      return std::make_unique<ScreamQuicCongestionController>(
+          max_datagram_size);
     default:
       return nullptr;
   }
@@ -1466,6 +1852,7 @@ std::shared_ptr<IQuicCongestionControllerFactory> CreateBuiltinQuicCcFactory(
     case RTC_QUIC_CC_CUBIC:
     case RTC_QUIC_CC_COPA:
     case RTC_QUIC_CC_NEWRENO:
+    case RTC_QUIC_CC_SCREAM:
       return std::make_shared<BuiltinQuicCcFactory>(algo);
     default:
       return nullptr;

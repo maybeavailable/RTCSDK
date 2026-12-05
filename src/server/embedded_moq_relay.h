@@ -148,7 +148,8 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
     uint64_t next_server_request_id = 1;  // 服务端使用奇数 Request ID：1, 3, 5, ...
     uint64_t next_track_alias = 100;
 
-    std::set<uint64_t> seen_client_request_ids;
+    MoqtRequestIdTracker seen_client_request_ids;
+    bool draining_deferred_requests = false;
     std::map<uint64_t, uint64_t> active_client_req_id_to_stream;
     std::set<uint64_t> client_published_aliases;
 
@@ -156,6 +157,8 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
     std::string peer_id;
     MoqtTrackNamespace video_peer_namespace;
     bool is_video_publisher = false;
+    uint64_t upstream_low_alias = 1;
+    uint64_t upstream_high_alias = 2;
     std::optional<uint64_t> upstream_low_sub_sid;
     std::optional<uint64_t> upstream_high_sub_sid;
     std::map<uint64_t, std::vector<uint8_t>> upstream_sub_rx_bufs;

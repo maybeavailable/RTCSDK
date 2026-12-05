@@ -349,26 +349,37 @@ struct GoogCcConfig {
   double pacing_factor = 1.1;
 };
 
-class GoogCcNetworkController {
+class GoogCcNetworkController final : public INetworkController {
  public:
   explicit GoogCcNetworkController(const GoogCcConfig& config);
+  ~GoogCcNetworkController() override = default;
 
   GoogCcNetworkController(const GoogCcNetworkController&) = delete;
   GoogCcNetworkController& operator=(const GoogCcNetworkController&) = delete;
 
+  std::string_view Name() const override { return "GoogCC"; }
+
   NetworkControlUpdate OnNetworkAvailability(Timestamp at_time,
-                                             bool network_available);
-  NetworkControlUpdate OnSentPacket(const SentPacket& sent_packet);
+                                             bool network_available) override;
+  NetworkControlUpdate OnSentPacket(const SentPacket& sent_packet) override;
   NetworkControlUpdate OnTransportPacketsFeedback(
-      const TransportPacketsFeedback& report);
+      const TransportPacketsFeedback& report) override;
   NetworkControlUpdate OnReceiverReport(Timestamp at_time,
                                         uint8_t fraction_lost,
-                                        TimeDelta rtt);
-  NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time, TimeDelta rtt);
-  NetworkControlUpdate OnProcessInterval(Timestamp at_time);
+                                        TimeDelta rtt) override;
+  NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time,
+                                             TimeDelta rtt) override;
+  NetworkControlUpdate OnProcessInterval(Timestamp at_time) override;
 
-  DataRate TargetRate() const { return bandwidth_estimation_.target_rate(); }
+  DataRate TargetRate() const override {
+    return bandwidth_estimation_.target_rate();
+  }
   BandwidthUsage DetectorState() const { return trendline_estimator_.State(); }
+
+  P2pCcMigrationState ExportMigrationState() const override;
+  NetworkControlUpdate ImportMigrationState(
+      const P2pCcMigrationState& state,
+      Timestamp at_time) override;
 
  private:
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
@@ -386,6 +397,7 @@ class GoogCcNetworkController {
   ProbeController probe_controller_;
 
   bool previously_in_alr_ = false;
+  bool network_available_ = false;
   BandwidthUsage prev_detector_state_ = BandwidthUsage::kBwNormal;
   Timestamp last_probe_result_time_ = Timestamp::MinusInfinity();
   DataRate last_reported_target_rate_ = DataRate::Zero();

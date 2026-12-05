@@ -465,6 +465,9 @@ bool TurnChannelDataCodec::Unwrap(ArrayView<const uint8_t> packet,
     return false;
   }
   const uint16_t ch = ReadBigEndian16(packet.data());
+  if (ch < 0x4000u || ch > 0x4FFFu) {
+    return false;
+  }
   const uint16_t plen = ReadBigEndian16(packet.data() + 2);
   if (static_cast<size_t>(4 + plen) > packet.size()) {
     return false;
@@ -1364,7 +1367,7 @@ void IceTransportChannel::EnsureTurnPeerBound(
   if (existing != turn_state_->peer_to_channel.end()) {
     ch = existing->second;
   } else {
-    if (turn_state_->next_channel > 0x7FFEu ||
+    if (turn_state_->next_channel > 0x4FFFu ||
         turn_state_->peer_to_channel.size() >= 256) {
       return;
     }
@@ -1589,6 +1592,10 @@ void IceTransportChannel::RestartIce(const IceParameters& new_local_params) {
     selected_pair_idx_.reset();
     pending_pings_.clear();
     next_check_pair_cursor_ = 0;
+    if (turn_state_.has_value()) {
+      turn_state_->last_perm_req_sent.clear();
+      turn_state_->last_channel_bind_sent.clear();
+    }
     const Timestamp now = clock_->CurrentTime();
     for (size_t i = 0; i < resolved_servers_.size(); ++i) {
       auto& entry = resolved_servers_[i];
@@ -2109,11 +2116,23 @@ void IceTransportChannel::HandleIncomingStun(
 
     if (turn_msg->type() == StunMessageType::kDataIndication) {
       if (turn_state_->allocated && turn_msg->xor_peer_address().has_value() &&
-          turn_msg->data().has_value() &&
-          turn_state_->peer_to_channel.count(*turn_msg->xor_peer_address()) >
-              0) {
-        HandleUdpDatagram(*turn_msg->data(), *turn_msg->xor_peer_address(),
-                          /*via_turn_relay=*/true);
+          turn_msg->data().has_value()) {
+        const auto& peer_ep = *turn_msg->xor_peer_address();
+        // RFC 8656 第 9 节：TURN 权限按对端 IP 地址授权（不绑定端口），兼容对称型 NAT 对端反射端口变化后的 DataIndication。
+        bool ip_permitted = (turn_state_->peer_to_channel.count(peer_ep) > 0);
+        if (!ip_permitted) {
+          for (const auto& [perm_ep, ts] : turn_state_->permission_refreshed_at) {
+            (void)ts;
+            if (perm_ep.address() == peer_ep.address()) {
+              ip_permitted = true;
+              break;
+            }
+          }
+        }
+        if (ip_permitted) {
+          HandleUdpDatagram(*turn_msg->data(), peer_ep,
+                            /*via_turn_relay=*/true);
+        }
       }
       return;
     }
@@ -2574,6 +2593,11 @@ void IceTransportChannel::HandleIncomingStun(
       return;
     }
     const size_t idx = it->second.pair_index;
+    // RFC 8445 第 7.2.5.2.1 节：校验 BindingResponse 的五元组源地址必须与对应探测请求的目标对端地址及中继标记一致。
+    if (idx >= pairs_.size() || pairs_[idx].via_turn_relay != via_turn_relay ||
+        pairs_[idx].remote.address != from) {
+      return;
+    }
     const TimeDelta sample_rtt =
         std::max(TimeDelta::Millis(1), now - it->second.sent_time);
     pending_pings_.erase(it);

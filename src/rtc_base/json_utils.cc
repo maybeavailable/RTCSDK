@@ -216,14 +216,94 @@ bool ParseJsonStringLiteral(std::string_view text,
         default:
           return false;
       }
-    } else {
+    } else if (uc <= 0x7Fu) {
       out->push_back(static_cast<char>(uc));
+    } else {
+      // RFC 8259 第 8.1 节：严格校验字符串内原始多字节 UTF-8 序列合法性。
+      size_t extra = 0;
+      uint32_t cp = 0;
+      uint32_t min_cp = 0;
+      if (uc >= 0xC2u && uc <= 0xDFu) {
+        extra = 1;
+        cp = uc & 0x1Fu;
+        min_cp = 0x80u;
+      } else if (uc >= 0xE0u && uc <= 0xEFu) {
+        extra = 2;
+        cp = uc & 0x0Fu;
+        min_cp = 0x800u;
+      } else if (uc >= 0xF0u && uc <= 0xF4u) {
+        extra = 3;
+        cp = uc & 0x07u;
+        min_cp = 0x10000u;
+      } else {
+        return false;
+      }
+      if (*pos + extra > text.size()) {
+        return false;
+      }
+      out->push_back(static_cast<char>(uc));
+      for (size_t k = 0; k < extra; ++k) {
+        const unsigned char cont = static_cast<unsigned char>(text[(*pos)++]);
+        if ((cont & 0xC0u) != 0x80u) {
+          return false;
+        }
+        cp = (cp << 6) | (cont & 0x3Fu);
+        out->push_back(static_cast<char>(cont));
+      }
+      if (cp < min_cp || cp > 0x10FFFFu ||
+          (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        return false;
+      }
     }
   }
   return false;
 }
 
 }  // namespace
+
+bool IsValidUtf8(std::string_view text) {
+  size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char b0 = static_cast<unsigned char>(text[i]);
+    if (b0 <= 0x7Fu) {
+      ++i;
+      continue;
+    }
+    size_t extra = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      extra = 1;
+      cp = b0 & 0x1Fu;
+      min_cp = 0x80u;
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      extra = 2;
+      cp = b0 & 0x0Fu;
+      min_cp = 0x800u;
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      extra = 3;
+      cp = b0 & 0x07u;
+      min_cp = 0x10000u;
+    } else {
+      return false;
+    }
+    if (i + 1 + extra > text.size()) {
+      return false;
+    }
+    for (size_t k = 1; k <= extra; ++k) {
+      const unsigned char c = static_cast<unsigned char>(text[i + k]);
+      if ((c & 0xC0u) != 0x80u) {
+        return false;
+      }
+      cp = (cp << 6) | (c & 0x3Fu);
+    }
+    if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+      return false;
+    }
+    i += 1 + extra;
+  }
+  return true;
+}
 
 void JsonObject::SetString(std::string_view key, std::string_view value) {
   fields_[std::string(key)] = FieldValue{std::string(value), true};

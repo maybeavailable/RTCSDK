@@ -42,7 +42,7 @@ struct QuicCongestionSnapshot {
   DataRate pacing_rate = DataRate::KilobitsPerSec(1500);
   DataRate delivery_rate = DataRate::Zero();
   DataRate cc_bandwidth_estimate = DataRate::Zero();
-  std::string_view active_cc_name = "BBRv1";
+  std::string active_cc_name = "BBRv1";
   double recent_loss_ratio = 0.0;
   uint64_t packets_sent = 0;
   uint64_t packets_lost = 0;
@@ -164,6 +164,9 @@ class ISessionBackend {
     return RTC_ERR_PROTOCOL;
   }
 
+  virtual int SetP2pCongestionControl(rtc_p2p_cc_algo_e /*algo*/) {
+    return RTC_ERR_PROTOCOL;
+  }
   virtual int SetQuicCongestionControl(rtc_quic_cc_algo_e /*algo*/) {
     return RTC_ERR_PROTOCOL;
   }

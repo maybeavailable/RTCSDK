@@ -83,7 +83,7 @@ inline int64_t RoundClampDouble(double v, int64_t non_neg_min = kMinFinite) {
   if (std::isnan(v)) {
     return 0;
   }
-  constexpr double kMaxD = 9.223372036854774e18;  // < INT64_MAX
+  constexpr double kMaxD = 9.223372036854774e18;  // 小于 INT64_MAX 的双精度安全上限
   if (v >= kMaxD) {
     return kPlusInf;
   }

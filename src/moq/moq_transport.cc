@@ -184,9 +184,10 @@ void MoqtVarInt::AppendBytes(ArrayView<const uint8_t> bytes,
 bool MoqtVarInt::ReadBytes(ArrayView<const uint8_t> data,
                            size_t* offset,
                            std::vector<uint8_t>* out_bytes,
-                           size_t max_len) {
+                           size_t max_len,
+                           bool* out_invalid_codepoint) {
   uint64_t len = 0;
-  if (!Read(data, offset, &len) || len > max_len ||
+  if (!Read(data, offset, &len, out_invalid_codepoint) || len > max_len ||
       len > data.size() - *offset) {
     return false;
   }
@@ -271,13 +272,21 @@ bool MoqtKeyValuePair::EncodeList(const std::vector<MoqtKeyValuePair>& items,
 
 bool MoqtKeyValuePair::DecodeList(ArrayView<const uint8_t> data,
                                   size_t* offset,
-                                  std::vector<MoqtKeyValuePair>* out_items) {
+                                  std::vector<MoqtKeyValuePair>* out_items,
+                                  bool* out_invalid_codepoint) {
+  if (out_invalid_codepoint != nullptr) {
+    *out_invalid_codepoint = false;
+  }
   out_items->clear();
   uint64_t prev_type = 0;
   while (*offset < data.size()) {
     uint64_t delta = 0;
-    if (!MoqtVarInt::Read(data, offset, &delta) ||
+    bool bad_cp = false;
+    if (!MoqtVarInt::Read(data, offset, &delta, &bad_cp) ||
         delta > std::numeric_limits<uint64_t>::max() - prev_type) {
+      if (bad_cp && out_invalid_codepoint != nullptr) {
+        *out_invalid_codepoint = true;
+      }
       return false;
     }
     const uint64_t cur_type = prev_type + delta;
@@ -285,11 +294,18 @@ bool MoqtKeyValuePair::DecodeList(ArrayView<const uint8_t> data,
     MoqtKeyValuePair kv;
     kv.type = cur_type;
     if ((cur_type & 1u) == 0) {
-      if (!MoqtVarInt::Read(data, offset, &kv.int_value)) {
+      if (!MoqtVarInt::Read(data, offset, &kv.int_value, &bad_cp)) {
+        if (bad_cp && out_invalid_codepoint != nullptr) {
+          *out_invalid_codepoint = true;
+        }
         return false;
       }
     } else {
-      if (!MoqtVarInt::ReadBytes(data, offset, &kv.bytes_value, 65535)) {
+      if (!MoqtVarInt::ReadBytes(data, offset, &kv.bytes_value, 65535,
+                                 &bad_cp)) {
+        if (bad_cp && out_invalid_codepoint != nullptr) {
+          *out_invalid_codepoint = true;
+        }
         return false;
       }
     }
@@ -841,11 +857,15 @@ std::optional<MoqControlMessage> MoqControlMessage::Decode(
   };
 
   switch (msg.type) {
-    case MoqControlMessageType::kSetup:
-      if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.setup_options)) {
-        return fail_with(kMoqtErrKeyValueFormattingError);
+    case MoqControlMessageType::kSetup: {
+      bool bad_kv_cp = false;
+      if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.setup_options,
+                                        &bad_kv_cp)) {
+        return fail_with(bad_kv_cp ? kMoqtErrProtocolViolation
+                                   : kMoqtErrKeyValueFormattingError);
       }
       break;
+    }
     case MoqControlMessageType::kGoaway:
       if (!MoqtVarInt::ReadString(body, &boff, &msg.new_session_uri, 8192) ||
           !MoqtVarInt::Read(body, &boff, &msg.goaway_timeout_ms)) {
@@ -887,8 +907,13 @@ std::optional<MoqControlMessage> MoqControlMessage::Decode(
           !MoqtMessageParameters::Decode(body, &boff, &msg.parameters)) {
         return fail_violation();
       }
-      if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties)) {
-        return fail_with(kMoqtErrKeyValueFormattingError);
+      {
+        bool bad_kv_cp = false;
+        if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties,
+                                          &bad_kv_cp)) {
+          return fail_with(bad_kv_cp ? kMoqtErrProtocolViolation
+                                     : kMoqtErrKeyValueFormattingError);
+        }
       }
       break;
     case MoqControlMessageType::kRequestUpdate:
@@ -918,8 +943,13 @@ std::optional<MoqControlMessage> MoqControlMessage::Decode(
           !MoqtMessageParameters::Decode(body, &boff, &msg.parameters)) {
         return fail_violation();
       }
-      if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties)) {
-        return fail_with(kMoqtErrKeyValueFormattingError);
+      {
+        bool bad_kv_cp = false;
+        if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties,
+                                          &bad_kv_cp)) {
+          return fail_with(bad_kv_cp ? kMoqtErrProtocolViolation
+                                     : kMoqtErrKeyValueFormattingError);
+        }
       }
       break;
     case MoqControlMessageType::kPublishNamespace:
@@ -1010,8 +1040,13 @@ std::optional<MoqControlMessage> MoqControlMessage::Decode(
           !MoqtMessageParameters::Decode(body, &boff, &msg.parameters)) {
         return fail_violation();
       }
-      if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties)) {
-        return fail_with(kMoqtErrKeyValueFormattingError);
+      {
+        bool bad_kv_cp = false;
+        if (!MoqtKeyValuePair::DecodeList(body, &boff, &msg.track_properties,
+                                          &bad_kv_cp)) {
+          return fail_with(bad_kv_cp ? kMoqtErrProtocolViolation
+                                     : kMoqtErrKeyValueFormattingError);
+        }
       }
       break;
     }
@@ -1203,9 +1238,12 @@ std::optional<MoqtSubgroupObject> MoqtSubgroupObject::Decode(
         data.subview(off, static_cast<size_t>(prop_len));
     off += static_cast<size_t>(prop_len);
     size_t poff = 0;
-    if (!MoqtKeyValuePair::DecodeList(prop_slice, &poff, &obj.properties) ||
+    bool bad_kv_cp = false;
+    if (!MoqtKeyValuePair::DecodeList(prop_slice, &poff, &obj.properties,
+                                      &bad_kv_cp) ||
         poff != prop_slice.size()) {
-      return mark_violation(kMoqtErrKeyValueFormattingError);
+      return mark_violation(bad_kv_cp ? kMoqtErrProtocolViolation
+                                      : kMoqtErrKeyValueFormattingError);
     }
   }
 
@@ -1358,9 +1396,12 @@ std::optional<MoqtObjectDatagram> MoqtObjectDatagram::Decode(
         data.subview(off, static_cast<size_t>(prop_len));
     off += static_cast<size_t>(prop_len);
     size_t poff = 0;
-    if (!MoqtKeyValuePair::DecodeList(pslice, &poff, &dg.properties) ||
+    bool bad_kv_cp = false;
+    if (!MoqtKeyValuePair::DecodeList(pslice, &poff, &dg.properties,
+                                      &bad_kv_cp) ||
         poff != pslice.size()) {
-      return mark_violation(kMoqtErrKeyValueFormattingError);
+      return mark_violation(bad_kv_cp ? kMoqtErrProtocolViolation
+                                      : kMoqtErrKeyValueFormattingError);
     }
   }
   if (has_status) {
@@ -1570,6 +1611,7 @@ MoqBweAdapter::MoqBweAdapter(DataRate min_bitrate, DataRate max_bitrate)
 
 TargetTransferRate MoqBweAdapter::ConvertSnapshot(
     const QuicCongestionSnapshot& snap) const {
+  std::lock_guard<std::mutex> lock(mu_);
   const TimeDelta rtt = std::max(TimeDelta::Millis(2), snap.smoothed_rtt);
   const DataRate cwnd_rate = snap.cwnd / rtt;
   // 优先采用当前可插拔 QUIC 拥塞控制模块的带宽估计值（如 BBRv1/BBRv2 的瓶颈带宽滤波器），
@@ -2771,7 +2813,11 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
               ? std::clamp<int64_t>(dch.config.max_packet_lifetime_ms, 0,
                                     300000)
               : std::max<int64_t>(25, rtt_ms * (1 + clamped_rtx));
-      ttl_data_streams_.emplace_back(sid, now + TimeDelta::Millis(ttl_ms));
+      while (ttl_data_streams_.size() >= 4096) {
+        quic_engine_->ResetStream(ttl_data_streams_.begin()->second, 0x02);
+        ttl_data_streams_.erase(ttl_data_streams_.begin());
+      }
+      ttl_data_streams_.emplace(now + TimeDelta::Millis(ttl_ms), sid);
     }
   }
 }
@@ -3317,6 +3363,7 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
     return;
   }
   req_st->rx_buf.insert(req_st->rx_buf.end(), data.begin(), data.end());
+  bool any_req_id_registered = false;
   while (!req_st->rx_buf.empty()) {
     size_t consumed = 0;
     bool violation = false;
@@ -3335,9 +3382,6 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
     if (!msg.has_value()) {
       break;
     }
-    req_st->rx_buf.erase(req_st->rx_buf.begin(),
-                         req_st->rx_buf.begin() +
-                             static_cast<ptrdiff_t>(consumed));
 
     // draft-17 第 9.1 节：服务端向客户端发起的 Request ID 必须为奇数 (1, 3, 5, ...)。
     const bool carries_request_id =
@@ -3362,35 +3406,42 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
       req_st->rx_buf.clear();
       return;
     }
+    // draft-17 第 9.2 节：若依赖的前置 Request ID 所在流尚未到达，保留缓冲区等待其先完成注册。
+    if (msg->required_request_id_delta > 0) {
+      const uint64_t dep_id =
+          msg->request_id - 2 * msg->required_request_id_delta;
+      if (!seen_server_request_ids_.Contains(dep_id)) {
+        break;
+      }
+    }
 
+    req_st->rx_buf.erase(req_st->rx_buf.begin(),
+                         req_st->rx_buf.begin() +
+                             static_cast<ptrdiff_t>(consumed));
+
+    bool inserted_new_req_id = false;
     InboundBidiRequestState* target_req_st = req_st;
     if (!req_st->initial_parsed) {
       if (msg->type == MoqControlMessageType::kRequestUpdate) {
         // [MOQ-5] 支持在新双向流上通过引用活跃 request_id 发送 REQUEST_UPDATE。
         uint64_t target_req_id = 0;
         if (msg->required_request_id_delta > 0) {
-          if (!seen_server_request_ids_.insert(msg->request_id).second) {
+          if (!seen_server_request_ids_.Insert(msg->request_id)) {
             if (quic_engine_) {
               quic_engine_->Close(kMoqtErrInvalidRequestId);
             }
             req_st->rx_buf.clear();
             return;
           }
+          inserted_new_req_id = true;
           target_req_id =
               msg->request_id - 2 * msg->required_request_id_delta;
-          if (seen_server_request_ids_.count(target_req_id) == 0) {
-            if (quic_engine_) {
-              quic_engine_->Close(kMoqtErrInvalidRequiredRequestId);
-            }
-            req_st->rx_buf.clear();
-            return;
-          }
         } else if (active_inbound_req_id_to_stream_.count(msg->request_id) > 0) {
           target_req_id = msg->request_id;
         } else {
           if (quic_engine_) {
             quic_engine_->Close(
-                seen_server_request_ids_.count(msg->request_id) > 0
+                seen_server_request_ids_.Contains(msg->request_id)
                     ? kMoqtErrInvalidRequestId
                     : kMoqtErrProtocolViolation);
           }
@@ -3426,24 +3477,14 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
         req_st->track_name = orig_it->second.track_name;
         target_req_st = &orig_it->second;
       } else {
-        if (!seen_server_request_ids_.insert(msg->request_id).second) {
+        if (!seen_server_request_ids_.Insert(msg->request_id)) {
           if (quic_engine_) {
             quic_engine_->Close(kMoqtErrInvalidRequestId);
           }
           req_st->rx_buf.clear();
           return;
         }
-        if (msg->required_request_id_delta > 0) {
-          const uint64_t dep_id =
-              msg->request_id - 2 * msg->required_request_id_delta;
-          if (seen_server_request_ids_.count(dep_id) == 0) {
-            if (quic_engine_) {
-              quic_engine_->Close(kMoqtErrInvalidRequiredRequestId);
-            }
-            req_st->rx_buf.clear();
-            return;
-          }
-        }
+        inserted_new_req_id = true;
         req_st->initial_parsed = true;
         req_st->initial_request_id = msg->request_id;
         req_st->initial_type = msg->type;
@@ -3458,24 +3499,18 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
       req_st->rx_buf.clear();
       return;
     } else {
-      if (!seen_server_request_ids_.insert(msg->request_id).second) {
+      if (!seen_server_request_ids_.Insert(msg->request_id)) {
         if (quic_engine_) {
           quic_engine_->Close(kMoqtErrInvalidRequestId);
         }
         req_st->rx_buf.clear();
         return;
       }
-      if (msg->required_request_id_delta > 0) {
-        const uint64_t dep_id =
-            msg->request_id - 2 * msg->required_request_id_delta;
-        if (seen_server_request_ids_.count(dep_id) == 0) {
-          if (quic_engine_) {
-            quic_engine_->Close(kMoqtErrInvalidRequiredRequestId);
-          }
-          req_st->rx_buf.clear();
-          return;
-        }
-      }
+      inserted_new_req_id = true;
+    }
+
+    if (inserted_new_req_id) {
+      any_req_id_registered = true;
     }
 
     switch (msg->type) {
@@ -3587,9 +3622,29 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
         err.reason_phrase = "not supported";
         quic_engine_->WriteStream(stream_id, err.Encode(), /*fin=*/true);
         inbound_requests_.erase(stream_id);
-        return;
+        break;
       }
     }
+    if (inbound_requests_.find(stream_id) == inbound_requests_.end()) {
+      break;
+    }
+  }
+
+  if (any_req_id_registered && !draining_deferred_inbound_requests_) {
+    draining_deferred_inbound_requests_ = true;
+    std::vector<uint64_t> pending_sids;
+    for (const auto& [cand_sid, cand_st] : inbound_requests_) {
+      if (cand_sid != stream_id && !cand_st.rx_buf.empty()) {
+        pending_sids.push_back(cand_sid);
+      }
+    }
+    for (uint64_t cand_sid : pending_sids) {
+      const auto it = inbound_requests_.find(cand_sid);
+      if (it != inbound_requests_.end() && !it->second.rx_buf.empty()) {
+        HandleInboundBidiRequestBytes(cand_sid, &it->second, {}, /*fin=*/false);
+      }
+    }
+    draining_deferred_inbound_requests_ = false;
   }
 }
 
@@ -3953,18 +4008,12 @@ void MoqRelayBackend::OnPeriodicMaintenanceTick() {
     }
 
     const Timestamp now = clock_->CurrentTime();
-    if (!ttl_data_streams_.empty()) {
-      for (auto it = ttl_data_streams_.begin();
-           it != ttl_data_streams_.end();) {
-        if (now >= it->second) {
-          if (snap.unsent_stream_bytes > DataSize::Zero()) {
-            quic_engine_->ResetStream(it->first, 0x02);
-          }
-          it = ttl_data_streams_.erase(it);
-        } else {
-          ++it;
-        }
+    while (!ttl_data_streams_.empty() &&
+           ttl_data_streams_.begin()->first <= now) {
+      if (snap.unsent_stream_bytes > DataSize::Zero()) {
+        quic_engine_->ResetStream(ttl_data_streams_.begin()->second, 0x02);
       }
+      ttl_data_streams_.erase(ttl_data_streams_.begin());
     }
     for (auto& [track_id, sub] : subscriptions_) {
       if (sub->frame_buffer.IsCorruptedOrStalled(now, TimeDelta::Millis(250))) {

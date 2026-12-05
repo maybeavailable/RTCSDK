@@ -66,12 +66,55 @@ class MoqtVarInt {
   static bool ReadBytes(ArrayView<const uint8_t> data,
                         size_t* offset,
                         std::vector<uint8_t>* out_bytes,
-                        size_t max_len = 65535);
+                        size_t max_len = 65535,
+                        bool* out_invalid_codepoint = nullptr);
   static void AppendString(std::string_view str, std::vector<uint8_t>* dst);
   static bool ReadString(ArrayView<const uint8_t> data,
                          size_t* offset,
                          std::string* out_str,
                          size_t max_len = 65535);
+};
+
+// 有界 Request ID 去重与历史依赖追踪器（防止长时会话中 REQUEST_UPDATE 导致集合无限膨胀）。
+class MoqtRequestIdTracker {
+ public:
+  static constexpr size_t kMaxSparseWindow = 2048;
+
+  bool Insert(uint64_t request_id) {
+    const uint64_t idx = request_id >> 1;
+    if (idx < contiguous_end_) {
+      return false;
+    }
+    if (!sparse_above_.insert(idx).second) {
+      return false;
+    }
+    while (!sparse_above_.empty() && *sparse_above_.begin() == contiguous_end_) {
+      sparse_above_.erase(sparse_above_.begin());
+      ++contiguous_end_;
+    }
+    while (sparse_above_.size() > kMaxSparseWindow) {
+      contiguous_end_ = *sparse_above_.begin() + 1;
+      sparse_above_.erase(sparse_above_.begin());
+    }
+    return true;
+  }
+
+  bool Contains(uint64_t request_id) const {
+    const uint64_t idx = request_id >> 1;
+    if (idx < contiguous_end_) {
+      return true;
+    }
+    return sparse_above_.count(idx) > 0;
+  }
+
+  void clear() {
+    contiguous_end_ = 0;
+    sparse_above_.clear();
+  }
+
+ private:
+  uint64_t contiguous_end_ = 0;
+  std::set<uint64_t> sparse_above_;
 };
 
 // draft-17 第 1.4.2 节对象位置结构（Group ID + Object ID）。
@@ -103,7 +146,8 @@ struct MoqtKeyValuePair {
                          std::vector<uint8_t>* out);
   static bool DecodeList(ArrayView<const uint8_t> data,
                          size_t* offset,
-                         std::vector<MoqtKeyValuePair>* out_items);
+                         std::vector<MoqtKeyValuePair>* out_items,
+                         bool* out_invalid_codepoint = nullptr);
 };
 
 // draft-17 第 9.4.1 节 SETUP 选项类型与第 14.4 节 Track/Object 属性类型常量。
@@ -266,7 +310,7 @@ struct MoqControlMessage {
   uint64_t goaway_timeout_ms = 0;
 
   // FETCH (0x16) / FETCH_OK (0x18) 字段（draft-17 第 9.14 / 9.15 节）。
-  uint64_t fetch_type = 0x01;  // 0x01=Standalone, 0x02=RelativeJoining, 0x03=AbsoluteJoining
+  uint64_t fetch_type = 0x01;  // 0x01=独立拉取，0x02=相对衔接拉取，0x03=绝对衔接拉取
   MoqtLocation fetch_start_location{};
   MoqtLocation fetch_end_location{};
   uint64_t joining_request_id = 0;
@@ -396,6 +440,7 @@ class MoqBweAdapter {
  private:
   DataRate min_bitrate_;
   DataRate max_bitrate_;
+  mutable std::mutex mu_;
   mutable DataRate app_limited_probe_rate_ = DataRate::Zero();
   mutable Timestamp last_probe_step_ = Timestamp::MinusInfinity();
 };
@@ -615,7 +660,8 @@ class MoqRelayBackend final : public ISessionBackend,
   std::map<uint64_t, OutboundBidiRequestState> outbound_requests_;
   std::map<uint64_t, InboundBidiRequestState> inbound_requests_;
   std::map<uint64_t, InboundUniStreamState> inbound_uni_streams_;
-  std::set<uint64_t> seen_server_request_ids_;
+  MoqtRequestIdTracker seen_server_request_ids_;
+  bool draining_deferred_inbound_requests_ = false;
   std::map<uint64_t, uint64_t> active_inbound_req_id_to_stream_;
   std::map<uint64_t, uint64_t> active_track_alias_to_stream_;
   std::set<uint64_t> inbound_published_aliases_;
@@ -638,7 +684,7 @@ class MoqRelayBackend final : public ISessionBackend,
   std::map<int, MoqDataChannelState> data_channels_;
   std::map<std::string, int> label_to_dc_id_;
   std::set<std::pair<std::string, int>> notified_remote_dc_peers_;
-  std::vector<std::pair<uint64_t, Timestamp>> ttl_data_streams_;
+  std::multimap<Timestamp, uint64_t> ttl_data_streams_;
   mutable std::mutex dc_handles_mu_;
   std::set<int> valid_dc_ids_;
 

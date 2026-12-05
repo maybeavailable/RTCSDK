@@ -229,6 +229,13 @@ int RtcVideoEngineImpl::RequestRemoteIdr(const std::string& remote_track_id) {
   return backend_->RequestRemoteKeyFrame(remote_track_id);
 }
 
+int RtcVideoEngineImpl::SetP2pCongestionControl(rtc_p2p_cc_algo_e algo) {
+  if (algo != RTC_P2P_CC_GOOG_CC && algo != RTC_P2P_CC_SCREAM) {
+    return RTC_ERR_INVALID_ARG;
+  }
+  return backend_->SetP2pCongestionControl(algo);
+}
+
 int RtcVideoEngineImpl::SetQuicCongestionControl(rtc_quic_cc_algo_e algo) {
   return backend_->SetQuicCongestionControl(algo);
 }
@@ -299,13 +306,14 @@ int RtcVideoEngineImpl::CloseDataChannel(int channel_id) {
 
 void RtcVideoEngineImpl::OnBackendConnectionState(rtc_connection_state_e state,
                                                   int reason_code) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(
-      SafeTask(cb_safety_.flag(), [this, state, reason_code]() {
+      SafeTask(cb_safety_.flag(), [this, obs, state, reason_code]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
-        observer_->OnConnectionState(state, reason_code);
+        obs->OnConnectionState(state, reason_code);
       }));
 }
 
@@ -364,7 +372,8 @@ void RtcVideoEngineImpl::OnBackendTargetTransferRate(
     }
   }
 
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   for (int i = 0; i < 2; ++i) {
@@ -373,9 +382,9 @@ void RtcVideoEngineImpl::OnBackendTargetTransferRate(
       const rtc_stream_layer_e c_layer =
           (i == 0) ? RTC_STREAM_LAYER_LOW : RTC_STREAM_LAYER_HIGH;
       queues_->callback()->PostTask(
-          SafeTask(cb_safety_.flag(), [this, c_layer, cur]() {
+          SafeTask(cb_safety_.flag(), [this, obs, c_layer, cur]() {
             RTC_DCHECK_RUN_ON(&cb_checker_);
-            observer_->OnEncoderBitrateAllocation(
+            obs->OnEncoderBitrateAllocation(
                 c_layer, cur.active, cur.target_bitrate_bps, cur.target_fps);
           }));
     }
@@ -383,15 +392,16 @@ void RtcVideoEngineImpl::OnBackendTargetTransferRate(
 }
 
 void RtcVideoEngineImpl::OnBackendForceKeyFrame(SpatialLayer layer) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   const rtc_stream_layer_e c_layer =
       (layer == SpatialLayer::kLow) ? RTC_STREAM_LAYER_LOW
                                     : RTC_STREAM_LAYER_HIGH;
-  queues_->callback()->PostTask(SafeTask(cb_safety_.flag(), [this, c_layer]() {
+  queues_->callback()->PostTask(SafeTask(cb_safety_.flag(), [this, obs, c_layer]() {
     RTC_DCHECK_RUN_ON(&cb_checker_);
-    observer_->OnEncoderForceIdr(c_layer);
+    obs->OnEncoderForceIdr(c_layer);
   }));
 }
 
@@ -399,13 +409,14 @@ void RtcVideoEngineImpl::OnBackendRemoteTrackPublished(
     const std::string& peer_id,
     const std::string& track_id,
     VideoCodec codec) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(
-      SafeTask(cb_safety_.flag(), [this, peer_id, track_id, codec]() {
+      SafeTask(cb_safety_.flag(), [this, obs, peer_id, track_id, codec]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
-        observer_->OnRemoteTrackPublished(
+        obs->OnRemoteTrackPublished(
             peer_id, track_id, static_cast<rtc_video_codec_e>(codec));
       }));
 }
@@ -413,24 +424,26 @@ void RtcVideoEngineImpl::OnBackendRemoteTrackPublished(
 void RtcVideoEngineImpl::OnBackendRemoteTrackUnpublished(
     const std::string& peer_id,
     const std::string& track_id) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(
-      SafeTask(cb_safety_.flag(), [this, peer_id, track_id]() {
+      SafeTask(cb_safety_.flag(), [this, obs, peer_id, track_id]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
-        observer_->OnRemoteTrackUnpublished(peer_id, track_id);
+        obs->OnRemoteTrackUnpublished(peer_id, track_id);
       }));
 }
 
 void RtcVideoEngineImpl::OnBackendDecodableFrame(const std::string& peer_id,
                                                  const std::string& track_id,
                                                  EncodedVideoFrame frame) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(SafeTask(
-      cb_safety_.flag(), [this, peer_id, track_id, f = std::move(frame)]() {
+      cb_safety_.flag(), [this, obs, peer_id, track_id, f = std::move(frame)]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
         rtc_encoded_frame_t c_frame{};
         c_frame.data = f.data.data();
@@ -442,18 +455,19 @@ void RtcVideoEngineImpl::OnBackendDecodableFrame(const std::string& peer_id,
                                                         : RTC_STREAM_LAYER_HIGH;
         c_frame.temporal_id = f.dep.temporal_id;
         c_frame.discardable = f.dep.discardable;
-        observer_->OnRemoteEncodedFrame(peer_id, track_id, c_frame);
+        obs->OnRemoteEncodedFrame(peer_id, track_id, c_frame);
       }));
 }
 
 void RtcVideoEngineImpl::OnBackendStatsSnapshot(
     const rtc_network_stats_t& stats) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
-  queues_->callback()->PostTask(SafeTask(cb_safety_.flag(), [this, stats]() {
+  queues_->callback()->PostTask(SafeTask(cb_safety_.flag(), [this, obs, stats]() {
     RTC_DCHECK_RUN_ON(&cb_checker_);
-    observer_->OnNetworkStats(stats);
+    obs->OnNetworkStats(stats);
   }));
 }
 
@@ -461,13 +475,14 @@ void RtcVideoEngineImpl::OnBackendLocalIceCandidate(
     const std::string& sdp_mid,
     int sdp_mline_index,
     const std::string& candidate) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(
-      SafeTask(cb_safety_.flag(), [this, sdp_mid, sdp_mline_index, candidate]() {
+      SafeTask(cb_safety_.flag(), [this, obs, sdp_mid, sdp_mline_index, candidate]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
-        observer_->OnLocalIceCandidate(sdp_mid, sdp_mline_index, candidate);
+        obs->OnLocalIceCandidate(sdp_mid, sdp_mline_index, candidate);
       }));
 }
 
@@ -476,15 +491,15 @@ void RtcVideoEngineImpl::OnBackendDataChannelState(
     int channel_id,
     const std::string& label,
     rtc_data_channel_state_e state) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(
       SafeTask(cb_safety_.flag(),
-               [this, peer_id, channel_id, label, state]() {
+               [this, obs, peer_id, channel_id, label, state]() {
                  RTC_DCHECK_RUN_ON(&cb_checker_);
-                 observer_->OnDataChannelState(peer_id, channel_id, label,
-                                               state);
+                 obs->OnDataChannelState(peer_id, channel_id, label, state);
                }));
 }
 
@@ -493,17 +508,18 @@ void RtcVideoEngineImpl::OnBackendDataChannelMessage(
     int channel_id,
     bool is_binary,
     std::vector<uint8_t> payload) {
-  if (observer_ == nullptr) {
+  IRtcEventObserver* const obs = observer_;
+  if (obs == nullptr) {
     return;
   }
   queues_->callback()->PostTask(SafeTask(
       cb_safety_.flag(),
-      [this, peer_id, channel_id, is_binary, buf = std::move(payload)]() {
+      [this, obs, peer_id, channel_id, is_binary, buf = std::move(payload)]() {
         RTC_DCHECK_RUN_ON(&cb_checker_);
         static constexpr uint8_t kEmptyByte = 0;
         const uint8_t* ptr = buf.empty() ? &kEmptyByte : buf.data();
-        observer_->OnDataChannelMessage(peer_id, channel_id, is_binary, ptr,
-                                        buf.size());
+        obs->OnDataChannelMessage(peer_id, channel_id, is_binary, ptr,
+                                  buf.size());
       }));
 }
 

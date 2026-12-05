@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "api/units.h"
@@ -121,6 +122,46 @@ struct NetworkControlUpdate {
     return congestion_window.has_value() || pacer_config.has_value() ||
            !probe_cluster_configs.empty() || target_rate.has_value();
   }
+};
+
+// WebRTC P2P 拥塞控制器在线热切换时的状态迁移快照。
+struct P2pCcMigrationState {
+  DataRate target_rate = DataRate::KilobitsPerSec(1500);
+  TimeDelta rtt = TimeDelta::Millis(50);
+  double loss_ratio = 0.0;
+  DataSize in_flight = DataSize::Zero();
+  bool network_available = false;
+};
+
+// WebRTC P2P 发送端拥塞控制多态抽象接口（支持 GoogCC 与 RFC 8298 SCReAM 无损切换）。
+class INetworkController {
+ public:
+  virtual ~INetworkController() = default;
+
+  virtual std::string_view Name() const = 0;
+
+  virtual NetworkControlUpdate OnNetworkAvailability(
+      Timestamp at_time,
+      bool network_available) = 0;
+  virtual NetworkControlUpdate OnSentPacket(const SentPacket& sent_packet) = 0;
+  virtual NetworkControlUpdate OnTransportPacketsFeedback(
+      const TransportPacketsFeedback& report) = 0;
+  virtual NetworkControlUpdate OnReceiverReport(Timestamp at_time,
+                                                uint8_t fraction_lost,
+                                                TimeDelta rtt) = 0;
+  virtual NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time,
+                                                     TimeDelta rtt) = 0;
+  virtual NetworkControlUpdate OnProcessInterval(Timestamp at_time) = 0;
+
+  // 同步发送端 RTP 平滑队列实时积压字节与预计排空延迟（供 SCReAM 媒体速率反压环路使用）。
+  virtual void UpdateRtpQueueStatus(DataSize /*queued_bytes*/,
+                                    TimeDelta /*expected_queue_delay*/) {}
+
+  virtual DataRate TargetRate() const = 0;
+  virtual P2pCcMigrationState ExportMigrationState() const = 0;
+  virtual NetworkControlUpdate ImportMigrationState(
+      const P2pCcMigrationState& state,
+      Timestamp at_time) = 0;
 };
 
 }  // namespace rtc

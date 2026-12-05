@@ -68,6 +68,12 @@ enum rtc_connection_state_e : int {
   RTC_CONN_STATE_FAILED = 5,
 };
 
+// 面向 WebRTC P2P 传输的可切换拥塞控制算法（兼容标准 RTCP TWCC 反馈，无需修改对端协议）。
+enum rtc_p2p_cc_algo_e : int {
+  RTC_P2P_CC_GOOG_CC = 0,  // 标准 WebRTC GoogCC（Trendline 延迟梯度 + AIMD，默认算法）
+  RTC_P2P_CC_SCREAM = 1,   // 爱立信 RFC 8298 / SCReAMv2（cwnd 自时钟包守恒 + qdelay 目标延迟 + 发送队列反压，推荐无线图传）
+};
+
 // 面向 IETF MoQ 传输的可热插拔 QUIC 拥塞控制算法。
 enum rtc_quic_cc_algo_e : int {
   RTC_QUIC_CC_BBR = 0,      // Google BBRv1（默认低延迟媒体拥塞控制算法）
@@ -75,6 +81,7 @@ enum rtc_quic_cc_algo_e : int {
   RTC_QUIC_CC_CUBIC = 2,    // 基于 RFC 9438 CUBIC + RFC 9406 HyStart++ 的拥塞控制算法
   RTC_QUIC_CC_COPA = 3,     // MIT / Meta mvfst Copa 面向目标延迟的拥塞控制算法
   RTC_QUIC_CC_NEWRENO = 4,  // 基于 RFC 9002 第 7 节的 NewReno AIMD 拥塞控制算法
+  RTC_QUIC_CC_SCREAM = 5,   // 爱立信 RFC 8298 / SCReAMv2 自时钟无线多媒体拥塞控制算法
 };
 
 // 通用数据通道生命周期状态（兼容 W3C RTCDataChannelState 与 IETF MoQ 数据轨道）。
@@ -117,10 +124,22 @@ using TransportMode = rtc_transport_mode_e;
 using VideoCodecType = rtc_video_codec_e;
 using StreamLayer = rtc_stream_layer_e;
 using ConnectionState = rtc_connection_state_e;
+using P2pCcAlgorithm = rtc_p2p_cc_algo_e;
 using QuicCcAlgorithm = rtc_quic_cc_algo_e;
 using DataChannelState = rtc_data_channel_state_e;
 using EncodedFrameView = rtc_encoded_frame_t;
 using NetworkStats = rtc_network_stats_t;
+
+// 返回内置 WebRTC P2P 拥塞控制算法的可读名称（零分配编译期常量视图）。
+constexpr std::string_view P2pCcAlgoName(rtc_p2p_cc_algo_e algo) noexcept {
+  switch (algo) {
+    case RTC_P2P_CC_GOOG_CC:
+      return "GoogCC";
+    case RTC_P2P_CC_SCREAM:
+      return "SCReAM";
+  }
+  return "Unknown";
+}
 
 // 返回内置 QUIC 拥塞控制算法的可读名称（零分配编译期常量视图）。
 constexpr std::string_view QuicCcAlgoName(rtc_quic_cc_algo_e algo) noexcept {
@@ -135,6 +154,8 @@ constexpr std::string_view QuicCcAlgoName(rtc_quic_cc_algo_e algo) noexcept {
       return "Copa";
     case RTC_QUIC_CC_NEWRENO:
       return "NewReno";
+    case RTC_QUIC_CC_SCREAM:
+      return "SCReAM";
   }
   return "Unknown";
 }

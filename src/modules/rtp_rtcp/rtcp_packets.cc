@@ -120,6 +120,77 @@ std::optional<RtcpReceiverReport> RtcpReceiverReport::Parse(
   return rr;
 }
 
+std::vector<uint8_t> RtcpSdes::Build() const {
+  const size_t sc = std::min<size_t>(chunks.size(), 31);
+  if (sc == 0) {
+    return {};
+  }
+  size_t total = 4;
+  for (size_t i = 0; i < sc; ++i) {
+    const size_t cname_len = std::min<size_t>(chunks[i].cname.size(), 255);
+    // 4 字节 SSRC + 1 字节类型(CNAME=1) + 1 字节长度 + 字符串 + 至少 1 字节 END(0)，补齐至 4 字节边界。
+    const size_t chunk_raw = 4 + 2 + cname_len + 1;
+    total += (chunk_raw + 3) & ~size_t{3};
+  }
+  std::vector<uint8_t> out(total, 0);
+  WriteRtcpHeader(out.data(), static_cast<uint8_t>(sc), rtcp_type::kSdes, total);
+  size_t off = 4;
+  for (size_t i = 0; i < sc; ++i) {
+    const size_t cname_len = std::min<size_t>(chunks[i].cname.size(), 255);
+    WriteBigEndian32(out.data() + off, chunks[i].ssrc);
+    out[off + 4] = 1;  // RFC 3550 第 6.5.1 节：CNAME 项类型 = 1
+    out[off + 5] = static_cast<uint8_t>(cname_len);
+    if (cname_len > 0) {
+      std::memcpy(out.data() + off + 6, chunks[i].cname.data(), cname_len);
+    }
+    const size_t chunk_raw = 4 + 2 + cname_len + 1;
+    off += (chunk_raw + 3) & ~size_t{3};
+  }
+  return out;
+}
+
+std::optional<RtcpSdes> RtcpSdes::Parse(ArrayView<const uint8_t> payload,
+                                        uint8_t source_count) {
+  RtcpSdes sdes;
+  const uint8_t* raw = payload.data();
+  const size_t len = payload.size();
+  size_t off = 0;
+  for (uint8_t i = 0; i < source_count; ++i) {
+    if (off + 4 > len) {
+      return std::nullopt;
+    }
+    Chunk chunk;
+    chunk.ssrc = ReadBigEndian32(raw + off);
+    off += 4;
+    bool terminated = false;
+    while (off < len) {
+      const uint8_t item_type = raw[off++];
+      if (item_type == 0) {
+        // 对齐至下一个 32 位字边界。
+        off = (off + 3) & ~size_t{3};
+        terminated = true;
+        break;
+      }
+      if (off >= len) {
+        return std::nullopt;
+      }
+      const uint8_t item_len = raw[off++];
+      if (off + item_len > len) {
+        return std::nullopt;
+      }
+      if (item_type == 1) {
+        chunk.cname.assign(reinterpret_cast<const char*>(raw + off), item_len);
+      }
+      off += item_len;
+    }
+    if (!terminated || off > len) {
+      return std::nullopt;
+    }
+    sdes.chunks.push_back(std::move(chunk));
+  }
+  return sdes;
+}
+
 // ======================= 通用 NACK 丢包重传请求（RFC 4585） =======================
 
 std::vector<uint8_t> RtcpNack::Build() const {
@@ -178,15 +249,19 @@ std::optional<RtcpNack> RtcpNack::Parse(ArrayView<const uint8_t> payload) {
   if (payload.size() < 12 || ((payload.size() - 8) % 4) != 0) {
     return std::nullopt;
   }
+  constexpr size_t kMaxParsedNackIds = 512;
   const uint8_t* raw = payload.data();
   RtcpNack nack;
   nack.sender_ssrc = ReadBigEndian32(raw);
   nack.media_ssrc = ReadBigEndian32(raw + 4);
-  for (size_t off = 8; off + 4 <= payload.size(); off += 4) {
+  for (size_t off = 8;
+       off + 4 <= payload.size() && nack.packet_ids.size() < kMaxParsedNackIds;
+       off += 4) {
     const uint16_t pid = ReadBigEndian16(raw + off);
     const uint16_t blp = ReadBigEndian16(raw + off + 2);
     nack.packet_ids.push_back(pid);
-    for (uint16_t bit = 0; bit < 16; ++bit) {
+    for (uint16_t bit = 0;
+         bit < 16 && nack.packet_ids.size() < kMaxParsedNackIds; ++bit) {
       if ((blp & (1u << bit)) != 0) {
         nack.packet_ids.push_back(static_cast<uint16_t>(pid + bit + 1));
       }
@@ -206,7 +281,8 @@ std::vector<uint8_t> RtcpPli::Build() const {
 }
 
 std::optional<RtcpPli> RtcpPli::Parse(ArrayView<const uint8_t> payload) {
-  if (payload.size() < 8) {
+  // RFC 4585 第 6.3.1 节：PLI 不携带额外 FCI，载荷长度固定为 8 字节（sender_ssrc + media_ssrc）。
+  if (payload.size() != 8) {
     return std::nullopt;
   }
   RtcpPli pli;
@@ -291,6 +367,16 @@ bool RtcpTransportFeedback::AddReceivedPacket(uint16_t sequence_number,
   const int64_t quantized_us =
       (timestamp.us() / kTwccDeltaScaleUs) * kTwccDeltaScaleUs;
   const Timestamp quantized_ts = Timestamp::Micros(quantized_us);
+  const int64_t ref_ticks = received_packets_.empty()
+                                ? (full_base_ticks_ *
+                                   (kTwccBaseScaleUs / kTwccDeltaScaleUs))
+                                : (received_packets_.back().receive_time.us() /
+                                   kTwccDeltaScaleUs);
+  const int64_t delta_ticks = (quantized_us / kTwccDeltaScaleUs) - ref_ticks;
+  // 若相邻到达时间跨度超出 16 位有符号增量范围（±8.19 秒），返回 false 通知上层立即切分新 TWCC 报告，杜绝增量截断失真。
+  if (delta_ticks < -32768 || delta_ticks > 32767) {
+    return false;
+  }
   for (auto& existing : received_packets_) {
     if (existing.sequence_number == sequence_number) {
       if (quantized_ts < existing.receive_time) {
@@ -354,20 +440,24 @@ std::vector<uint8_t> RtcpTransportFeedback::Build() const {
     const auto it = rx_map.find(seq);
     if (it == rx_map.end()) {
       symbols.push_back(0);
+    } else if (!it->second.IsFinite()) {
+      symbols.push_back(3);
     } else {
       const int64_t cur_ticks = it->second.us() / kTwccDeltaScaleUs;
-      const int64_t delta_ticks =
-          std::clamp<int64_t>(cur_ticks - prev_ticks, -32768, 32767);
-      prev_ticks += delta_ticks;
-
-      if (delta_ticks >= 0 && delta_ticks <= 255) {
+      const int64_t raw_delta = cur_ticks - prev_ticks;
+      if (raw_delta < -32768 || raw_delta > 32767) {
+        // draft-holmer-rmcat-transport-wide-cc-extensions-01 第 3.1.1 节：超出 16 位增量时编码为符号 3（已收包但无增量）。
+        symbols.push_back(3);
+      } else if (raw_delta >= 0 && raw_delta <= 255) {
+        prev_ticks += raw_delta;
         symbols.push_back(1);
-        deltas.push_back(static_cast<uint8_t>(delta_ticks));
+        deltas.push_back(static_cast<uint8_t>(raw_delta));
       } else {
+        prev_ticks += raw_delta;
         symbols.push_back(2);
         uint8_t b[2];
         WriteBigEndian16(
-            b, static_cast<uint16_t>(static_cast<int16_t>(delta_ticks)));
+            b, static_cast<uint16_t>(static_cast<int16_t>(raw_delta)));
         deltas.push_back(b[0]);
         deltas.push_back(b[1]);
       }
@@ -466,7 +556,8 @@ std::optional<RtcpTransportFeedback> RtcpTransportFeedback::Parse(
   fb.media_ssrc = ReadBigEndian32(raw + 4);
   fb.base_seq_no_ = ReadBigEndian16(raw + 8);
   fb.num_seq_no_ = ReadBigEndian16(raw + 10);
-  if (fb.num_seq_no_ == 0) {
+  // 限制单包 TWCC 最大状态跨度为 8192，防御恶意 Run-Length=65535 报文放大攻击。
+  if (fb.num_seq_no_ == 0 || fb.num_seq_no_ > 8192) {
     return std::nullopt;
   }
 
@@ -540,6 +631,10 @@ std::optional<RtcpTransportFeedback> RtcpTransportFeedback::Parse(
       cur_ticks += delta;
       fb.received_packets_.push_back(
           ReceivedPacket{seq, Timestamp::Micros(cur_ticks * kTwccDeltaScaleUs)});
+    } else if (sym == 3) {
+      // draft-holmer-rmcat-transport-wide-cc-extensions-01 第 3.1.1 节：符号 3（11）表示报文已到达但不携带增量字节。
+      fb.received_packets_.push_back(
+          ReceivedPacket{seq, Timestamp::MinusInfinity()});
     } else {
       return std::nullopt;
     }
@@ -595,6 +690,11 @@ ParsedCompoundRtcp ParseCompoundRtcp(ArrayView<const uint8_t> data) {
       case rtcp_type::kReceiverReport:
         if (auto rr = RtcpReceiverReport::Parse(body, fmt_or_rc)) {
           res.receiver_reports.push_back(std::move(*rr));
+        }
+        break;
+      case rtcp_type::kSdes:
+        if (auto sdes = RtcpSdes::Parse(body, fmt_or_rc)) {
+          res.sdes_packets.push_back(std::move(*sdes));
         }
         break;
       case rtcp_type::kRtpfb:

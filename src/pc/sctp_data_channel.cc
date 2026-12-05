@@ -12,6 +12,7 @@
 #include <openssl/rand.h>
 
 #include "modules/rtp_rtcp/byte_io.h"
+#include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
 
 namespace rtc {
@@ -47,6 +48,7 @@ constexpr uint16_t kParamOutgoingSsnResetReq = 0x000D;
 constexpr uint16_t kParamReconfigResponse = 0x0010;
 
 // RFC 6525 Re-configuration Response Result 编码。
+constexpr uint32_t kReconfigResultSuccessNothingToDo = 0;
 constexpr uint32_t kReconfigResultSuccessPerformed = 1;
 constexpr uint32_t kReconfigResultInProgress = 6;
 
@@ -208,6 +210,7 @@ void SctpDataChannelManager::ResetAssociationTransportState() {
   rttvar_us_ = 50'000;
   rto_us_ = 200'000;
   has_rtt_sample_ = false;
+  assoc_rtx_count_ = 0;
   t3_rtx_deadline_ = Timestamp::PlusInfinity();
 
   outbound_buffered_bytes_ = 0;
@@ -1811,11 +1814,12 @@ void SctpDataChannelManager::DeliverReassembledMessage(
     bool unordered,
     std::vector<uint8_t> payload) {
   if (unordered) {
+    // RFC 8832 第 5.1 节：DCEP 控制报文（OPEN/ACK）必须使用有序模式发送，拒绝无序 DCEP 注入。
     if (ppid == kPpidDcep) {
-      HandleDcepMessage(sid, payload);
-    } else {
-      DeliverUserPayloadOnStream(sid, ppid, std::move(payload));
+      RTC_LOG(kWarning) << "Rejected unordered DCEP message on sid=" << sid;
+      return;
     }
+    DeliverUserPayloadOnStream(sid, ppid, std::move(payload));
     return;
   }
 
@@ -1936,6 +1940,11 @@ void SctpDataChannelManager::HandleDcepMessage(
   std::string proto(
       reinterpret_cast<const char*>(payload.data() + 12 + label_len),
       proto_len);
+  // RFC 8832 第 5.1 节：Label 与 Protocol 字段必须为合法的 UTF-8 字符串。
+  if (!IsValidUtf8(label) || !IsValidUtf8(proto)) {
+    RTC_LOG(kWarning) << "Rejected DCEP OPEN with invalid UTF-8 label/protocol";
+    return;
+  }
 
   const int channel_id = next_channel_id_++;
   ChannelEntry entry;
@@ -2043,6 +2052,12 @@ void SctpDataChannelManager::DeliverUserPayloadOnStream(
       merged.insert(merged.end(), payload.begin(), payload.end());
       payload = std::move(merged);
     }
+  }
+  if (!is_binary &&
+      !IsValidUtf8(std::string_view(
+          reinterpret_cast<const char*>(payload.data()), payload.size()))) {
+    RTC_LOG(kWarning) << "Dropped SCTP WebRTC string message with invalid UTF-8";
+    return;
   }
 
   const auto cid_it = sid_to_channel_id_.find(sid);
@@ -2210,10 +2225,28 @@ void SctpDataChannelManager::HandleReconfigChunk(
           ReadBigEndian32(chunk_body.data() + off + 12);
 
       std::vector<uint16_t> sids;
-      for (size_t s_off = off + 16; s_off + 2 <= off + plen; s_off += 2) {
-        const uint16_t sid = ReadBigEndian16(chunk_body.data() + s_off);
-        if (sid < negotiated_mis_) {
-          sids.push_back(sid);
+      if (plen == 16) {
+        // RFC 6525 第 4.1 节：当 Outgoing SSN Reset Request 未列出任何流号时，重置所有活跃入站流。
+        std::set<uint16_t> all_sids;
+        for (const auto& [sid_k, cid_v] : sid_to_channel_id_) {
+          (void)cid_v;
+          if (sid_k < negotiated_mis_) {
+            all_sids.insert(sid_k);
+          }
+        }
+        for (const auto& [sid_k, exp_v] : next_expected_ssn_) {
+          (void)exp_v;
+          if (sid_k < negotiated_mis_) {
+            all_sids.insert(sid_k);
+          }
+        }
+        sids.assign(all_sids.begin(), all_sids.end());
+      } else {
+        for (size_t s_off = off + 16; s_off + 2 <= off + plen; s_off += 2) {
+          const uint16_t sid = ReadBigEndian16(chunk_body.data() + s_off);
+          if (sid < negotiated_mis_) {
+            sids.push_back(sid);
+          }
         }
       }
 
@@ -2257,6 +2290,9 @@ void SctpDataChannelManager::HandleReconfigChunk(
           inflight_outbound_reset_->last_sent_at = now;
           inflight_outbound_reset_->rtx_count = 1;
         } else {
+          const bool reset_succeeded =
+              (result == kReconfigResultSuccessNothingToDo ||
+               result == kReconfigResultSuccessPerformed);
           const std::vector<uint16_t> reset_sids =
               std::move(inflight_outbound_reset_->sids);
           inflight_outbound_reset_.reset();
@@ -2269,7 +2305,9 @@ void SctpDataChannelManager::HandleReconfigChunk(
               if (ch.sctp_sid.has_value() && *ch.sctp_sid == sid &&
                   !ch.outbound_reset_done) {
                 ch.outbound_reset_done = true;
-                ch.next_tx_ssn = 0;
+                if (reset_succeeded) {
+                  ch.next_tx_ssn = 0;
+                }
                 affected_cids.push_back(cid);
               }
             }
@@ -2433,6 +2471,7 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
 
   size_t newly_acked_bytes = 0;
   bool fast_rtx_triggered = false;
+  bool rtt_sampled_in_sack = false;
   for (auto it = outbound_chunks_.begin(); it != outbound_chunks_.end();) {
     const int64_t tsn_uw = it->first;
     OutboundDataChunk& ch = it->second;
@@ -2446,7 +2485,10 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
         flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
         ch.in_flight = false;
       }
-      if (ch.tx_count == 1 && ch.last_sent_at.IsFinite() && now.IsFinite()) {
+      // RFC 9260 第 6.3.1 节：每个 SACK 最多更新一次 RTT 样本，避免批量确认多分片时过度偏置 SRTT。
+      if (!rtt_sampled_in_sack && ch.tx_count == 1 &&
+          ch.last_sent_at.IsFinite() && now.IsFinite()) {
+        rtt_sampled_in_sack = true;
         const int64_t rtt =
             std::max<int64_t>(1000, (now - ch.last_sent_at).us());
         if (!has_rtt_sample_) {
@@ -2494,6 +2536,10 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
     } else {
       ++it;
     }
+  }
+
+  if (newly_acked_bytes > 0 || cum_ack_advanced) {
+    assoc_rtx_count_ = 0;
   }
 
   // RFC 4960 第 7.2.4 节：Fast Recovery 期间每个 RTT 最多减半一次 cwnd。
@@ -2568,6 +2614,26 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
         1000, 100LL << std::min<uint32_t>(handshake_rtx_count_, 4));
     if (last_handshake_tx_.IsFinite() &&
         (now - last_handshake_tx_) >= TimeDelta::Millis(backoff_ms)) {
+      if (handshake_rtx_count_ >= 10) {
+        // RFC 9260 第 8.1 节：超过 Association.Max.Retrans（10 次）仍无响应时中止挂起偶联并回收待发通道内存。
+        RTC_LOG(kWarning)
+            << "SCTP handshake exceeded max retransmissions, closing channels";
+        std::vector<std::pair<int, std::string>> to_close;
+        for (auto& [cid, ch] : channels_) {
+          if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
+            ch.state = RTC_DATA_CHANNEL_CLOSED;
+            to_close.emplace_back(cid, ch.config.label);
+          }
+        }
+        Shutdown();
+        for (const auto& [cid, label] : to_close) {
+          if (observer_ != nullptr) {
+            observer_->OnSctpDataChannelState(cid, label,
+                                              RTC_DATA_CHANNEL_CLOSED);
+          }
+        }
+        return;
+      }
       ++handshake_rtx_count_;
       if (assoc_state_ == AssocState::kCookieWait) {
         SendInitChunk(now);
@@ -2595,7 +2661,7 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
   // 3. 检查 PR-SCTP 报文生存期超时并推进 FORWARD-TSN。
   CheckAbandonedAndSendForwardTsn(now);
 
-  // 4. 驱动未确认 RE-CONFIG Outgoing SSN Reset Request 重传定时器（RFC 6525 第 5.1.1 节）。
+  // 4. 驱动未确认 RE-CONFIG Outgoing SSN Reset Request 重传定时器（RFC 6525 第 5.1.1 节，设最大 10 次上限防泄漏）。
   if (inflight_outbound_reset_.has_value()) {
     const uint32_t shift =
         (inflight_outbound_reset_->rtx_count > 0)
@@ -2606,7 +2672,29 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
     if (!inflight_outbound_reset_->last_sent_at.IsFinite() ||
         (now - inflight_outbound_reset_->last_sent_at) >=
             TimeDelta::Micros(reconfig_timeout_us)) {
-      SendInflightOutboundReset(now);
+      if (inflight_outbound_reset_->rtx_count >= 10) {
+        const std::vector<uint16_t> timed_out_sids =
+            std::move(inflight_outbound_reset_->sids);
+        inflight_outbound_reset_.reset();
+        std::vector<int> affected_cids;
+        for (uint16_t sid : timed_out_sids) {
+          outbound_reset_pending_sids_.erase(sid);
+          abandoned_ordered_streams_.erase(sid);
+          for (auto& [cid, ch] : channels_) {
+            if (ch.sctp_sid.has_value() && *ch.sctp_sid == sid) {
+              ch.outbound_reset_done = true;
+              ch.inbound_reset_done = true;
+              affected_cids.push_back(cid);
+            }
+          }
+        }
+        for (int cid : affected_cids) {
+          FinalizeChannelCloseIfReady(cid);
+        }
+        PumpOutboundStreamResetQueue(now);
+      } else {
+        SendInflightOutboundReset(now);
+      }
     }
   } else if (!queued_outbound_reset_sids_.empty()) {
     PumpOutboundStreamResetQueue(now);
@@ -2614,6 +2702,25 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
 
   // 5. 驱动 T3-rtx 超时重传定时器（同时覆盖 DATA 重传与未确认 FORWARD-TSN 重传）。
   if (t3_rtx_deadline_.IsFinite() && now >= t3_rtx_deadline_) {
+    if (++assoc_rtx_count_ > 10) {
+      RTC_LOG(kWarning) << "SCTP association exceeded T3-rtx max retransmits, "
+                           "aborting association";
+      std::vector<std::pair<int, std::string>> to_close;
+      for (auto& [cid, ch] : channels_) {
+        if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
+          ch.state = RTC_DATA_CHANNEL_CLOSED;
+          to_close.emplace_back(cid, ch.config.label);
+        }
+      }
+      Shutdown();
+      for (const auto& [cid, label] : to_close) {
+        if (observer_ != nullptr) {
+          observer_->OnSctpDataChannelState(cid, label,
+                                            RTC_DATA_CHANNEL_CLOSED);
+        }
+      }
+      return;
+    }
     bool marked_any = false;
     for (auto& [tsn, ch] : outbound_chunks_) {
       (void)tsn;

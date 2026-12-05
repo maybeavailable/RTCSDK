@@ -8,6 +8,7 @@
 //   - PacingController（平滑发送控制器）
 //   - TaskQueuePacedSender（运行于独立 PacerQueue 上的平滑发送器）
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -194,6 +195,7 @@ class PacingController {
 
   void EnqueuePacket(std::unique_ptr<RtpPacket> packet,
                      RtpPacketMediaType type);
+  void Clear();
 
   Timestamp NextSendTime() const;
   void ProcessPackets();
@@ -244,24 +246,36 @@ class TaskQueuePacedSender {
   TaskQueuePacedSender& operator=(const TaskQueuePacedSender&) = delete;
 
   void EnsureStarted();
+  void Clear();
   void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
   void CreateProbeClusters(std::vector<ProbeClusterConfig> clusters);
   void SetCongestionWindow(DataSize cwnd);
   void UpdateOutstandingData(DataSize in_flight);
+
+  DataSize QueueSizeData() const {
+    return DataSize::Bytes(queued_bytes_.load(std::memory_order_relaxed));
+  }
+  TimeDelta ExpectedQueueTime() const {
+    return TimeDelta::Micros(
+        expected_queue_time_us_.load(std::memory_order_relaxed));
+  }
 
   void EnqueuePackets(
       std::vector<std::pair<RtpPacketMediaType, std::unique_ptr<RtpPacket>>>
           packets);
 
  private:
+  void RefreshQueueMetricsOnPacerQueue();
   void MaybeProcessPackets(Timestamp scheduled_process_time);
 
   Clock* const clock_;
   TaskQueueBoost* const pacer_queue_;
   SequenceChecker pacer_checker_;
   PacingController pacing_controller_;
-  boost::asio::steady_timer process_timer_;
+  std::unique_ptr<boost::asio::steady_timer> process_timer_;
   Timestamp next_process_time_ = Timestamp::MinusInfinity();
+  std::atomic<int64_t> queued_bytes_{0};
+  std::atomic<int64_t> expected_queue_time_us_{0};
   ScopedTaskSafety safety_;
 };
 

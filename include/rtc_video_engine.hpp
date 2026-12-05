@@ -97,6 +97,9 @@ struct EngineConfig {
   uint32_t low_layer_max_bps = 450'000;
   uint32_t moq_delivery_timeout_ms = 250;
 
+  // WebRTC P2P 拥塞控制配置（默认 GoogCC；无线图传等快变抖动信道推荐设为 RTC_P2P_CC_SCREAM）。
+  rtc_p2p_cc_algo_e p2p_cc_algo = RTC_P2P_CC_GOOG_CC;
+
   // 可插拔 QUIC 拥塞控制配置（用于 MoQ 传输模式）。
   // 若 `custom_quic_cc_factory` 非空，则优先于 `quic_cc_algo` 生效。
   rtc_quic_cc_algo_e quic_cc_algo = RTC_QUIC_CC_BBR;
@@ -194,6 +197,9 @@ class RTC_SDK_API RtcVideoEngine {
                                     rtc_stream_layer_e preferred_layer) = 0;
   virtual int UnsubscribeTrack(const std::string& remote_track_id) = 0;
   virtual int RequestRemoteIdr(const std::string& remote_track_id) = 0;
+
+  // 在 WebRTC P2P 会话运行时热切换拥塞控制模块（无缝迁移目标码率、RTT 与在途字节状态）。
+  virtual int SetP2pCongestionControl(rtc_p2p_cc_algo_e algo) = 0;
 
   // 在 MoQ 会话运行时热切换 QUIC 拥塞控制模块。
   virtual int SetQuicCongestionControl(rtc_quic_cc_algo_e algo) = 0;

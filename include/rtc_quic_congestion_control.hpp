@@ -8,6 +8,7 @@
 //   - CUBIC   （RTC_QUIC_CC_CUBIC，符合 RFC 9438 与 RFC 9406 HyStart++ 标准）
 //   - Copa    （RTC_QUIC_CC_COPA，以延迟为目标的实时视频拥塞控制）
 //   - NewReno （RTC_QUIC_CC_NEWRENO，符合 RFC 9002 第 7 节标准）
+//   - SCReAM  （RTC_QUIC_CC_SCREAM，符合爱立信 RFC 8298 / SCReAMv2 自时钟无线视频拥塞控制）
 // 外部自定义拥塞控制器同样可通过实现 `IQuicCongestionController` 与
 // `IQuicCongestionControllerFactory` 接口接入。
 

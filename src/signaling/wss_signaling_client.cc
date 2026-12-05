@@ -656,9 +656,23 @@ void BoostBeastSignalingClient::DoReadLoop(
       Fail(sess, ec.value(), "WS closed");
       return;
     }
+    const bool got_text =
+        (sess->use_tls && sess->ws_tls)
+            ? sess->ws_tls->got_text()
+            : (sess->ws_plain ? sess->ws_plain->got_text() : false);
+    if (!got_text) {
+      // RFC 6455 第 5.6 / 7.4.1 节：信令子协议仅接受 UTF-8 文本帧，拒绝二进制帧（1003）。
+      sess->read_buf.consume(sess->read_buf.size());
+      Fail(sess, 1003, "WS binary frame not supported");
+      return;
+    }
     const std::string msg =
         boost::beast::buffers_to_string(sess->read_buf.data());
     sess->read_buf.consume(sess->read_buf.size());
+    if (!IsValidUtf8(msg)) {
+      Fail(sess, 1007, "WS invalid UTF-8 text payload");
+      return;
+    }
     std::function<void(const std::string&)> cb;
     {
       std::lock_guard<std::mutex> lk(cb_mu_);

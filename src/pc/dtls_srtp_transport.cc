@@ -187,7 +187,7 @@ bool SrtpSessionPair::SetupKeys(
 namespace {
 
 size_t ProtectionTrailerSize(SrtpPacketType type) {
-  // SRTCP also appends a 32-bit index.
+  // SRTCP 额外追加 32 位索引字段。
   return type == SrtpPacketType::kRtcp ? SRTP_MAX_TRAILER_LEN + 4
                                        : SRTP_MAX_TRAILER_LEN;
 }
@@ -198,7 +198,7 @@ bool ValidSrtpSize(SrtpPacketType type, size_t size, size_t trailer_size) {
   return size >= header_size && size <= kMaxLength - trailer_size;
 }
 
-// Own the writable storage until ICE or the receive observer returns.
+// 持有可写报文存储区直至 ICE 发送或解密观察者回调返回。
 class SrtpPacketStorage {
  public:
   SrtpPacketStorage(PacketSlabPool& pool, size_t capacity) {
@@ -309,9 +309,9 @@ int DgramBioWrite(BIO* bio, const char* in, int inl) {
     return -1;
   }
   BIO_clear_retry_flags(bio);
-  (void)ice->SendPacket(MakeArrayView(reinterpret_cast<const uint8_t*>(in),
-                                      static_cast<size_t>(inl)));
-  return inl;
+  const int sent = ice->SendPacket(MakeArrayView(
+      reinterpret_cast<const uint8_t*>(in), static_cast<size_t>(inl)));
+  return sent > 0 ? inl : -1;
 }
 
 long DgramBioCtrl(BIO* /*bio*/, int cmd, long /*num*/, void* /*ptr*/) {
@@ -320,7 +320,7 @@ long DgramBioCtrl(BIO* /*bio*/, int cmd, long /*num*/, void* /*ptr*/) {
       return 1;
     case BIO_CTRL_DGRAM_QUERY_MTU:
     case BIO_CTRL_DGRAM_GET_FALLBACK_MTU:
-      return 1400;
+      return 1200;
     default:
       return 0;
   }
@@ -371,6 +371,14 @@ DtlsSrtpTransport::DtlsSrtpTransport(Clock* clock,
   ssl_ctx_ = SSL_CTX_new(DTLS_method());
   if (ssl_ctx_ != nullptr && local_cert_) {
     SSL_CTX_set_min_proto_version(ssl_ctx_, DTLS1_2_VERSION);
+    // RFC 8827 第 6.5 节：严禁握手后 DTLS 重协商（阻断绕过 SDP 指纹校验的证书替换攻击），并强制前向安全 ECDHE AEAD 套件。
+    SSL_CTX_set_options(ssl_ctx_,
+                        SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_cipher_list(
+        ssl_ctx_,
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384");
     SSL_CTX_use_certificate(ssl_ctx_, local_cert_->x509());
     SSL_CTX_use_PrivateKey(ssl_ctx_, local_cert_->pkey());
     SSL_CTX_set_verify(ssl_ctx_,
@@ -452,8 +460,8 @@ void DtlsSrtpTransport::StartHandshakeIfReady() {
     return;
   }
   SSL_set_options(ssl_, SSL_OP_NO_QUERY_MTU);
-  SSL_set_mtu(ssl_, 1280);
-  DTLS_set_link_mtu(ssl_, 1280);
+  SSL_set_mtu(ssl_, 1200);
+  DTLS_set_link_mtu(ssl_, 1200);
 
   read_bio_ = BIO_new(BIO_s_mem());
   write_bio_ = BIO_new(GetDgramWriteBioMethod());
@@ -553,8 +561,8 @@ void DtlsSrtpTransport::DriveDtlsHandshake() {
     }
     ++timer_generation_;
     timer_scheduled_ = false;
-    SSL_set_mtu(ssl_, 1400);
-    DTLS_set_link_mtu(ssl_, 1400);
+    SSL_set_mtu(ssl_, 1200);
+    DTLS_set_link_mtu(ssl_, 1200);
     handshake_complete_.store(true, std::memory_order_release);
     RTC_LOG(kInfo) << "DTLS-SRTP handshake verified and SRTP keys installed";
     if (observer_ != nullptr) {
@@ -741,8 +749,13 @@ bool DtlsSrtpTransport::ExportAndInstallSrtpKeys() {
 
 void DtlsSrtpTransport::OnLocalCandidateGathered(
     const IceCandidate& candidate) {
-  if (on_candidate_gathered_) {
-    on_candidate_gathered_(candidate);
+  std::function<void(const IceCandidate&)> cb;
+  {
+    std::lock_guard<std::mutex> lk(candidate_cb_mu_);
+    cb = on_candidate_gathered_;
+  }
+  if (cb) {
+    cb(candidate);
   }
 }
 
@@ -951,7 +964,8 @@ bool RtpDemuxer::OnRtpPacket(const RtpPacket& packet, Timestamp receive_time) {
 std::string PureVideoSdpDescription::Serialize() const {
   std::ostringstream sdp;
   sdp << "v=0\r\n"
-      << "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n"
+      << "o=- " << session_id << " " << session_version
+      << " IN IP4 127.0.0.1\r\n"
       << "s=-\r\n"
       << "t=0 0\r\n";
 
@@ -1688,6 +1702,9 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       m.ext_map = sc.parsed_ext_map;
     } else if (saw_session_extmap) {
       m.ext_map = session_ext_map;
+    } else {
+      // RFC 8285 第 6 节：对端未提供任何 a=extmap 时禁止在 Answer 中单方面注入未协商的头部扩展。
+      m.ext_map = RtpHeaderExtensionMap{};
     }
 
     if (preferred_codec == VideoCodec::kH265 && !sc.h265_pts.empty()) {

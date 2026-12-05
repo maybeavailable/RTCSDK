@@ -526,6 +526,24 @@ void EmbeddedMoqRelayServer::OnServerStreamStopSending(
     CloseAndEraseSession(session_id, kMoqtErrProtocolViolation);
     return;
   }
+  if ((stream_id & 0x02u) != 0) {
+    // 订阅者对服务端打开的下行单向媒体流发送 STOP_SENDING 时，及时从上游扇出列表摘除，停止无效写入。
+    for (auto& [pub_id, pub_peer] : sessions_) {
+      (void)pub_id;
+      for (auto& [up_sid, fanout] : pub_peer->inbound_uni_streams) {
+        (void)up_sid;
+        for (auto tit = fanout.downstream_targets.begin();
+             tit != fanout.downstream_targets.end();) {
+          if (tit->first == session_id && tit->second == stream_id) {
+            tit = fanout.downstream_targets.erase(tit);
+          } else {
+            ++tit;
+          }
+        }
+      }
+    }
+    return;
+  }
   RemoveClientRequestStream(it->second.get(), stream_id);
 }
 
@@ -683,6 +701,15 @@ void EmbeddedMoqRelayServer::HandleUpstreamSubResponseBytes(
       break;
     }
     buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(consumed));
+    if (msg->type == MoqControlMessageType::kSubscribeOk) {
+      if (peer->upstream_low_sub_sid.has_value() &&
+          *peer->upstream_low_sub_sid == stream_id) {
+        peer->upstream_low_alias = msg->track_alias;
+      } else if (peer->upstream_high_sub_sid.has_value() &&
+                 *peer->upstream_high_sub_sid == stream_id) {
+        peer->upstream_high_alias = msg->track_alias;
+      }
+    }
   }
   if (fin) {
     peer->upstream_sub_rx_bufs.erase(stream_id);
@@ -889,6 +916,7 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
   }
 
   const std::string required_token = GetRequiredAuthTokenCopy();
+  bool any_req_id_registered = false;
 
   while (!rst.rx_buf.empty()) {
     size_t consumed = 0;
@@ -906,8 +934,6 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
     if (!msg.has_value()) {
       break;
     }
-    rst.rx_buf.erase(rst.rx_buf.begin(),
-                     rst.rx_buf.begin() + static_cast<ptrdiff_t>(consumed));
 
     if (!required_token.empty() && !peer->authenticated) {
       if (!msg->parameters.authorization_tokens.empty() &&
@@ -937,6 +963,17 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
       CloseAndEraseSession(peer->session_id, kMoqtErrInvalidRequestId);
       return;
     }
+    // draft-17 第 9.2 节：若依赖的前置 Request ID 所在双向流尚未到达，保留缓冲区等待其先完成注册。
+    if (msg->required_request_id_delta > 0) {
+      const uint64_t dep_id =
+          msg->request_id - 2 * msg->required_request_id_delta;
+      if (!peer->seen_client_request_ids.Contains(dep_id)) {
+        break;
+      }
+    }
+
+    rst.rx_buf.erase(rst.rx_buf.begin(),
+                     rst.rx_buf.begin() + static_cast<ptrdiff_t>(consumed));
 
     ClientRequestStreamState* target_rst = &rst;
     if (rst.role == ClientRequestStreamState::Role::kUnparsed) {
@@ -944,24 +981,20 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         // 支持在新双向流上通过引用活跃 request_id 发送 REQUEST_UPDATE。
         uint64_t target_req_id = 0;
         if (msg->required_request_id_delta > 0) {
-          if (!peer->seen_client_request_ids.insert(msg->request_id).second) {
+          if (!peer->seen_client_request_ids.Insert(msg->request_id)) {
             CloseAndEraseSession(peer->session_id, kMoqtErrInvalidRequestId);
             return;
           }
+          any_req_id_registered = true;
           target_req_id =
               msg->request_id - 2 * msg->required_request_id_delta;
-          if (peer->seen_client_request_ids.count(target_req_id) == 0) {
-            CloseAndEraseSession(peer->session_id,
-                                 kMoqtErrInvalidRequiredRequestId);
-            return;
-          }
         } else if (peer->active_client_req_id_to_stream.count(msg->request_id) >
                    0) {
           target_req_id = msg->request_id;
         } else {
           CloseAndEraseSession(
               peer->session_id,
-              peer->seen_client_request_ids.count(msg->request_id) > 0
+              peer->seen_client_request_ids.Contains(msg->request_id)
                   ? kMoqtErrInvalidRequestId
                   : kMoqtErrProtocolViolation);
           return;
@@ -976,7 +1009,7 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
           err.reason_phrase = "request closed";
           peer->quic->WriteStream(stream_id, err.Encode(), /*fin=*/true);
           peer->client_request_streams.erase(stream_id);
-          return;
+          break;
         }
         const auto orig_it =
             peer->client_request_streams.find(active_it->second);
@@ -987,25 +1020,17 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
           err.reason_phrase = "request closed";
           peer->quic->WriteStream(stream_id, err.Encode(), /*fin=*/true);
           peer->client_request_streams.erase(stream_id);
-          return;
+          break;
         }
         rst.role = ClientRequestStreamState::Role::kDetachedRequestUpdate;
         rst.initial_request_id = msg->request_id;
         target_rst = &orig_it->second;
       } else {
-        if (!peer->seen_client_request_ids.insert(msg->request_id).second) {
+        if (!peer->seen_client_request_ids.Insert(msg->request_id)) {
           CloseAndEraseSession(peer->session_id, kMoqtErrInvalidRequestId);
           return;
         }
-        if (msg->required_request_id_delta > 0) {
-          const uint64_t dep_id =
-              msg->request_id - 2 * msg->required_request_id_delta;
-          if (peer->seen_client_request_ids.count(dep_id) == 0) {
-            CloseAndEraseSession(peer->session_id,
-                                 kMoqtErrInvalidRequiredRequestId);
-            return;
-          }
-        }
+        any_req_id_registered = true;
         rst.initial_request_id = msg->request_id;
         peer->active_client_req_id_to_stream[msg->request_id] = stream_id;
       }
@@ -1013,19 +1038,11 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
       CloseAndEraseSession(peer->session_id, kMoqtErrProtocolViolation);
       return;
     } else {
-      if (!peer->seen_client_request_ids.insert(msg->request_id).second) {
+      if (!peer->seen_client_request_ids.Insert(msg->request_id)) {
         CloseAndEraseSession(peer->session_id, kMoqtErrInvalidRequestId);
         return;
       }
-      if (msg->required_request_id_delta > 0) {
-        const uint64_t dep_id =
-            msg->request_id - 2 * msg->required_request_id_delta;
-        if (peer->seen_client_request_ids.count(dep_id) == 0) {
-          CloseAndEraseSession(peer->session_id,
-                               kMoqtErrInvalidRequiredRequestId);
-          return;
-        }
-      }
+      any_req_id_registered = true;
       if (rst.role == ClientRequestStreamState::Role::kDetachedRequestUpdate) {
         CloseAndEraseSession(peer->session_id, kMoqtErrProtocolViolation);
         return;
@@ -1127,6 +1144,11 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         rst.ns = msg->track_namespace;
         rst.track_name = msg->track_name;
         rst.published_track_alias = msg->track_alias;
+        if (msg->track_name == "video/low") {
+          peer->upstream_low_alias = msg->track_alias;
+        } else if (msg->track_name == "video/high") {
+          peer->upstream_high_alias = msg->track_alias;
+        }
         MoqControlMessage pok;
         pok.type = MoqControlMessageType::kPublishOk;
         peer->quic->WriteStream(stream_id, pok.Encode(), /*fin=*/false);
@@ -1237,7 +1259,7 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         }
         if (close_detached_stream) {
           peer->client_request_streams.erase(stream_id);
-          return;
+          break;
         }
         break;
       }
@@ -1248,7 +1270,7 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         rok.type = MoqControlMessageType::kRequestOk;
         peer->quic->WriteStream(stream_id, rok.Encode(), /*fin=*/true);
         peer->client_request_streams.erase(stream_id);
-        return;
+        break;
       }
 
       case MoqControlMessageType::kFetch:
@@ -1260,8 +1282,39 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         err.reason_phrase = "unsupported request";
         peer->quic->WriteStream(stream_id, err.Encode(), /*fin=*/true);
         peer->client_request_streams.erase(stream_id);
+        break;
+      }
+    }
+    if (peer->client_request_streams.find(stream_id) ==
+        peer->client_request_streams.end()) {
+      break;
+    }
+  }
+
+  const uint64_t peer_sid = peer->session_id;
+  if (any_req_id_registered && !peer->draining_deferred_requests) {
+    peer->draining_deferred_requests = true;
+    std::vector<uint64_t> pending_sids;
+    for (const auto& [cand_sid, cand_rst] : peer->client_request_streams) {
+      if (cand_sid != stream_id && !cand_rst.rx_buf.empty()) {
+        pending_sids.push_back(cand_sid);
+      }
+    }
+    for (uint64_t cand_sid : pending_sids) {
+      const auto sess_it = sessions_.find(peer_sid);
+      if (sess_it == sessions_.end()) {
         return;
       }
+      PeerSession* cur_peer = sess_it->second.get();
+      const auto rit = cur_peer->client_request_streams.find(cand_sid);
+      if (rit != cur_peer->client_request_streams.end() &&
+          !rit->second.rx_buf.empty()) {
+        HandleClientRequestBytes(cur_peer, cand_sid, {}, rit->second.fin_received);
+      }
+    }
+    const auto sess_it = sessions_.find(peer_sid);
+    if (sess_it != sessions_.end()) {
+      sess_it->second->draining_deferred_requests = false;
     }
   }
   // 严禁在客户端双向请求流发送半关闭 FIN 时调用 RemoveClientRequestStream！
@@ -1426,12 +1479,25 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
       }
       return;
     } else {
+      if (hdr->track_alias != publisher->upstream_low_alias &&
+          hdr->track_alias != publisher->upstream_high_alias) {
+        fanout.header_buf.clear();
+        if (publisher->quic) {
+          publisher->quic->StopSending(stream_id, 0);
+        }
+        if (fanout.fin_received) {
+          publisher->inbound_uni_streams.erase(stream_id);
+        }
+        return;
+      }
       const Timestamp now = clock_->CurrentTime();
       if (!publisher->first_media_time.IsFinite()) {
         publisher->first_media_time = now;
       }
       const SpatialLayer stream_layer =
-          (hdr->track_alias == 1) ? SpatialLayer::kLow : SpatialLayer::kHigh;
+          (hdr->track_alias == publisher->upstream_low_alias)
+              ? SpatialLayer::kLow
+              : SpatialLayer::kHigh;
       const size_t lidx = (stream_layer == SpatialLayer::kHigh) ? 1 : 0;
       publisher->largest_group[lidx] =
           std::max(publisher->largest_group[lidx],
@@ -1468,8 +1534,9 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
             continue;
           }
           const SpatialLayer in_layer =
-              (in_fan.header.track_alias == 1) ? SpatialLayer::kLow
-                                               : SpatialLayer::kHigh;
+              (in_fan.header.track_alias == publisher->upstream_low_alias)
+                  ? SpatialLayer::kLow
+                  : SpatialLayer::kHigh;
           if (in_layer == keep_layer) {
             continue;
           }
@@ -1500,7 +1567,7 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
                tit != in_fan.downstream_targets.end();) {
             if (tit->first == slow_sub_id) {
               if (slow_quic != nullptr) {
-                slow_quic->ResetStream(tit->second, 0x02 /* DELIVERY_TIMEOUT */);
+                slow_quic->ResetStream(tit->second, 0x02 /* 投递超时 */);
               }
               tit = in_fan.downstream_targets.erase(tit);
             } else {

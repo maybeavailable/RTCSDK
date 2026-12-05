@@ -10,6 +10,7 @@
 
 #include "api/units.h"
 #include "modules/congestion_controller/goog_cc/goog_cc_controller.h"
+#include "modules/congestion_controller/scream/scream_controller.h"
 #include "modules/pacing/pacing_module.h"
 #include "modules/rtp_rtcp/byte_io.h"
 #include "modules/rtp_rtcp/flexfec_codec.h"
@@ -437,7 +438,7 @@ TEST(TransportCryptoTest, InPlaceSrtpAndSrtcpAtSlabCapacity) {
     plaintext[0] = 0x80;
     plaintext[1] = rtcp ? 204 : 96;
     if (rtcp) {
-      // APP packets have a 32-bit word length.
+      // RTCP APP 报文要求按 32 位字对齐长度。
       plaintext.resize(plaintext_size - plaintext_size % 4);
       WriteBigEndian16(plaintext.data() + 2, plaintext.size() / 4 - 1);
     }
@@ -1002,13 +1003,13 @@ TEST(MoqQuicTest, MoqBweBdpAndSlidingLossAccuracy) {
   EXPECT_NEAR(rate.loss_rate_ratio, 0.08, 1e-6);
 }
 
-// 14. 验证全部 5 种主流可插拔 QUIC 拥塞控制模块
-//     （BBRv1、BBRv2、CUBIC+HyStart++、Copa、NewReno）及热切换状态平滑继承。
+// 14. 验证全部 6 种主流可插拔 QUIC 拥塞控制模块
+//     （BBRv1、BBRv2、CUBIC+HyStart++、Copa、NewReno、SCReAM）及热切换状态平滑继承。
 TEST(MoqQuicTest, PluggableCongestionControlAllFiveAlgorithmsAndHotSwap) {
   constexpr size_t kMss = 1200;
   const rtc_quic_cc_algo_e algos[] = {
-      RTC_QUIC_CC_BBR,     RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,
-      RTC_QUIC_CC_COPA,    RTC_QUIC_CC_NEWRENO,
+      RTC_QUIC_CC_BBR,  RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,
+      RTC_QUIC_CC_COPA, RTC_QUIC_CC_NEWRENO, RTC_QUIC_CC_SCREAM,
   };
 
   // 第一部分：对全部 5 种拥塞控制算法分别进行闭环瓶颈链路仿真
@@ -1095,8 +1096,8 @@ TEST(MoqQuicTest, PluggableCongestionControlAllFiveAlgorithmsAndHotSwap) {
   active_cc->ImportMigrationState(seed, 2'000'000);
 
   const rtc_quic_cc_algo_e swap_chain[] = {
-      RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC, RTC_QUIC_CC_COPA,
-      RTC_QUIC_CC_NEWRENO, RTC_QUIC_CC_BBR,
+      RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,  RTC_QUIC_CC_COPA,
+      RTC_QUIC_CC_NEWRENO, RTC_QUIC_CC_SCREAM, RTC_QUIC_CC_BBR,
   };
   int64_t t_us = 2'100'000;
   for (rtc_quic_cc_algo_e next_algo : swap_chain) {
@@ -1111,6 +1112,99 @@ TEST(MoqQuicTest, PluggableCongestionControlAllFiveAlgorithmsAndHotSwap) {
     active_cc = std::move(next_cc);
     t_us += 50'000;
   }
+}
+
+// 14b. 验证爱立信 RFC 8298 / SCReAMv2 P2P 拥塞控制器：
+//      无线 HARQ 微突发滤波、自时钟 cwnd 增长、断崖排队收敛、RTP 队列反压及与 GoogCC 双向热迁移。
+TEST(ScreamControllerTest, WirelessJitterFilteringCliffBackoffAndMigration) {
+  ScreamConfig cfg;
+  cfg.min_bitrate = DataRate::KilobitsPerSec(150);
+  cfg.start_bitrate = DataRate::KilobitsPerSec(1000);
+  cfg.max_bitrate = DataRate::KilobitsPerSec(5000);
+  cfg.qdelay_target = TimeDelta::Millis(40);
+  cfg.max_rtp_queue_delay = TimeDelta::Millis(45);
+
+  ScreamNetworkController scream(cfg);
+  int64_t now_us = 1'000'000;
+  auto init_upd =
+      scream.OnNetworkAvailability(Timestamp::Micros(now_us), /*available=*/true);
+  ASSERT_TRUE(init_upd.congestion_window.has_value());
+  ASSERT_TRUE(init_upd.target_rate.has_value());
+
+  // 阶段 1：模拟 3.5 Mbps 低延迟无线信道，附带 8ms Wi-Fi A-MPDU 帧聚合微抖动，码率应快速爬升且不被抖动误杀。
+  int64_t seq = 1;
+  for (int round = 0; round < 18; ++round) {
+    TransportPacketsFeedback fb;
+    const int64_t cwnd_b = scream.CongestionWindow().bytes();
+    const size_t n_pkts =
+        static_cast<size_t>(std::clamp<int64_t>(cwnd_b / 1200, 3, 24));
+    fb.prior_in_flight = DataSize::Bytes(static_cast<int64_t>(n_pkts * 1200));
+    fb.data_in_flight = DataSize::Zero();
+
+    const int64_t burst_send_base = now_us;
+    // 模拟同一无线 A-MPDU 聚簇内包同时到达（首包带聚合等待微抖动，末包反映真实空口基准时延 18ms）。
+    const int64_t ampdu_arrival_us =
+        burst_send_base + static_cast<int64_t>(n_pkts) * 2600 + 18'000;
+    for (size_t i = 0; i < n_pkts; ++i) {
+      SentPacket sp;
+      sp.sequence_number = seq++;
+      sp.size = DataSize::Bytes(1200);
+      sp.send_time = Timestamp::Micros(burst_send_base + static_cast<int64_t>(i) * 2600);
+      sp.prior_unacked_data = DataSize::Bytes(static_cast<int64_t>(i * 1200));
+      sp.data_in_flight = DataSize::Bytes(static_cast<int64_t>((i + 1) * 1200));
+      scream.OnSentPacket(sp);
+
+      PacketResult pr;
+      pr.sent_packet = sp;
+      pr.receive_time = Timestamp::Micros(ampdu_arrival_us);
+      fb.packet_feedbacks.push_back(pr);
+    }
+    now_us = ampdu_arrival_us + 18'000;
+    fb.feedback_time = Timestamp::Micros(now_us);
+    scream.UpdateRtpQueueStatus(DataSize::Zero(), TimeDelta::Zero());
+    scream.OnTransportPacketsFeedback(fb);
+  }
+
+  const DataRate high_rate = scream.TargetRate();
+  EXPECT_GT(high_rate.kbps(), 2000);
+  EXPECT_LT(scream.QueueDelay().ms(), 15);
+
+  // 阶段 2：模拟进入楼宇遮挡，单向排队时延飙升至 110ms 且本地 RTP 平滑队列积压 95ms，应立即收敛 cwnd 与码率。
+  for (int round = 0; round < 4; ++round) {
+    TransportPacketsFeedback fb;
+    fb.prior_in_flight = scream.CongestionWindow();
+    fb.data_in_flight = DataSize::Bytes(scream.CongestionWindow().bytes() / 2);
+    for (int i = 0; i < 6; ++i) {
+      SentPacket sp;
+      sp.sequence_number = seq++;
+      sp.size = DataSize::Bytes(1200);
+      sp.send_time = Timestamp::Micros(now_us + i * 8000);
+      sp.data_in_flight = fb.prior_in_flight;
+      PacketResult pr;
+      pr.sent_packet = sp;
+      pr.receive_time = Timestamp::Micros(now_us + i * 16'000 + 18'000 + 110'000);
+      fb.packet_feedbacks.push_back(pr);
+    }
+    now_us += 140'000;
+    fb.feedback_time = Timestamp::Micros(now_us);
+    scream.UpdateRtpQueueStatus(DataSize::Bytes(16'000), TimeDelta::Millis(95));
+    scream.OnTransportPacketsFeedback(fb);
+  }
+
+  EXPECT_LT(scream.TargetRate().kbps(), high_rate.kbps() * 65 / 100);
+  EXPECT_FALSE(scream.InFastIncrease());
+
+  // 阶段 3：验证 SCReAM <-> GoogCC 状态无损迁移。
+  const P2pCcMigrationState exported = scream.ExportMigrationState();
+  GoogCcConfig gcfg;
+  gcfg.min_bitrate = cfg.min_bitrate;
+  gcfg.start_bitrate = cfg.start_bitrate;
+  gcfg.max_bitrate = cfg.max_bitrate;
+  GoogCcNetworkController goog_cc(gcfg);
+  const auto mig_upd =
+      goog_cc.ImportMigrationState(exported, Timestamp::Micros(now_us));
+  EXPECT_EQ(goog_cc.TargetRate().kbps(), exported.target_rate.kbps());
+  EXPECT_TRUE(mig_upd.congestion_window.has_value());
 }
 
 // 17. 验证 RFC 3309 第 3 节标准 SCTP Castagnoli CRC-32c 测试向量
@@ -2316,7 +2410,7 @@ TEST(DefectRegressionTest, SctpBogusCumAckIgnoredAndPartialPpidReassembled) {
   WriteBigEndian16(bogus_sack.data(), 5000);
   WriteBigEndian16(bogus_sack.data() + 2, 5000);
   WriteBigEndian32(bogus_sack.data() + 4, cli_obs.last_seen_peer_vtag);
-  bogus_sack[12] = 0x03u;  // SACK chunk
+  bogus_sack[12] = 0x03u;  // SACK 数据块
   WriteBigEndian16(bogus_sack.data() + 14, 16);
   WriteBigEndian32(bogus_sack.data() + 16, cli_obs.last_seen_data_tsn + 50000u);
   WriteBigEndian32(bogus_sack.data() + 20, 1024 * 1024);
@@ -2621,10 +2715,10 @@ TEST(DefectRegressionTest, FullCodebaseAuditFixesRegressions) {
     WriteBigEndian16(empty_data_pkt.data(), 5000);
     WriteBigEndian16(empty_data_pkt.data() + 2, 5000);
     WriteBigEndian32(empty_data_pkt.data() + 4, obs_a.peer_vtag);
-    empty_data_pkt[12] = 0x00u;  // DATA
-    empty_data_pkt[13] = 0x03u;  // B|E
+    empty_data_pkt[12] = 0x00u;  // DATA 数据块类型
+    empty_data_pkt[13] = 0x03u;  // 首尾分片标志位 B|E
     WriteBigEndian16(empty_data_pkt.data() + 14, 16);  // 0 字节用户数据（RFC 4960 禁止）
-    WriteBigEndian32(empty_data_pkt.data() + 24, 51);  // PPID WebRTC String
+    WriteBigEndian32(empty_data_pkt.data() + 24, 51);  // WebRTC 字符串负载协议标识
     const uint32_t crc = ComputeSctpPacketCrc32c(empty_data_pkt);
     empty_data_pkt[8] = static_cast<uint8_t>(crc & 0xFFu);
     empty_data_pkt[9] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
@@ -2678,7 +2772,7 @@ TEST(DefectRegressionTest, FullCodebaseAuditFixesRegressions) {
     snap.pacing_rate = DataRate::KilobitsPerSec(1500);
     snap.delivery_rate = DataRate::KilobitsPerSec(1200);
     snap.cwnd = DataSize::Bytes(32'000);
-    snap.bytes_in_flight = DataSize::Bytes(8'000);  // < 0.7 * cwnd (app-limited)
+    snap.bytes_in_flight = DataSize::Bytes(8'000);  // 低于 0.5 倍拥塞窗口（应用受限）
     snap.packets_sent = 500;
     snap.packets_lost = 0;
 

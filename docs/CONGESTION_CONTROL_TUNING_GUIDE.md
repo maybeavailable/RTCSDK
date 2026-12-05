@@ -14,8 +14,8 @@
 
 | 典型嵌入式业务场景 | 第一优先级 | 可让渡指标 | 推荐传输与拥塞控制选型 |
 | :--- | :--- | :--- | :--- |
-| **遥控驾驶 / 机械臂远控** | **极致低尾延迟**（端到端 `P99 < 80ms`） | 让渡 `10%~15%` 带宽利用率 | WebRTC `GoogCC`（收紧阈值）或 MoQ `Copa` |
-| **无人机图传 / 户外移动巡检** | **抗高随机丢包与不断流** | 容忍 `150~250ms` 延迟 | MoQ `BBRv1` / `BBRv2` 或 WebRTC 高配 `FlexFEC` |
+| **遥控驾驶 / 机械臂远控** | **极致低尾延迟**（端到端 `P99 < 80ms`） | 让渡 `10%~15%` 带宽利用率 | WebRTC `SCReAM`（`RTC_P2P_CC_SCREAM`）或 MoQ `SCReAM` / `Copa` |
+| **无人机图传 / 户外移动巡检** | **防遮挡延迟尖峰 + 抗随机丢包不断流** | 容忍 `80~180ms` 延迟 | 4G/5G/移动 Wi-Fi 选 `SCReAM`；极限拉距高误码（`>10%`）选 MoQ `BBRv1` |
 | **多路安防监控 / NVR 集中拉流** | **高吞吐画质 + 多流公平性** | 容忍 `200~300ms` 延迟 | MoQ `BBRv2` / `CUBIC` + Simulcast 高低双层 |
 
 ---
@@ -59,7 +59,7 @@
 
 | 参数名称 | 源码位置与当前默认值 | 作用机理与实战调优建议 |
 | :--- | :--- | :--- |
-| **拥塞控制算法模组选型** | [`include/rtc_video_types.hpp`](../include/rtc_video_types.hpp)（`rtc_quic_cc_algo_e`） | **选对模组优先于微调常数**：高丢包无线网（`5%~50%`）选 `BBRv1` / `BBRv2`；深队列低延迟选 `Copa`；常规有线共享瓶颈选 `CUBIC`。支持通过 `SetQuicCongestionControl` 根据实时丢包率/RTT 动态热切换。 |
+| **拥塞控制算法模组选型** | [`include/rtc_video_types.hpp`](../include/rtc_video_types.hpp)（`rtc_p2p_cc_algo_e` / `rtc_quic_cc_algo_e`） | **选对模组优先于微调常数**：4G/5G 与移动无线图传（带宽骤降+深缓冲+HARQ 抖动）优先选 **`SCReAM`**；高随机误码无线网（`10%~50%`）选 `BBRv1` / `BBRv2`；浅队列低延迟选 `Copa`；常规有线共享瓶颈选 `CUBIC`。支持通过 `SetP2pCongestionControl` / `SetQuicCongestionControl` 动态热切换。 |
 | **`cwnd_gain_`**（BBRv1/v2 窗口增益） | [`src/moq/quic_congestion_control.cc#L296`](../src/moq/quic_congestion_control.cc#L296)（默认 `2.0`） | Wi-Fi 帧聚合（A-MPDU）和蜂窝网 ACK 压缩需保持 `2.0` 以跑满物理带宽；若工业内网极浅缓冲交换机出现尾丢包，可下调至 `1.5`。 |
 | **BBRv2 单轮丢包阈值 `2%`** | [`src/moq/quic_congestion_control.cc#L429`](../src/moq/quic_congestion_control.cc#L429) | 单轮丢包超过阈值会收缩 `inflight_hi/lo`。在 `5%~15%` 无线底噪环境若使用 `BBRv2`，建议放宽至 **`5% ~ 8%`**（或直接使用无视随机丢包的 `BBRv1`）。 |
 | **Copa 延迟权重 `delta_`** | [`src/moq/quic_congestion_control.cc#L1011-L1016`](../src/moq/quic_congestion_control.cc#L1011-L1016)（默认 `0.5`） | 目标速率与 `1 / (delta * queueing_delay)` 成正比。独占管道追求极致低延迟设为 `0.5 ~ 0.8`；需与后台大流量 TCP 流竞争带宽时调小至 `0.125 ~ 0.2`。 |

@@ -6,6 +6,7 @@
 
 #include <openssl/rand.h>
 
+#include "modules/rtp_rtcp/byte_io.h"
 #include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
 
@@ -19,6 +20,23 @@ GoogCcConfig MakeGoogCcConfig(const EngineConfig& cfg) {
   g.start_bitrate = DataRate::BitsPerSec(cfg.start_bitrate_bps);
   g.max_bitrate = DataRate::BitsPerSec(cfg.max_bitrate_bps);
   return g;
+}
+
+ScreamConfig MakeScreamConfig(const EngineConfig& cfg) {
+  ScreamConfig s;
+  s.min_bitrate = DataRate::BitsPerSec(cfg.min_bitrate_bps);
+  s.start_bitrate = DataRate::BitsPerSec(cfg.start_bitrate_bps);
+  s.max_bitrate = DataRate::BitsPerSec(cfg.max_bitrate_bps);
+  return s;
+}
+
+std::unique_ptr<INetworkController> MakeP2pNetworkController(
+    const EngineConfig& cfg,
+    rtc_p2p_cc_algo_e algo) {
+  if (algo == RTC_P2P_CC_SCREAM) {
+    return std::make_unique<ScreamNetworkController>(MakeScreamConfig(cfg));
+  }
+  return std::make_unique<GoogCcNetworkController>(MakeGoogCcConfig(cfg));
 }
 
 uint32_t GenerateNonZeroSsrc() {
@@ -65,22 +83,28 @@ WebRtcP2pBackend::WebRtcP2pBackend(Clock* clock,
       worker_codec_(static_cast<VideoCodec>(config.publish_codec)),
       worker_has_flexfec_(config.enable_flexfec),
       sctp_dc_(clock, this),
-      goog_cc_(
-          std::make_unique<GoogCcNetworkController>(MakeGoogCcConfig(config))),
+      active_p2p_cc_algo_(config.p2p_cc_algo == RTC_P2P_CC_SCREAM
+                              ? RTC_P2P_CC_SCREAM
+                              : RTC_P2P_CC_GOOG_CC),
+      p2p_cc_(MakeP2pNetworkController(config, active_p2p_cc_algo_)),
       sig_safety_(PendingTaskSafetyFlag::CreateDetached()),
       work_safety_(PendingTaskSafetyFlag::CreateDetached()),
       net_safety_(PendingTaskSafetyFlag::CreateDetached()) {
   EnsureLibsrtpInitialized();
   local_cert_ = DtlsCertificate::GenerateEcdsaP256();
 
-  outbound_.media_ssrc = GenerateNonZeroSsrc();
-  outbound_.rtx_ssrc = outbound_.media_ssrc + 1;
-  outbound_.flexfec_ssrc =
-      config_.enable_flexfec ? (outbound_.media_ssrc + 2) : 0;
+  const uint32_t init_ssrc = GenerateNonZeroSsrc();
+  outbound_.media_ssrc.store(init_ssrc, std::memory_order_relaxed);
+  outbound_.rtx_ssrc.store(init_ssrc + 1, std::memory_order_relaxed);
+  outbound_.flexfec_ssrc.store(config_.enable_flexfec ? (init_ssrc + 2) : 0,
+                               std::memory_order_relaxed);
+  RAND_bytes(reinterpret_cast<uint8_t*>(&local_sdp_session_id_),
+             sizeof(local_sdp_session_id_));
+  local_sdp_session_id_ =
+      (local_sdp_session_id_ & 0x3FFFFFFFFFFFFFFFULL) | 0x100000000000ULL;
   if (config_.enable_flexfec) {
     outbound_.flexfec = std::make_unique<FlexfecSender>(
-        negotiated_flexfec_pt_, outbound_.flexfec_ssrc, outbound_.media_ssrc,
-        negotiated_mid_);
+        negotiated_flexfec_pt_, init_ssrc + 2, init_ssrc, negotiated_mid_);
     outbound_.flexfec_mid = negotiated_mid_;
   }
 
@@ -88,7 +112,10 @@ WebRtcP2pBackend::WebRtcP2pBackend(Clock* clock,
       std::make_unique<TaskQueuePacedSender>(clock_, this, queues_->pacer());
 }
 
-WebRtcP2pBackend::~WebRtcP2pBackend() { StopSession(); }
+WebRtcP2pBackend::~WebRtcP2pBackend() {
+  StopSession();
+  paced_sender_.reset();
+}
 
 std::string WebRtcP2pBackend::GenerateRandomToken(size_t length) {
   static constexpr char kChars[] =
@@ -172,11 +199,6 @@ bool WebRtcP2pBackend::EnsureTransportInitializedOnSigQueue() {
     return false;
   }
 
-  if (!paced_sender_) {
-    paced_sender_ =
-        std::make_unique<TaskQueuePacedSender>(clock_, this, queues_->pacer());
-  }
-
   const VideoCodec init_codec = negotiated_codec_;
   const std::string init_mid = negotiated_mid_;
   const RtpHeaderExtensionMap init_ext = negotiated_ext_map_;
@@ -184,30 +206,41 @@ bool WebRtcP2pBackend::EnsureTransportInitializedOnSigQueue() {
   const bool init_fec = negotiated_has_flexfec_ && config_.enable_flexfec;
   const uint8_t init_fec_pt = negotiated_flexfec_pt_;
   const uint32_t init_fec_rw = negotiated_flexfec_rw_us_;
+  const std::string init_cname =
+      local_peer_id_.empty() ? "rtc" : local_peer_id_;
   pacer_has_rtx_.store(init_rtx, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(pacer_ext_mu_);
+    pacer_ext_map_ = init_ext;
+    pacer_mid_ = init_mid;
+  }
 
   queues_->worker()->PostTask(SafeTask(
       work_safety_.flag(),
       [this, init_codec, init_mid, init_ext, init_rtx, init_fec, init_fec_pt,
-       init_fec_rw]() {
+       init_fec_rw, init_cname]() {
         RTC_DCHECK_RUN_ON(&work_checker_);
         worker_codec_ = init_codec;
         worker_codec_negotiated_ = false;
         worker_has_video_ = true;
+        worker_can_send_video_ = true;
         worker_mid_ = init_mid;
         worker_ext_map_ = init_ext;
         worker_has_rtx_ = init_rtx;
         worker_has_flexfec_ = init_fec;
         worker_flexfec_pt_ = init_fec_pt;
         worker_flexfec_rw_us_ = init_fec_rw;
-        if (init_fec && outbound_.flexfec_ssrc != 0) {
-          if (!outbound_.flexfec ||
-              outbound_.flexfec->ssrc() != outbound_.flexfec_ssrc ||
+        outbound_.local_cname = init_cname;
+        const uint32_t m_ssrc =
+            outbound_.media_ssrc.load(std::memory_order_relaxed);
+        const uint32_t f_ssrc =
+            outbound_.flexfec_ssrc.load(std::memory_order_relaxed);
+        if (init_fec && f_ssrc != 0) {
+          if (!outbound_.flexfec || outbound_.flexfec->ssrc() != f_ssrc ||
               outbound_.flexfec->payload_type() != init_fec_pt ||
               outbound_.flexfec_mid != init_mid) {
             outbound_.flexfec = std::make_unique<FlexfecSender>(
-                init_fec_pt, outbound_.flexfec_ssrc, outbound_.media_ssrc,
-                init_mid, init_fec_rw);
+                init_fec_pt, f_ssrc, m_ssrc, init_mid, init_fec_rw);
             outbound_.flexfec_mid = init_mid;
           } else {
             outbound_.flexfec->set_repair_window_us(init_fec_rw);
@@ -223,7 +256,7 @@ bool WebRtcP2pBackend::EnsureTransportInitializedOnSigQueue() {
         if (paced_sender_) {
           paced_sender_->EnsureStarted();
         }
-        const auto init_upd = goog_cc_->OnProcessInterval(clock_->CurrentTime());
+        const auto init_upd = p2p_cc_->OnProcessInterval(clock_->CurrentTime());
         ApplyNetworkControlUpdate(init_upd);
         OnWorkerPeriodicTick();
       }));
@@ -238,9 +271,8 @@ void WebRtcP2pBackend::ConnectSignalingOnSigQueue() {
     return;
   }
   signaling_ = std::make_unique<BoostBeastSignalingClient>(queues_->signaling());
-  const bool verify_chain = config_.tls_verify_peer ||
-                            !config_.tls_ca_cert_path.empty() ||
-                            config_.tls_pinned_cert_sha256.empty();
+  const bool verify_chain =
+      config_.tls_verify_peer || !config_.tls_ca_cert_path.empty();
   signaling_->SetTlsOptions(verify_chain, config_.tls_ca_cert_path,
                             config_.tls_pinned_cert_sha256);
   signaling_->set_on_connected([this]() { OnSignalingConnected(); });
@@ -306,28 +338,23 @@ void WebRtcP2pBackend::StopSession() {
     negotiated_data_mid_ = "1";
     negotiated_has_video_ = true;
     negotiated_has_datachannel_ = config_.enable_datachannel;
-    local_sctp_port_ = 5000;
+    local_sctp_port_.store(5000, std::memory_order_relaxed);
     remote_sctp_port_ = 5000;
+    negotiated_remote_ice_ufrag_.clear();
+    negotiated_remote_ice_pwd_.clear();
+    local_sdp_session_version_ = 1;
     negotiated_m_order_.clear();
     negotiated_rejected_m_.clear();
     negotiated_codec_ = static_cast<VideoCodec>(config_.publish_codec);
     negotiated_h264_profile_level_id_ = "42e01f";
     negotiated_dtls_role_ = DtlsRole::kClient;
     negotiated_remote_fp_.clear();
-    negotiated_video_pt_.store(96, std::memory_order_relaxed);
-    negotiated_rtx_pt_.store(97, std::memory_order_relaxed);
-    pacer_has_rtx_.store(true, std::memory_order_release);
-    cached_ice_rtt_us_.store(30'000, std::memory_order_relaxed);
     negotiated_flexfec_pt_ = 118;
     negotiated_has_rtx_ = true;
     negotiated_has_flexfec_ = config_.enable_flexfec;
     negotiated_flexfec_subtype_ = "flexfec";
     negotiated_flexfec_rw_us_ = 10'000'000;
     negotiated_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
-    {
-      std::lock_guard<std::mutex> lk(pacer_ext_mu_);
-      pacer_ext_map_ = negotiated_ext_map_;
-    }
 
     if (signaling_) {
       signaling_->Close();
@@ -335,7 +362,20 @@ void WebRtcP2pBackend::StopSession() {
     }
   });
 
-  // 2. 停止 network 队列，切断底层 UDP 收包向 worker / signaling 队列投递新任务。
+  // 2. 清空并停止 pacer 队列中的待发包，随后切断 network 队列底层 UDP 收发。
+  if (paced_sender_) {
+    paced_sender_->Clear();
+  }
+  negotiated_video_pt_.store(96, std::memory_order_relaxed);
+  negotiated_rtx_pt_.store(97, std::memory_order_relaxed);
+  pacer_has_rtx_.store(true, std::memory_order_release);
+  cached_ice_rtt_us_.store(30'000, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(pacer_ext_mu_);
+    pacer_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
+    pacer_mid_ = "0";
+  }
+
   queues_->network()->Invoke([this]() {
     net_safety_.flag()->SetNotAlive();
     if (ice_) {
@@ -345,24 +385,32 @@ void WebRtcP2pBackend::StopSession() {
     ice_.reset();
   });
 
-  // 3. 停止 worker 与 pacer 队列并完整重置会话级统计与编解码状态。
+  // 3. 停止 worker 队列并完整重置会话级统计与编解码状态（保持 paced_sender_ 对象存活以消除悬空指针）。
   queues_->worker()->Invoke([this]() {
     RTC_DCHECK_RUN_ON(&work_checker_);
     work_safety_.flag()->SetNotAlive();
-    paced_sender_.reset();
+    if (paced_sender_) {
+      paced_sender_->Clear();
+    }
     sctp_dc_.Shutdown();
     demuxer_.RemoveSink(this);
     inbound_.reset();
     outbound_.history.Clear();
-    outbound_.media_ssrc = GenerateNonZeroSsrc();
-    outbound_.rtx_ssrc = outbound_.media_ssrc + 1;
-    outbound_.flexfec_ssrc =
-        config_.enable_flexfec ? (outbound_.media_ssrc + 2) : 0;
+    const uint32_t new_ssrc = GenerateNonZeroSsrc();
+    outbound_.media_ssrc.store(new_ssrc, std::memory_order_relaxed);
+    outbound_.rtx_ssrc.store(new_ssrc + 1, std::memory_order_relaxed);
+    outbound_.flexfec_ssrc.store(config_.enable_flexfec ? (new_ssrc + 2) : 0,
+                                 std::memory_order_relaxed);
     outbound_.next_rtp_seq = 1000;
+    outbound_.last_media_seq.store(999, std::memory_order_relaxed);
     outbound_.next_rtx_seq.store(20000, std::memory_order_relaxed);
+    outbound_.media_pkts_sent = 0;
+    outbound_.media_octets_sent = 0;
+    outbound_.last_rtp_timestamp = 0;
+    outbound_.local_cname = "rtc";
     if (config_.enable_flexfec) {
-      outbound_.flexfec = std::make_unique<FlexfecSender>(
-          118, outbound_.flexfec_ssrc, outbound_.media_ssrc, "0");
+      outbound_.flexfec =
+          std::make_unique<FlexfecSender>(118, new_ssrc + 2, new_ssrc, "0");
       outbound_.flexfec_mid = "0";
     } else {
       outbound_.flexfec.reset();
@@ -372,6 +420,7 @@ void WebRtcP2pBackend::StopSession() {
     worker_codec_ = static_cast<VideoCodec>(config_.publish_codec);
     worker_codec_negotiated_ = false;
     worker_has_video_ = true;
+    worker_can_send_video_ = true;
     worker_mid_ = "0";
     worker_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
     worker_has_rtx_ = true;
@@ -383,7 +432,7 @@ void WebRtcP2pBackend::StopSession() {
     worker_has_datachannel_ = false;
     worker_remote_sctp_port_ = 5000;
 
-    next_twcc_seq_ = 1;
+    next_twcc_seq_.store(1, std::memory_order_relaxed);
     twcc_fb_pkt_count_ = 0;
     rx_twcc_records_.clear();
     next_expected_twcc_seq_.reset();
@@ -404,8 +453,9 @@ void WebRtcP2pBackend::StopSession() {
     stat_frames_decoded_.store(0, std::memory_order_relaxed);
     stat_pli_sent_.store(0, std::memory_order_relaxed);
 
-    goog_cc_ =
-        std::make_unique<GoogCcNetworkController>(MakeGoogCcConfig(config_));
+    p2p_cc_ = MakeP2pNetworkController(config_, active_p2p_cc_algo_);
+    awaiting_congestion_idr_ = false;
+    congestion_idr_requested_at_ = Timestamp::MinusInfinity();
     twcc_adapter_ = TransportFeedbackAdapter();
     fec_controller_ = FecControllerDefault();
   });
@@ -422,8 +472,7 @@ void WebRtcP2pBackend::StopSession() {
 }
 
 void WebRtcP2pBackend::SetSimulatedRxDropRate(double drop_probability) {
-  queues_->signaling()->Invoke([this, drop_probability]() {
-    RTC_DCHECK_RUN_ON(&sig_checker_);
+  queues_->network()->Invoke([this, drop_probability]() {
     if (ice_) {
       ice_->SetSimulatedRxDropRate(drop_probability);
     }
@@ -442,6 +491,8 @@ PureVideoSdpDescription WebRtcP2pBackend::BuildLocalSdpOnSigQueue(
   }
   PureVideoSdpDescription desc;
   desc.session_type = session_type;
+  desc.session_id = local_sdp_session_id_;
+  desc.session_version = local_sdp_session_version_;
   desc.ice_params = ice_->local_parameters();
   desc.dtls_fingerprint_sha256 = local_cert_->sha256_fingerprint();
   desc.dtls_setup = dtls_setup;
@@ -464,9 +515,12 @@ PureVideoSdpDescription WebRtcP2pBackend::BuildLocalSdpOnSigQueue(
     m.has_flexfec = negotiated_has_flexfec_ && config_.enable_flexfec;
     m.flexfec_subtype = negotiated_flexfec_subtype_;
     m.flexfec_repair_window_us = negotiated_flexfec_rw_us_;
-    m.primary_ssrc = outbound_.media_ssrc;
-    m.primary_rtx_ssrc = m.has_rtx ? outbound_.rtx_ssrc : 0;
-    m.flexfec_ssrc = m.has_flexfec ? outbound_.flexfec_ssrc : 0;
+    m.primary_ssrc = outbound_.media_ssrc.load(std::memory_order_relaxed);
+    m.primary_rtx_ssrc =
+        m.has_rtx ? outbound_.rtx_ssrc.load(std::memory_order_relaxed) : 0;
+    m.flexfec_ssrc =
+        m.has_flexfec ? outbound_.flexfec_ssrc.load(std::memory_order_relaxed)
+                      : 0;
     m.ext_map = negotiated_ext_map_;
 
     desc.video_m_sections.push_back(std::move(m));
@@ -479,7 +533,7 @@ PureVideoSdpDescription WebRtcP2pBackend::BuildLocalSdpOnSigQueue(
     if (!desc.video_m_sections.empty() && dm.mid == negotiated_mid_) {
       dm.mid = (negotiated_mid_ == "1") ? "data" : "1";
     }
-    dm.sctp_port = local_sctp_port_;
+    dm.sctp_port = local_sctp_port_.load(std::memory_order_relaxed);
     dm.max_message_size = 262144;
     desc.data_m_section = dm;
   }
@@ -608,6 +662,7 @@ bool WebRtcP2pBackend::ApplyRemoteSdpOnSigQueue(
     {
       std::lock_guard<std::mutex> lk(pacer_ext_mu_);
       pacer_ext_map_ = negotiated_ext_map_;
+      pacer_mid_ = negotiated_mid_;
     }
     remote_sends = rm.direction_send;
     remote_recvs = rm.direction_recv;
@@ -661,6 +716,19 @@ bool WebRtcP2pBackend::ApplyRemoteSdpOnSigQueue(
   if (!same_dtls_transport) {
     ice_->SetIceControlling(!remote_is_offer);
   }
+  // RFC 8829 第 5.2.1 节：当对端新 Offer 更换了 ice-ufrag 或 ice-pwd 时，自动轮换本端 ICE 凭证执行 ICE Restart。
+  if (remote_is_offer && !negotiated_remote_ice_ufrag_.empty() &&
+      (!remote_desc.ice_params.ufrag.empty() &&
+       (remote_desc.ice_params.ufrag != negotiated_remote_ice_ufrag_ ||
+        remote_desc.ice_params.pwd != negotiated_remote_ice_pwd_))) {
+    IceParameters fresh_local;
+    fresh_local.ufrag = GenerateRandomToken(8);
+    fresh_local.pwd = GenerateRandomToken(24);
+    fresh_local.ice_lite = false;
+    ice_->RestartIce(fresh_local);
+  }
+  negotiated_remote_ice_ufrag_ = remote_desc.ice_params.ufrag;
+  negotiated_remote_ice_pwd_ = remote_desc.ice_params.pwd;
   ice_->SetRemoteIceParameters(remote_desc.ice_params);
   if (!remote_desc.raw_candidate_lines.empty()) {
     for (const auto& raw_cand : remote_desc.raw_candidate_lines) {
@@ -694,19 +762,22 @@ bool WebRtcP2pBackend::ApplyRemoteSdpOnSigQueue(
       work_safety_.flag(),
       [this, r_peer, r_track, r_media_ssrc, r_rtx_ssrc, r_fec_ssrc, r_codec,
        mid_copy, f_pt, f_rw_us, use_fec03, has_rtx, has_fec, ext_map_copy,
-       has_vid, remote_sends, has_dc, local_dtls_role, r_sctp_port,
-       r_sctp_max_msg, same_dtls_transport]() {
+       has_vid, remote_sends, remote_recvs, has_dc, local_dtls_role,
+       r_sctp_port, r_sctp_max_msg, same_dtls_transport]() {
         RTC_DCHECK_RUN_ON(&work_checker_);
         worker_remote_peer_id_ = r_peer;
         worker_dtls_role_ = local_dtls_role;
         worker_has_datachannel_ = has_dc;
         worker_remote_sctp_port_ = r_sctp_port;
         worker_has_video_ = has_vid;
+        worker_can_send_video_ = has_vid && remote_recvs;
         if (has_dc) {
           sctp_dc_.set_remote_max_message_size(r_sctp_max_msg);
           if (media_ready_.load(std::memory_order_acquire)) {
-            sctp_dc_.ConfigureAndStart(worker_dtls_role_, local_sctp_port_,
-                                       worker_remote_sctp_port_);
+            sctp_dc_.ConfigureAndStart(
+                worker_dtls_role_,
+                local_sctp_port_.load(std::memory_order_relaxed),
+                worker_remote_sctp_port_);
           }
         }
 
@@ -720,14 +791,16 @@ bool WebRtcP2pBackend::ApplyRemoteSdpOnSigQueue(
           worker_flexfec_pt_ = f_pt;
           worker_flexfec_rw_us_ = f_rw_us;
 
-          if (has_fec && outbound_.flexfec_ssrc != 0) {
-            if (!outbound_.flexfec ||
-                outbound_.flexfec->ssrc() != outbound_.flexfec_ssrc ||
+          const uint32_t m_ssrc =
+              outbound_.media_ssrc.load(std::memory_order_relaxed);
+          const uint32_t f_ssrc =
+              outbound_.flexfec_ssrc.load(std::memory_order_relaxed);
+          if (has_fec && f_ssrc != 0) {
+            if (!outbound_.flexfec || outbound_.flexfec->ssrc() != f_ssrc ||
                 outbound_.flexfec->payload_type() != f_pt ||
                 outbound_.flexfec_mid != mid_copy) {
               outbound_.flexfec = std::make_unique<FlexfecSender>(
-                  f_pt, outbound_.flexfec_ssrc, outbound_.media_ssrc, mid_copy,
-                  f_rw_us);
+                  f_pt, f_ssrc, m_ssrc, mid_copy, f_rw_us);
               outbound_.flexfec_mid = mid_copy;
             } else {
               outbound_.flexfec->set_repair_window_us(f_rw_us);
@@ -836,6 +909,7 @@ int WebRtcP2pBackend::CreateLocalOffer(std::string* out_sdp) {
           }));
       dtls_srtp_->SetRtpHeaderExtensionMap(negotiated_ext_map_);
     }
+    ++local_sdp_session_version_;
     const auto offer = BuildLocalSdpOnSigQueue("offer", "actpass", true, true);
     *out_sdp = offer.Serialize();
     offer_sent_ = true;
@@ -948,7 +1022,8 @@ void WebRtcP2pBackend::OnSignalingMessage(const std::string& json_text) {
         (msg->GetUint32("initiator", default_init) != 0u);
     if (should_initiate && !offer_sent_) {
       ice_->SetIceControlling(true);
-      const auto offer = BuildLocalSdpOnSigQueue("offer", "actpass", true, true);
+      ++local_sdp_session_version_;
+    const auto offer = BuildLocalSdpOnSigQueue("offer", "actpass", true, true);
       offer_sent_ = true;
 
       JsonObject offer_msg;
@@ -1033,11 +1108,49 @@ void WebRtcP2pBackend::OnSignalingMessage(const std::string& json_text) {
     const std::string track_to_unpub =
         negotiated_remote_track_id_.empty() ? (peer + "_video0")
                                             : negotiated_remote_track_id_;
+    media_ready_.store(false, std::memory_order_release);
     has_paired_remote_peer_ = false;
     remote_peer_id_ = "remote_peer";
     negotiated_remote_track_id_.clear();
     negotiated_remote_fp_.clear();
+    negotiated_remote_ice_ufrag_.clear();
+    negotiated_remote_ice_pwd_.clear();
     offer_sent_ = false;
+    ++local_sdp_session_version_;
+
+    // 对端退房时完整重置 ICE/DTLS/SCTP/媒体重组状态，防止陈旧偶联与缓冲区泄漏阻塞新进房节点。
+    if (paced_sender_) {
+      paced_sender_->Clear();
+    }
+    if (ice_) {
+      IceParameters fresh_ice;
+      fresh_ice.ufrag = GenerateRandomToken(8);
+      fresh_ice.pwd = GenerateRandomToken(24);
+      fresh_ice.ice_lite = false;
+      ice_->RestartIce(fresh_ice);
+    }
+    if (dtls_srtp_) {
+      dtls_srtp_->SetDtlsRoleAndRemoteFingerprint(DtlsRole::kClient, "");
+    }
+    queues_->worker()->PostTask(SafeTask(work_safety_.flag(), [this]() {
+      RTC_DCHECK_RUN_ON(&work_checker_);
+      sctp_dc_.Shutdown();
+      demuxer_.RemoveSink(this);
+      inbound_.reset();
+      outbound_.history.Clear();
+      rx_twcc_records_.clear();
+      next_expected_twcc_seq_.reset();
+      pending_rr_wire_.clear();
+      twcc_rtt_samples_.clear();
+      has_received_twcc_ = false;
+      twcc_adapter_ = TransportFeedbackAdapter();
+      ApplyNetworkControlUpdate(
+          p2p_cc_->OnNetworkAvailability(clock_->CurrentTime(), false));
+      {
+        std::lock_guard<std::mutex> lock(dc_handles_mu_);
+        valid_dc_ids_.clear();
+      }
+    }));
     if (observer_ != nullptr) {
       observer_->OnBackendRemoteTrackUnpublished(peer, track_to_unpub);
     }
@@ -1096,10 +1209,11 @@ void WebRtcP2pBackend::OnDtlsSrtpHandshakeComplete() {
     RTC_DCHECK_RUN_ON(&work_checker_);
     // 在 DTLS-SRTP 握手完成且媒体通道就绪后再触发初始带宽探测簇（3x / 6x），避免探测包在就绪前被丢弃。
     ApplyNetworkControlUpdate(
-        goog_cc_->OnNetworkAvailability(clock_->CurrentTime(), true));
+        p2p_cc_->OnNetworkAvailability(clock_->CurrentTime(), true));
     if (worker_has_datachannel_) {
-      sctp_dc_.ConfigureAndStart(worker_dtls_role_, local_sctp_port_,
-                                 worker_remote_sctp_port_);
+      sctp_dc_.ConfigureAndStart(
+          worker_dtls_role_, local_sctp_port_.load(std::memory_order_relaxed),
+          worker_remote_sctp_port_);
     }
   }));
   if (!was_ready && observer_ != nullptr) {
@@ -1119,8 +1233,10 @@ void WebRtcP2pBackend::OnDtlsApplicationData(ArrayView<const uint8_t> payload,
       [this, p = std::move(pkt), receive_time]() {
         RTC_DCHECK_RUN_ON(&work_checker_);
         if (worker_has_datachannel_) {
-          sctp_dc_.ConfigureAndStart(worker_dtls_role_, local_sctp_port_,
-                                     worker_remote_sctp_port_);
+          sctp_dc_.ConfigureAndStart(
+              worker_dtls_role_,
+              local_sctp_port_.load(std::memory_order_relaxed),
+              worker_remote_sctp_port_);
         }
         sctp_dc_.OnInboundSctpPacket(p, receive_time);
       }));
@@ -1190,7 +1306,7 @@ void WebRtcP2pBackend::OnIceTransportState(IceTransportState state) {
         queues_->worker()->PostTask(SafeTask(work_safety_.flag(), [this]() {
           RTC_DCHECK_RUN_ON(&work_checker_);
           ApplyNetworkControlUpdate(
-              goog_cc_->OnNetworkAvailability(clock_->CurrentTime(), true));
+              p2p_cc_->OnNetworkAvailability(clock_->CurrentTime(), true));
         }));
         if (observer_ != nullptr) {
           observer_->OnBackendConnectionState(RTC_CONN_STATE_CONNECTED, 0);
@@ -1208,7 +1324,7 @@ void WebRtcP2pBackend::OnIceTransportState(IceTransportState state) {
       queues_->worker()->PostTask(SafeTask(work_safety_.flag(), [this]() {
         RTC_DCHECK_RUN_ON(&work_checker_);
         ApplyNetworkControlUpdate(
-            goog_cc_->OnNetworkAvailability(clock_->CurrentTime(), false));
+            p2p_cc_->OnNetworkAvailability(clock_->CurrentTime(), false));
       }));
       if (observer_ != nullptr) {
         observer_->OnBackendConnectionState(RTC_CONN_STATE_DISCONNECTED, -5);
@@ -1225,7 +1341,7 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
   queues_->worker()->PostTask(
       SafeTask(work_safety_.flag(), [this, f = std::move(frame)]() mutable {
         RTC_DCHECK_RUN_ON(&work_checker_);
-        if (!worker_has_video_) {
+        if (!worker_has_video_ || !worker_can_send_video_ || !paced_sender_) {
           return;
         }
         if (worker_codec_negotiated_ && f.codec != worker_codec_) {
@@ -1235,6 +1351,34 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
           return;
         }
         bool detected_kf = f.dep.is_keyframe;
+        if (!detected_kf && active_p2p_cc_algo_ == RTC_P2P_CC_SCREAM &&
+            paced_sender_) {
+          const Timestamp now = clock_->CurrentTime();
+          const TimeDelta q_delay = paced_sender_->ExpectedQueueTime();
+          if (f.dep.discardable && q_delay > TimeDelta::Millis(90)) {
+            return;
+          }
+          if (awaiting_congestion_idr_) {
+            if ((now - congestion_idr_requested_at_) <= TimeDelta::Millis(120) &&
+                q_delay > TimeDelta::Millis(100)) {
+              return;
+            }
+            awaiting_congestion_idr_ = false;
+          } else if (q_delay > TimeDelta::Millis(240) &&
+                     (!congestion_idr_requested_at_.IsFinite() ||
+                      (now - congestion_idr_requested_at_) >=
+                          TimeDelta::Millis(500))) {
+            // 无线链路断崖跌落导致发送队列积压超过门限时，在分配 RTP 序列号前主动卸载陈旧 P 帧，
+            // 并立即向本地硬件编码器请求新低码率 IDR 帧，消除空口排队滞后且不产生 RTP 序号空洞。
+            awaiting_congestion_idr_ = true;
+            congestion_idr_requested_at_ = now;
+            if (observer_ != nullptr) {
+              observer_->OnBackendForceKeyFrame(SpatialLayer::kHigh);
+            }
+            return;
+          }
+        }
+
         std::vector<PacketizedPayload> payloads;
         if (f.codec == VideoCodec::kH265) {
           payloads =
@@ -1247,6 +1391,9 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
           return;
         }
         f.dep.is_keyframe = detected_kf;
+        if (detected_kf) {
+          awaiting_congestion_idr_ = false;
+        }
 
         if (outbound_.flexfec) {
           outbound_.flexfec->SetProtectionParameters(
@@ -1260,12 +1407,16 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
 
         const uint8_t vid_pt =
             negotiated_video_pt_.load(std::memory_order_relaxed);
+        const uint32_t m_ssrc =
+            outbound_.media_ssrc.load(std::memory_order_relaxed);
         for (size_t i = 0; i < payloads.size(); ++i) {
           auto pkt = std::make_unique<RtpPacket>();
           pkt->set_extension_map(worker_ext_map_);
           pkt->set_payload_type(vid_pt);
-          pkt->set_ssrc(outbound_.media_ssrc);
-          pkt->set_sequence_number(outbound_.next_rtp_seq++);
+          pkt->set_ssrc(m_ssrc);
+          const uint16_t seq = outbound_.next_rtp_seq++;
+          pkt->set_sequence_number(seq);
+          outbound_.last_media_seq.store(seq, std::memory_order_relaxed);
           pkt->set_timestamp(f.rtp_timestamp);
           pkt->set_marker(payloads[i].is_last_in_frame);
 
@@ -1290,12 +1441,13 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
 
 void WebRtcP2pBackend::SendPacedPacket(std::unique_ptr<RtpPacket> packet,
                                        const PacedPacketInfo& cluster_info) {
-  if (!media_ready_.load(std::memory_order_acquire)) {
+  if (!packet || !media_ready_.load(std::memory_order_acquire)) {
     return;
   }
 
   const Timestamp send_time = clock_->CurrentTime();
-  const uint16_t twcc_seq = next_twcc_seq_++;
+  const uint16_t twcc_seq =
+      next_twcc_seq_.fetch_add(1, std::memory_order_relaxed);
   if (packet->extension_map().transport_sequence_number_id != 0) {
     packet->set_transport_sequence_number(twcc_seq);
   }
@@ -1304,23 +1456,18 @@ void WebRtcP2pBackend::SendPacedPacket(std::unique_ptr<RtpPacket> packet,
   }
 
   const DataSize pkt_size = DataSize::Bytes(packet->SerializedSize());
+  const uint32_t m_ssrc = outbound_.media_ssrc.load(std::memory_order_relaxed);
+  const uint32_t r_ssrc = outbound_.rtx_ssrc.load(std::memory_order_relaxed);
+  const uint32_t f_ssrc =
+      outbound_.flexfec_ssrc.load(std::memory_order_relaxed);
   const bool is_video_media =
-      (packet->ssrc() == outbound_.media_ssrc &&
+      (packet->ssrc() == m_ssrc &&
        packet->payload_type() ==
            negotiated_video_pt_.load(std::memory_order_relaxed) &&
        packet->payload_size() > 0);
-  const bool is_rtx = (packet->ssrc() == outbound_.rtx_ssrc &&
-                       packet->padding_size() == 0);
-  const bool is_fec = (outbound_.flexfec_ssrc != 0 &&
-                       packet->ssrc() == outbound_.flexfec_ssrc);
-  RtpPacket raw_copy = *packet;
-
-  queues_->network()->PostTask(
-      SafeTask(net_safety_.flag(), [this, pkt = std::move(packet)]() {
-        if (dtls_srtp_) {
-          dtls_srtp_->SendRtpPacket(*pkt);
-        }
-      }));
+  const bool is_rtx =
+      (packet->ssrc() == r_ssrc && packet->padding_size() == 0);
+  const bool is_fec = (f_ssrc != 0 && packet->ssrc() == f_ssrc);
 
   stat_pkts_sent_.fetch_add(1, std::memory_order_relaxed);
   if (is_rtx) {
@@ -1329,17 +1476,23 @@ void WebRtcP2pBackend::SendPacedPacket(std::unique_ptr<RtpPacket> packet,
     stat_fec_sent_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  // 先在 worker 队列完成 twcc_adapter_ 入表与历史/FlexFEC 登记，再向 network 队列投递真实网卡发包，
+  // 严格保证任何超低时延对端回传的 TWCC 反馈在 worker 队列到达时总能命中已登记的 twcc_seq（消除因果反转泄漏）。
   queues_->worker()->PostTask(SafeTask(
       work_safety_.flag(),
-      [this, raw_copy = std::move(raw_copy), is_video_media, twcc_seq, pkt_size,
-       cluster_info, send_time]() {
+      [this, pkt = std::move(packet), is_video_media, twcc_seq, pkt_size,
+       cluster_info, send_time]() mutable {
         RTC_DCHECK_RUN_ON(&work_checker_);
         if (is_video_media) {
-          outbound_.history.PutRtpPacket(raw_copy, send_time);
+          ++outbound_.media_pkts_sent;
+          outbound_.media_octets_sent +=
+              static_cast<uint32_t>(pkt->payload_size());
+          outbound_.last_rtp_timestamp = pkt->timestamp();
+          outbound_.history.PutRtpPacket(*pkt, send_time);
           // 在 TWCC 与 AbsSendTime 扩展头均已最终打标后生成 RFC 8627 FlexFEC 校验包，
           // 确保发送端异或输入的线速字节与接收端 SRTP 解密后的线速字节 100% 逐比特一致。
-          if (outbound_.flexfec) {
-            outbound_.flexfec->AddRtpPacketAndGenerateFec(raw_copy);
+          if (outbound_.flexfec && paced_sender_) {
+            outbound_.flexfec->AddRtpPacketAndGenerateFec(*pkt);
             auto fec_pkts = outbound_.flexfec->GetFecPackets();
             if (!fec_pkts.empty()) {
               std::vector<
@@ -1358,9 +1511,19 @@ void WebRtcP2pBackend::SendPacedPacket(std::unique_ptr<RtpPacket> packet,
         }
         twcc_adapter_.AddPacket(twcc_seq, pkt_size, cluster_info, send_time);
         if (auto sent = twcc_adapter_.ProcessSentPacket(twcc_seq, send_time)) {
-          ApplyNetworkControlUpdate(goog_cc_->OnSentPacket(*sent));
+          ApplyNetworkControlUpdate(p2p_cc_->OnSentPacket(*sent));
         }
-        paced_sender_->UpdateOutstandingData(twcc_adapter_.outstanding_data());
+        if (paced_sender_) {
+          paced_sender_->UpdateOutstandingData(
+              twcc_adapter_.outstanding_data());
+        }
+
+        queues_->network()->PostTask(
+            SafeTask(net_safety_.flag(), [this, tx_pkt = std::move(pkt)]() {
+              if (dtls_srtp_) {
+                dtls_srtp_->SendRtpPacket(*tx_pkt);
+              }
+            }));
       }));
 }
 
@@ -1371,22 +1534,32 @@ std::vector<std::unique_ptr<RtpPacket>> WebRtcP2pBackend::GeneratePadding(
     return pad_pkts;
   }
   RtpHeaderExtensionMap ext_map;
+  std::string mid;
   {
     std::lock_guard<std::mutex> lk(pacer_ext_mu_);
     ext_map = pacer_ext_map_;
+    mid = pacer_mid_;
   }
   const uint8_t rtx_pt = negotiated_rtx_pt_.load(std::memory_order_relaxed);
+  const uint32_t rtx_ssrc = outbound_.rtx_ssrc.load(std::memory_order_relaxed);
+  const uint16_t osn = outbound_.last_media_seq.load(std::memory_order_relaxed);
   int64_t rem = target_size.bytes();
   while (rem > 0) {
     auto p = std::make_unique<RtpPacket>();
     p->set_extension_map(ext_map);
-    // 探测填充包固定使用独立的 rtx_ssrc 与原子递增 next_rtx_seq，严禁借用 media_ssrc 发送乱序空包污染 SRTP 防重放窗口。
+    // 遵循 RFC 4588 第 4 节与 RFC 9143 BUNDLE 规范：探测填充包携带 2 字节 OSN 头与 MID 扩展，并使用独立 rtx_ssrc。
     p->set_payload_type(rtx_pt);
-    p->set_ssrc(outbound_.rtx_ssrc);
+    p->set_ssrc(rtx_ssrc);
     p->set_sequence_number(
         outbound_.next_rtx_seq.fetch_add(1, std::memory_order_relaxed));
     p->set_timestamp(MicrosToRtp90kHz(clock_->CurrentTime().us()));
-    const size_t pad = static_cast<size_t>(std::clamp<int64_t>(rem - 12, 1, 224));
+    if (ext_map.mid_id != 0 && !mid.empty()) {
+      p->SetMid(mid);
+    }
+    auto* payload = p->mutable_payload();
+    payload->resize(2);
+    WriteBigEndian16(payload->data(), osn);
+    const size_t pad = static_cast<size_t>(std::clamp<int64_t>(rem - 14, 1, 224));
     p->set_padding_size(pad);
     rem -= static_cast<int64_t>(p->SerializedSize());
     pad_pkts.push_back(std::move(p));
@@ -1449,22 +1622,16 @@ void WebRtcP2pBackend::OnRtpPacket(const RtpPacket& packet,
     return;
   }
 
-  // 2. 处理符合 RFC 4588 的 RTX 重传包（严格过滤 RTX Payload Type）。
+  // 2. 处理符合 RFC 4588 的 RTX 重传包（严格过滤 RTX Payload Type；纯 2B OSN 探测填充包仅更新 TWCC，不误覆盖真实媒体序号）。
   if (worker_has_rtx_ && pkt_pt == rtx_pt) {
     if (packet.payload().empty() || inbound_->media_ssrc == 0) {
       return;
     }
     auto recovered =
         RtxCodec::ParseRtxPacket(packet, inbound_->media_ssrc, vid_pt);
-    if (recovered.has_value()) {
-      if (recovered->payload().empty()) {
-        HandleMediaPaddingPacketOnWorker(recovered->sequence_number(),
-                                         recovered->ssrc(), receive_time,
-                                         /*is_recovered=*/true);
-      } else {
-        HandleMediaRtpPacketOnWorker(*recovered, receive_time,
-                                     /*is_recovered=*/true);
-      }
+    if (recovered.has_value() && !recovered->payload().empty()) {
+      HandleMediaRtpPacketOnWorker(*recovered, receive_time,
+                                   /*is_recovered=*/true);
     }
     return;
   }
@@ -1534,7 +1701,8 @@ void WebRtcP2pBackend::HandleMediaPaddingPacketOnWorker(uint16_t seq_num,
       seq_num, false, is_recovered, receive_time, &kf_req);
   if (!nacks.empty()) {
     RtcpNack nack_pkt;
-    nack_pkt.sender_ssrc = outbound_.media_ssrc;
+    nack_pkt.sender_ssrc =
+        outbound_.media_ssrc.load(std::memory_order_relaxed);
     nack_pkt.media_ssrc = ssrc;
     nack_pkt.packet_ids = std::move(nacks);
     auto wire = nack_pkt.Build();
@@ -1568,6 +1736,7 @@ void WebRtcP2pBackend::DrainPendingAssembledFramesOnWorker() {
     size_t pad_steps = 0;
     while (pad_steps < InboundStreamState::kPaddingSeqRingSize &&
            inbound_->IsPaddingSeq(bridged_next)) {
+      inbound_->ClearPaddingSeq(bridged_next);
       ++bridged_next;
       ++pad_steps;
     }
@@ -1666,7 +1835,8 @@ void WebRtcP2pBackend::HandleMediaRtpPacketOnWorker(const RtpPacket& media_pkt,
       media_pkt.sequence_number(), false, is_recovered, receive_time, &kf_req);
   if (!nacks.empty()) {
     RtcpNack nack_pkt;
-    nack_pkt.sender_ssrc = outbound_.media_ssrc;
+    nack_pkt.sender_ssrc =
+        outbound_.media_ssrc.load(std::memory_order_relaxed);
     nack_pkt.media_ssrc = media_pkt.ssrc();
     nack_pkt.packet_ids = std::move(nacks);
     auto wire = nack_pkt.Build();
@@ -1764,8 +1934,28 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
                 twcc_rtt_samples_.pop_front();
               }
             }
+            // TWCC 确认释放飞行字节后立即唤醒 Pacer，实现严格微秒级自时钟（Self-Clocked）发包推进。
+            if (paced_sender_) {
+              paced_sender_->UpdateOutstandingData(
+                  twcc_adapter_.outstanding_data());
+              p2p_cc_->UpdateRtpQueueStatus(paced_sender_->QueueSizeData(),
+                                            paced_sender_->ExpectedQueueTime());
+            }
             ApplyNetworkControlUpdate(
-                goog_cc_->OnTransportPacketsFeedback(*msg));
+                p2p_cc_->OnTransportPacketsFeedback(*msg));
+          }
+        }
+
+        const uint32_t local_m_ssrc =
+            outbound_.media_ssrc.load(std::memory_order_relaxed);
+        const uint32_t local_r_ssrc =
+            outbound_.rtx_ssrc.load(std::memory_order_relaxed);
+        if (inbound_) {
+          for (const auto& sr : parsed.sender_reports) {
+            if (inbound_->media_ssrc == 0 || sr.sender_ssrc == inbound_->media_ssrc) {
+              inbound_->last_remote_sr_compact_ntp = sr.CompactNtp();
+              inbound_->last_remote_sr_rx_time = receive_time;
+            }
           }
         }
 
@@ -1776,13 +1966,12 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
           auto apply_report_blocks =
               [&](const std::vector<RtcpReportBlock>& blocks) {
                 for (const auto& rb : blocks) {
-                  if (rb.source_ssrc != 0 &&
-                      rb.source_ssrc != outbound_.media_ssrc) {
+                  if (rb.source_ssrc != 0 && rb.source_ssrc != local_m_ssrc) {
                     continue;
                   }
                   latest_uplink_loss_ =
                       static_cast<double>(rb.fraction_lost) / 256.0;
-                  ApplyNetworkControlUpdate(goog_cc_->OnReceiverReport(
+                  ApplyNetworkControlUpdate(p2p_cc_->OnReceiverReport(
                       receive_time, rb.fraction_lost, ice_rtt));
                 }
               };
@@ -1795,7 +1984,7 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
         }
 
         for (const auto& nack : parsed.nacks) {
-          if (nack.media_ssrc != outbound_.media_ssrc) {
+          if (nack.media_ssrc != local_m_ssrc) {
             continue;
           }
           std::vector<std::pair<RtpPacketMediaType, std::unique_ptr<RtpPacket>>>
@@ -1805,7 +1994,7 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
                     lost_seq, receive_time)) {
               if (worker_has_rtx_) {
                 RtpPacket rtx = RtxCodec::BuildRtxPacket(
-                    *orig, outbound_.rtx_ssrc,
+                    *orig, local_r_ssrc,
                     negotiated_rtx_pt_.load(std::memory_order_relaxed),
                     outbound_.next_rtx_seq.fetch_add(
                         1, std::memory_order_relaxed));
@@ -1826,34 +2015,36 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
               }
             }
           }
-          if (!rtx_batch.empty()) {
+          if (!rtx_batch.empty() && paced_sender_) {
             paced_sender_->EnqueuePackets(std::move(rtx_batch));
           }
         }
 
-        // RFC 5104 §4.3.1.2 FIR (sender_ssrc, seq) 去重 + 150ms IDR 节流保护，抵御 PLI/FIR 洪水攻击。
+        // RFC 5104 §4.3.1.2 FIR 多条目遍历去重 + 150ms IDR 节流保护，抵御 PLI/FIR 洪水攻击。
         bool should_force_idr = false;
         for (const auto& pli : parsed.plis) {
-          if (pli.media_ssrc == 0 || pli.media_ssrc == outbound_.media_ssrc) {
+          if (pli.media_ssrc == 0 || pli.media_ssrc == local_m_ssrc) {
             should_force_idr = true;
             break;
           }
         }
         for (const auto& fir : parsed.firs) {
-          if (fir.media_ssrc != 0 && fir.media_ssrc != outbound_.media_ssrc) {
-            continue;
+          for (const auto& req : fir.requests) {
+            if (req.ssrc != 0 && req.ssrc != local_m_ssrc) {
+              continue;
+            }
+            const auto fit = last_fir_seq_by_ssrc_.find(fir.sender_ssrc);
+            if (fit != last_fir_seq_by_ssrc_.end() &&
+                fit->second == req.command_seq_num) {
+              continue;
+            }
+            if (fit == last_fir_seq_by_ssrc_.end() &&
+                last_fir_seq_by_ssrc_.size() >= 32) {
+              last_fir_seq_by_ssrc_.erase(last_fir_seq_by_ssrc_.begin());
+            }
+            last_fir_seq_by_ssrc_[fir.sender_ssrc] = req.command_seq_num;
+            should_force_idr = true;
           }
-          const auto fit = last_fir_seq_by_ssrc_.find(fir.sender_ssrc);
-          if (fit != last_fir_seq_by_ssrc_.end() &&
-              fit->second == fir.command_seq_num) {
-            continue;
-          }
-          if (fit == last_fir_seq_by_ssrc_.end() &&
-              last_fir_seq_by_ssrc_.size() >= 32) {
-            last_fir_seq_by_ssrc_.erase(last_fir_seq_by_ssrc_.begin());
-          }
-          last_fir_seq_by_ssrc_[fir.sender_ssrc] = fir.command_seq_num;
-          should_force_idr = true;
         }
         if (should_force_idr &&
             (!last_idr_forced_at_.IsFinite() ||
@@ -1868,16 +2059,20 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
 
 void WebRtcP2pBackend::ApplyNetworkControlUpdate(
     const NetworkControlUpdate& update) {
-  if (update.congestion_window.has_value()) {
-    paced_sender_->SetCongestionWindow(*update.congestion_window);
-  }
-  if (update.pacer_config.has_value()) {
+  if (paced_sender_) {
+    if (update.congestion_window.has_value()) {
+      paced_sender_->SetCongestionWindow(*update.congestion_window);
+    }
+    if (update.pacer_config.has_value()) {
+      latest_pacing_rate_ = update.pacer_config->data_rate();
+      paced_sender_->SetPacingRates(update.pacer_config->data_rate(),
+                                    update.pacer_config->pad_rate());
+    }
+    if (!update.probe_cluster_configs.empty()) {
+      paced_sender_->CreateProbeClusters(update.probe_cluster_configs);
+    }
+  } else if (update.pacer_config.has_value()) {
     latest_pacing_rate_ = update.pacer_config->data_rate();
-    paced_sender_->SetPacingRates(update.pacer_config->data_rate(),
-                                  update.pacer_config->pad_rate());
-  }
-  if (!update.probe_cluster_configs.empty()) {
-    paced_sender_->CreateProbeClusters(update.probe_cluster_configs);
   }
   if (update.target_rate.has_value()) {
     latest_target_rate_ = update.target_rate->target_rate;
@@ -1916,17 +2111,23 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
     }
     outbound_.history.SetRtt(effective_rtt);
     twcc_adapter_.CullExpiredInFlight(now);
-    paced_sender_->UpdateOutstandingData(twcc_adapter_.outstanding_data());
-    ApplyNetworkControlUpdate(goog_cc_->OnRoundTripTimeUpdate(now, effective_rtt));
-    ApplyNetworkControlUpdate(goog_cc_->OnProcessInterval(now));
+    if (paced_sender_) {
+      paced_sender_->UpdateOutstandingData(twcc_adapter_.outstanding_data());
+      p2p_cc_->UpdateRtpQueueStatus(paced_sender_->QueueSizeData(),
+                                    paced_sender_->ExpectedQueueTime());
+    }
+    ApplyNetworkControlUpdate(p2p_cc_->OnRoundTripTimeUpdate(now, effective_rtt));
+    ApplyNetworkControlUpdate(p2p_cc_->OnProcessInterval(now));
 
+    const uint32_t local_m_ssrc =
+        outbound_.media_ssrc.load(std::memory_order_relaxed);
     if (inbound_) {
       inbound_->nack_module.UpdateRtt(effective_rtt);
       bool need_kf = false;
       auto nacks = inbound_->nack_module.ProcessNacks(now, &need_kf);
       if (!nacks.empty() && inbound_->media_ssrc != 0) {
         RtcpNack nack_pkt;
-        nack_pkt.sender_ssrc = outbound_.media_ssrc;
+        nack_pkt.sender_ssrc = local_m_ssrc;
         nack_pkt.media_ssrc = inbound_->media_ssrc;
         nack_pkt.packet_ids = std::move(nacks);
         auto wire = nack_pkt.Build();
@@ -1964,6 +2165,7 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
         }
       }));
       float downlink_loss = 0.0f;
+      std::vector<RtcpReportBlock> rblocks;
       if (inbound_ && inbound_->media_ssrc != 0 &&
           inbound_->max_wire_unwrapped_seq.has_value()) {
         const int64_t cur_max = *inbound_->max_wire_unwrapped_seq;
@@ -1981,31 +2183,68 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
               0.0f, 1.0f);
           inbound_->latest_downlink_loss = downlink_loss;
 
-          RtcpReceiverReport rr;
-          rr.sender_ssrc = outbound_.media_ssrc;
           RtcpReportBlock rb;
           rb.source_ssrc = inbound_->media_ssrc;
           rb.fraction_lost =
               static_cast<uint8_t>(std::lround(downlink_loss * 255.0f));
           rb.extended_high_seq_num = static_cast<uint32_t>(cur_max & 0xFFFFFFFF);
-          rr.report_blocks.push_back(rb);
-          auto rr_wire = rr.Build();
-          if (worker_ext_map_.transport_sequence_number_id != 0) {
-            // 协商了 TWCC 时按 RFC 3550 §6.1 将 RR 置于下一复合 RTCP 包最前端发送。
-            pending_rr_wire_ = std::move(rr_wire);
-          } else {
-            queues_->network()->PostTask(
-                SafeTask(net_safety_.flag(), [this, w = std::move(rr_wire)]() {
-                  if (dtls_srtp_) {
-                    dtls_srtp_->SendRtcpPacket(w);
-                  }
-                }));
+          if (inbound_->last_remote_sr_compact_ntp != 0 &&
+              inbound_->last_remote_sr_rx_time.IsFinite() &&
+              now >= inbound_->last_remote_sr_rx_time) {
+            rb.last_sr = inbound_->last_remote_sr_compact_ntp;
+            const int64_t dlsr_us =
+                (now - inbound_->last_remote_sr_rx_time).us();
+            rb.delay_since_last_sr = static_cast<uint32_t>(
+                std::min<uint64_t>(0xFFFFFFFFULL,
+                                   (static_cast<uint64_t>(dlsr_us) * 65536ULL) /
+                                       1'000'000ULL));
           }
+          rblocks.push_back(rb);
         } else {
           downlink_loss = inbound_->latest_downlink_loss;
         }
         inbound_->prev_rr_max_seq = cur_max;
         inbound_->prev_rr_pkts = cur_pkts;
+      }
+
+      // RFC 3550 第 6.1 / 6.4.1 / 6.5 节：组装携带 SR（本端已发媒体包）或 RR + SDES(CNAME) 的标准复合 RTCP 报告。
+      std::vector<uint8_t> report_wire;
+      if (outbound_.media_pkts_sent > 0) {
+        RtcpSenderReport sr;
+        sr.sender_ssrc = local_m_ssrc;
+        const uint64_t now_us = static_cast<uint64_t>(std::max<int64_t>(0, now.us()));
+        sr.ntp_seconds = static_cast<uint32_t>((now_us / 1'000'000ULL) + 2208988800ULL);
+        sr.ntp_fractions = static_cast<uint32_t>(
+            ((now_us % 1'000'000ULL) * 4294967296ULL) / 1'000'000ULL);
+        sr.rtp_timestamp = outbound_.last_rtp_timestamp;
+        sr.sender_packet_count = outbound_.media_pkts_sent;
+        sr.sender_octet_count = outbound_.media_octets_sent;
+        sr.report_blocks = std::move(rblocks);
+        report_wire = sr.Build();
+      } else if (!rblocks.empty()) {
+        RtcpReceiverReport rr;
+        rr.sender_ssrc = local_m_ssrc;
+        rr.report_blocks = std::move(rblocks);
+        report_wire = rr.Build();
+      }
+      if (!report_wire.empty()) {
+        RtcpSdes sdes;
+        sdes.chunks.push_back(RtcpSdes::Chunk{
+            local_m_ssrc,
+            outbound_.local_cname.empty() ? "rtc" : outbound_.local_cname});
+        const auto sdes_wire = sdes.Build();
+        report_wire.insert(report_wire.end(), sdes_wire.begin(),
+                           sdes_wire.end());
+        if (worker_ext_map_.transport_sequence_number_id != 0) {
+          pending_rr_wire_ = std::move(report_wire);
+        } else {
+          queues_->network()->PostTask(
+              SafeTask(net_safety_.flag(), [this, w = std::move(report_wire)]() {
+                if (dtls_srtp_) {
+                  dtls_srtp_->SendRtcpPacket(w);
+                }
+              }));
+        }
       }
 
       rtc_network_stats_t s{};
@@ -2033,10 +2272,15 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
 }
 
 void WebRtcP2pBackend::SendCompoundRtcpFeedback(Timestamp now) {
+  const TimeDelta twcc_interval = (active_p2p_cc_algo_ == RTC_P2P_CC_SCREAM)
+                                      ? TimeDelta::Millis(25)
+                                      : TimeDelta::Millis(40);
+  const size_t twcc_pkt_thresh =
+      (active_p2p_cc_algo_ == RTC_P2P_CC_SCREAM) ? 20u : 32u;
   if (!rx_twcc_records_.empty() &&
       (last_twcc_sent_.IsMinusInfinity() ||
-       (now - last_twcc_sent_) >= TimeDelta::Millis(40) ||
-       rx_twcc_records_.size() >= 32)) {
+       (now - last_twcc_sent_) >= twcc_interval ||
+       rx_twcc_records_.size() >= twcc_pkt_thresh)) {
     last_twcc_sent_ = now;
     // 以本批最小模 2^16 序列号为固定锚点投影排序，严格满足传递性与严格弱序（避免 std::sort 越界 UB）。
     uint16_t min_seq = rx_twcc_records_.front().first;
@@ -2052,8 +2296,10 @@ void WebRtcP2pBackend::SendCompoundRtcpFeedback(Timestamp now) {
                 return (da != db) ? (da < db) : (a.second < b.second);
               });
 
+    const uint32_t local_m_ssrc =
+        outbound_.media_ssrc.load(std::memory_order_relaxed);
     RtcpTransportFeedback fb;
-    fb.sender_ssrc = outbound_.media_ssrc;
+    fb.sender_ssrc = local_m_ssrc;
     fb.media_ssrc = inbound_ ? inbound_->media_ssrc : 0;
     fb.feedback_seq = twcc_fb_pkt_count_++;
     uint16_t base_seq = rx_twcc_records_.front().first;
@@ -2066,22 +2312,34 @@ void WebRtcP2pBackend::SendCompoundRtcpFeedback(Timestamp now) {
       }
     }
     fb.SetBase(base_seq, rx_twcc_records_.front().second);
-    for (const auto& [seq, ts] : rx_twcc_records_) {
-      fb.AddReceivedPacket(seq, ts);
+    size_t consumed = 0;
+    for (size_t i = 0; i < rx_twcc_records_.size(); ++i) {
+      if (!fb.AddReceivedPacket(rx_twcc_records_[i].first,
+                                rx_twcc_records_[i].second)) {
+        break;
+      }
+      consumed = i + 1;
     }
     next_expected_twcc_seq_ =
         static_cast<uint16_t>(fb.base_seq_no() + fb.num_seq_no());
-    rx_twcc_records_.clear();
+    rx_twcc_records_.erase(rx_twcc_records_.begin(),
+                           rx_twcc_records_.begin() + consumed);
 
-    // RFC 3550 §6.1：复合 RTCP 报文首包必须为 SR 或 RR（且仅末包可置 P 填充位）。
+    // RFC 3550 §6.1：复合 RTCP 报文首包必须为 SR 或 RR，并附带 SDES(CNAME)。
     std::vector<uint8_t> wire;
     if (!pending_rr_wire_.empty()) {
       wire = std::move(pending_rr_wire_);
       pending_rr_wire_.clear();
     } else {
       RtcpReceiverReport empty_rr;
-      empty_rr.sender_ssrc = outbound_.media_ssrc;
+      empty_rr.sender_ssrc = local_m_ssrc;
       wire = empty_rr.Build();
+      RtcpSdes sdes;
+      sdes.chunks.push_back(RtcpSdes::Chunk{
+          local_m_ssrc,
+          outbound_.local_cname.empty() ? "rtc" : outbound_.local_cname});
+      const auto sdes_wire = sdes.Build();
+      wire.insert(wire.end(), sdes_wire.begin(), sdes_wire.end());
     }
     const auto fb_wire = fb.Build();
     wire.insert(wire.end(), fb_wire.begin(), fb_wire.end());
@@ -2109,7 +2367,7 @@ void WebRtcP2pBackend::SendPliForRemoteStream(Timestamp now) {
   stat_pli_sent_.fetch_add(1, std::memory_order_relaxed);
 
   RtcpPli pli;
-  pli.sender_ssrc = outbound_.media_ssrc;
+  pli.sender_ssrc = outbound_.media_ssrc.load(std::memory_order_relaxed);
   pli.media_ssrc = inbound_->media_ssrc;
   auto wire = pli.Build();
   queues_->network()->PostTask(
@@ -2208,6 +2466,35 @@ int WebRtcP2pBackend::CloseDataChannel(int channel_id) {
     rc = sctp_dc_.CloseDataChannel(channel_id);
   });
   return rc;
+}
+
+int WebRtcP2pBackend::SetP2pCongestionControl(rtc_p2p_cc_algo_e algo) {
+  if (algo != RTC_P2P_CC_GOOG_CC && algo != RTC_P2P_CC_SCREAM) {
+    return RTC_ERR_INVALID_ARG;
+  }
+  queues_->worker()->Invoke([this, algo]() {
+    RTC_DCHECK_RUN_ON(&work_checker_);
+    if (algo == active_p2p_cc_algo_ && p2p_cc_) {
+      return;
+    }
+    P2pCcMigrationState state;
+    if (p2p_cc_) {
+      state = p2p_cc_->ExportMigrationState();
+    }
+    state.in_flight = twcc_adapter_.outstanding_data();
+    active_p2p_cc_algo_ = algo;
+    awaiting_congestion_idr_ = false;
+    p2p_cc_ = MakeP2pNetworkController(config_, algo);
+    if (paced_sender_) {
+      p2p_cc_->UpdateRtpQueueStatus(paced_sender_->QueueSizeData(),
+                                    paced_sender_->ExpectedQueueTime());
+    }
+    ApplyNetworkControlUpdate(
+        p2p_cc_->ImportMigrationState(state, clock_->CurrentTime()));
+    RTC_LOG(kInfo) << "Switched WebRTC P2P congestion control to "
+                   << P2pCcAlgoName(algo);
+  });
+  return RTC_OK;
 }
 
 }  // namespace rtc

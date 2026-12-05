@@ -24,6 +24,7 @@
 
 #include "api/session_backend_interface.h"
 #include "modules/congestion_controller/goog_cc/goog_cc_controller.h"
+#include "modules/congestion_controller/scream/scream_controller.h"
 #include "modules/pacing/pacing_module.h"
 #include "modules/rtp_rtcp/flexfec_codec.h"
 #include "modules/rtp_rtcp/rtcp_packets.h"
@@ -79,6 +80,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
                ArrayView<const uint8_t> payload,
                bool is_binary) override;
   int CloseDataChannel(int channel_id) override;
+  int SetP2pCongestionControl(rtc_p2p_cc_algo_e algo) override;
 
   // 用于弱网环境下 P2P UDP 丢包仿真的测试钩子。
   void SetSimulatedRxDropRate(double drop_probability);
@@ -114,11 +116,16 @@ class WebRtcP2pBackend final : public ISessionBackend,
 
  private:
   struct OutboundStreamState {
-    uint32_t media_ssrc = 0;
-    uint32_t rtx_ssrc = 0;
-    uint32_t flexfec_ssrc = 0;
+    std::atomic<uint32_t> media_ssrc{0};
+    std::atomic<uint32_t> rtx_ssrc{0};
+    std::atomic<uint32_t> flexfec_ssrc{0};
     uint16_t next_rtp_seq = 1000;
+    std::atomic<uint16_t> last_media_seq{999};
     std::atomic<uint16_t> next_rtx_seq{20000};
+    uint32_t media_pkts_sent = 0;
+    uint32_t media_octets_sent = 0;
+    uint32_t last_rtp_timestamp = 0;
+    std::string local_cname = "rtc";
     H264Packetizer h264_packetizer{1150};
     H265Packetizer h265_packetizer{1150};
     RtpPacketHistory history{2048};
@@ -144,8 +151,10 @@ class WebRtcP2pBackend final : public ISessionBackend,
     VCMTiming vcm_timing;
     std::unique_ptr<FlexfecReceiver> flexfec_rx;
 
-    std::array<std::pair<bool, uint16_t>, kPaddingSeqRingSize>
+    // 存储 64 位展开序列号并按低 9 位寻址，彻底消除 65536 包回绕后陈旧 Padding 槽位误覆盖真实丢包的缺陷。
+    std::array<std::pair<bool, int64_t>, kPaddingSeqRingSize>
         padding_seq_ring{};
+    mutable RtpSeqUnwrapper padding_seq_unwrapper;
     std::optional<uint16_t> last_continuous_seq_end;
     std::deque<AssembledRtpFrame> pending_assembled_frames;
 
@@ -162,6 +171,8 @@ class WebRtcP2pBackend final : public ISessionBackend,
     int64_t prev_rr_max_seq = -1;
     uint64_t prev_rr_pkts = 0;
     float latest_downlink_loss = 0.0f;
+    uint32_t last_remote_sr_compact_ntp = 0;
+    Timestamp last_remote_sr_rx_time = Timestamp::MinusInfinity();
     std::optional<Timestamp> prev_frame_arrival;
     std::optional<DataSize> prev_frame_size;
     Timestamp last_pli_sent = Timestamp::MinusInfinity();
@@ -172,17 +183,23 @@ class WebRtcP2pBackend final : public ISessionBackend,
           vcm_timing(now, zero_playout) {}
 
     bool IsPaddingSeq(uint16_t seq) const {
-      const auto& slot = padding_seq_ring[seq % kPaddingSeqRingSize];
-      return slot.first && slot.second == seq;
+      const int64_t uw = padding_seq_unwrapper.PeekUnwrap(seq);
+      const auto& slot =
+          padding_seq_ring[static_cast<size_t>(uw) & (kPaddingSeqRingSize - 1)];
+      return slot.first && slot.second == uw;
     }
 
     void MarkPaddingSeq(uint16_t seq) {
-      padding_seq_ring[seq % kPaddingSeqRingSize] = {true, seq};
+      const int64_t uw = padding_seq_unwrapper.Unwrap(seq);
+      padding_seq_ring[static_cast<size_t>(uw) & (kPaddingSeqRingSize - 1)] = {
+          true, uw};
     }
 
     void ClearPaddingSeq(uint16_t seq) {
-      auto& slot = padding_seq_ring[seq % kPaddingSeqRingSize];
-      if (slot.first && slot.second == seq) {
+      const int64_t uw = padding_seq_unwrapper.PeekUnwrap(seq);
+      auto& slot =
+          padding_seq_ring[static_cast<size_t>(uw) & (kPaddingSeqRingSize - 1)];
+      if (slot.first && slot.second == uw) {
         slot = {false, 0};
       }
     }
@@ -254,8 +271,12 @@ class WebRtcP2pBackend final : public ISessionBackend,
   std::string negotiated_data_mid_ = "1";
   bool negotiated_has_video_ = true;
   bool negotiated_has_datachannel_ = true;
-  uint16_t local_sctp_port_ = 5000;
+  std::atomic<uint16_t> local_sctp_port_{5000};
   uint16_t remote_sctp_port_ = 5000;
+  std::string negotiated_remote_ice_ufrag_;
+  std::string negotiated_remote_ice_pwd_;
+  uint64_t local_sdp_session_id_ = 4611731400430051336ULL;
+  uint32_t local_sdp_session_version_ = 1;
   std::vector<SdpMediaKind> negotiated_m_order_;
   std::vector<RejectedMediaDesc> negotiated_rejected_m_;
   VideoCodec negotiated_codec_ = VideoCodec::kH264;
@@ -276,11 +297,13 @@ class WebRtcP2pBackend final : public ISessionBackend,
   mutable std::mutex pacer_ext_mu_;
   RtpHeaderExtensionMap pacer_ext_map_ =
       RtpHeaderExtensionMap::BrowserDefault();
+  std::string pacer_mid_ = "0";
 
   // worker 队列专属协商状态副本（消除与 signaling 队列的跨线程读写竞争）。
   VideoCodec worker_codec_ = VideoCodec::kH264;
   bool worker_codec_negotiated_ = false;
   bool worker_has_video_ = true;
+  bool worker_can_send_video_ = true;
   std::string worker_mid_ = "0";
   RtpHeaderExtensionMap worker_ext_map_ =
       RtpHeaderExtensionMap::BrowserDefault();
@@ -297,7 +320,10 @@ class WebRtcP2pBackend final : public ISessionBackend,
   mutable std::mutex dc_handles_mu_;
   std::set<int> valid_dc_ids_;
 
-  std::unique_ptr<GoogCcNetworkController> goog_cc_;
+  rtc_p2p_cc_algo_e active_p2p_cc_algo_ = RTC_P2P_CC_GOOG_CC;
+  std::unique_ptr<INetworkController> p2p_cc_;
+  bool awaiting_congestion_idr_ = false;
+  Timestamp congestion_idr_requested_at_ = Timestamp::MinusInfinity();
   TransportFeedbackAdapter twcc_adapter_;
   FecControllerDefault fec_controller_;
   std::unique_ptr<TaskQueuePacedSender> paced_sender_;
@@ -305,7 +331,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
   OutboundStreamState outbound_;
   std::unique_ptr<InboundStreamState> inbound_;
   RtpDemuxer demuxer_;
-  uint16_t next_twcc_seq_ = 1;
+  std::atomic<uint16_t> next_twcc_seq_{1};
 
   std::vector<std::pair<uint16_t, Timestamp>> rx_twcc_records_;
   std::optional<uint16_t> next_expected_twcc_seq_;

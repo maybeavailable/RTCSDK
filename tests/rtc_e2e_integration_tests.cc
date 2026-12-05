@@ -997,11 +997,17 @@ TEST(RtcE2ETest, MoqRelayMultiPeerDataChannelBroadcastAndReplyE2E) {
   };
   ASSERT_TRUE(wait_broadcast(viewer1_obs));
   ASSERT_TRUE(wait_broadcast(viewer2_obs));
-  EXPECT_EQ(viewer1_obs.texts_[0].first, "drone_pub");
-  EXPECT_EQ(viewer1_obs.texts_[0].second, "{\"alt_m\":128.5,\"bat\":92}");
-  EXPECT_EQ(viewer1_obs.binaries_[0].second, imu_pkt);
-  EXPECT_EQ(viewer2_obs.texts_[0].second, "{\"alt_m\":128.5,\"bat\":92}");
-  EXPECT_EQ(viewer2_obs.binaries_[0].second, imu_pkt);
+  {
+    std::lock_guard<std::mutex> lk(viewer1_obs.mu_);
+    EXPECT_EQ(viewer1_obs.texts_[0].first, "drone_pub");
+    EXPECT_EQ(viewer1_obs.texts_[0].second, "{\"alt_m\":128.5,\"bat\":92}");
+    EXPECT_EQ(viewer1_obs.binaries_[0].second, imu_pkt);
+  }
+  {
+    std::lock_guard<std::mutex> lk(viewer2_obs.mu_);
+    EXPECT_EQ(viewer2_obs.texts_[0].second, "{\"alt_m\":128.5,\"bat\":92}");
+    EXPECT_EQ(viewer2_obs.binaries_[0].second, imu_pkt);
+  }
 
   // viewer_1 直接在接收到的通道上发送反向返航控制指令，验证无人机与 viewer_2 同步收到且标识来源为 viewer_1
   int v1_tel_cid = -1;
@@ -2216,84 +2222,96 @@ TEST(RtcE2ETest, SelfDestroyInsideConnectionCallbackNoUaf) {
   MinimalP2pWsSignalingServer ws_srv;
   ASSERT_TRUE(ws_srv.Start());
 
-  for (int iter = 0; iter < 4; ++iter) {
+  class SelfDestroyingObserver final : public IRtcEventObserver {
+   public:
+    SelfDestroyingObserver(std::unique_ptr<RtcVideoEngine>* eng,
+                           std::mutex* m,
+                           std::condition_variable* c,
+                           bool* done)
+        : eng_(eng), mu_(m), cv_(c), done_(done) {}
+
+    void OnEncoderBitrateAllocation(rtc_stream_layer_e,
+                                    bool,
+                                    uint32_t,
+                                    uint32_t) override {}
+    void OnEncoderForceIdr(rtc_stream_layer_e) override {}
+    void OnRemoteTrackPublished(const std::string&,
+                                const std::string&,
+                                rtc_video_codec_e) override {}
+    void OnRemoteTrackUnpublished(const std::string&,
+                                  const std::string&) override {}
+    void OnRemoteEncodedFrame(const std::string&,
+                              const std::string&,
+                              const rtc_encoded_frame_t&) override {}
+
+    void OnConnectionState(rtc_connection_state_e state,
+                           int /*reason_code*/) override {
+      if (state == RTC_CONN_STATE_CONNECTING ||
+          state == RTC_CONN_STATE_CONNECTED ||
+          state == RTC_CONN_STATE_DISCONNECTED) {
+        std::unique_ptr<RtcVideoEngine> local;
+        {
+          std::lock_guard<std::mutex> lk(*mu_);
+          if (*done_) {
+            return;
+          }
+          local = std::move(*eng_);
+        }
+        // 直接在 rtc-cb 队列自身线程栈内析构整个引擎与全部 TaskQueueBoost！
+        local.reset();
+        {
+          std::lock_guard<std::mutex> lk(*mu_);
+          *done_ = true;
+          cv_->notify_all();
+        }
+      }
+    }
+
+   private:
+    std::unique_ptr<RtcVideoEngine>* eng_;
+    std::mutex* mu_;
+    std::condition_variable* cv_;
+    bool* done_;
+  };
+
+  struct IterHolder {
     std::mutex mu;
     std::condition_variable cv;
     bool destroyed_in_cb = false;
     std::unique_ptr<RtcVideoEngine> engine;
+    std::unique_ptr<SelfDestroyingObserver> obs;
+  };
+  std::vector<std::unique_ptr<IterHolder>> holders;
 
-    class SelfDestroyingObserver final : public IRtcEventObserver {
-     public:
-      SelfDestroyingObserver(std::unique_ptr<RtcVideoEngine>* eng,
-                             std::mutex* m,
-                             std::condition_variable* c,
-                             bool* done)
-          : eng_(eng), mu_(m), cv_(c), done_(done) {}
-
-      void OnEncoderBitrateAllocation(rtc_stream_layer_e,
-                                      bool,
-                                      uint32_t,
-                                      uint32_t) override {}
-      void OnEncoderForceIdr(rtc_stream_layer_e) override {}
-      void OnRemoteTrackPublished(const std::string&,
-                                  const std::string&,
-                                  rtc_video_codec_e) override {}
-      void OnRemoteTrackUnpublished(const std::string&,
-                                    const std::string&) override {}
-      void OnRemoteEncodedFrame(const std::string&,
-                                const std::string&,
-                                const rtc_encoded_frame_t&) override {}
-
-      void OnConnectionState(rtc_connection_state_e state,
-                             int /*reason_code*/) override {
-        if (state == RTC_CONN_STATE_CONNECTING ||
-            state == RTC_CONN_STATE_CONNECTED ||
-            state == RTC_CONN_STATE_DISCONNECTED) {
-          std::unique_ptr<RtcVideoEngine> local;
-          {
-            std::lock_guard<std::mutex> lk(*mu_);
-            if (*done_) {
-              return;
-            }
-            local = std::move(*eng_);
-          }
-          // 直接在 rtc-cb 队列自身线程栈内析构整个引擎与全部 TaskQueueBoost！
-          local.reset();
-          {
-            std::lock_guard<std::mutex> lk(*mu_);
-            *done_ = true;
-          }
-          cv_->notify_all();
-        }
-      }
-
-     private:
-      std::unique_ptr<RtcVideoEngine>* eng_;
-      std::mutex* mu_;
-      std::condition_variable* cv_;
-      bool* done_;
-    } obs(&engine, &mu, &cv, &destroyed_in_cb);
+  for (int iter = 0; iter < 4; ++iter) {
+    auto holder = std::make_unique<IterHolder>();
+    holder->obs = std::make_unique<SelfDestroyingObserver>(
+        &holder->engine, &holder->mu, &holder->cv, &holder->destroyed_in_cb);
 
     EngineConfig cfg;
     cfg.transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
     cfg.signaling_or_moq_url =
         "ws://127.0.0.1:" + std::to_string(ws_srv.port()) + "/ws";
     {
-      std::lock_guard<std::mutex> lk(mu);
-      engine = RtcVideoEngine::Create(cfg, &obs);
-      ASSERT_NE(engine, nullptr);
-      ASSERT_EQ(engine->JoinRoom("self_destroy_room",
-                                 "peer_" + std::to_string(iter)),
+      std::lock_guard<std::mutex> lk(holder->mu);
+      holder->engine = RtcVideoEngine::Create(cfg, holder->obs.get());
+      ASSERT_NE(holder->engine, nullptr);
+      ASSERT_EQ(holder->engine->JoinRoom("self_destroy_room",
+                                         "peer_" + std::to_string(iter)),
                 RTC_OK);
     }
 
-    std::unique_lock<std::mutex> lk(mu);
-    ASSERT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(3000),
-                            [&]() { return destroyed_in_cb; }));
-    EXPECT_EQ(engine, nullptr);
+    {
+      std::unique_lock<std::mutex> lk(holder->mu);
+      ASSERT_TRUE(holder->cv.wait_for(
+          lk, std::chrono::milliseconds(3000),
+          [&]() { return holder->destroyed_in_cb; }));
+      EXPECT_EQ(holder->engine, nullptr);
+    }
+    holders.push_back(std::move(holder));
   }
-  // 留出短暂时间确保 detach 的回调线程安全退出 CoreState。
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  // 留出短暂时间确保 detach 的回调线程安全退出 CoreState 后再统一释放观察者上下文。
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
   ws_srv.Stop();
 }
 

@@ -54,20 +54,26 @@ std::optional<RtpPacket> RtpPacketHistory::GetPacketAndMarkAsSent(
     uint16_t sequence_number,
     Timestamp now) {
   CullOldPackets(now);
-  for (auto& sp : packets_) {
-    if (sp.packet.sequence_number() == sequence_number) {
-      if (sp.times_retransmitted >= 5) {
-        return std::nullopt;
-      }
-      if (sp.times_retransmitted > 0 && (now - sp.last_send_time) < rtt_) {
-        return std::nullopt;
-      }
-      sp.last_send_time = now;
-      ++sp.times_retransmitted;
-      return sp.packet;
-    }
+  if (packets_.empty()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  const int64_t unwrapped = unwrapper_.PeekUnwrap(sequence_number);
+  auto it = std::lower_bound(packets_.begin(), packets_.end(), unwrapped,
+                             [](const StoredPacket& sp, int64_t seq) {
+                               return sp.unwrapped_seq < seq;
+                             });
+  if (it == packets_.end() || it->unwrapped_seq != unwrapped) {
+    return std::nullopt;
+  }
+  if (it->times_retransmitted >= 5) {
+    return std::nullopt;
+  }
+  if (it->times_retransmitted > 0 && (now - it->last_send_time) < rtt_) {
+    return std::nullopt;
+  }
+  it->last_send_time = now;
+  ++it->times_retransmitted;
+  return it->packet;
 }
 
 std::optional<RtpPacket> RtpPacketHistory::GetPayloadPaddingPacket(
@@ -120,7 +126,8 @@ std::optional<RtpPacket> RtxCodec::ParseRtxPacket(
     const RtpPacket& rtx_packet,
     uint32_t original_media_ssrc,
     uint8_t original_media_payload_type) {
-  if (rtx_packet.payload_size() <= 2) {
+  // RFC 4588 第 4 节：纯 2 字节 OSN 的 RTX 填充包合法（原媒体负载长度为 0）。
+  if (rtx_packet.payload_size() < 2) {
     return std::nullopt;
   }
   RtpPacket media;

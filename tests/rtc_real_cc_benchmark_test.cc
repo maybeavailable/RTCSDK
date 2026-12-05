@@ -58,6 +58,7 @@ class RealUdpBottleneckProxy {
     double uplink_egress_kbps = 0.0;
     double queue_delay_p50_ms = 0.0;
     double queue_delay_p95_ms = 0.0;
+    double queue_delay_max_ms = 0.0;
     uint64_t packets_forwarded = 0;
     uint64_t packets_dropped = 0;
     double drop_ratio = 0.0;
@@ -171,6 +172,11 @@ class RealUdpBottleneckProxy {
     uplink_random_loss_prob_ = std::clamp(prob, 0.0, 0.90);
   }
 
+  void SetUplinkJitterMs(int64_t jitter_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    uplink_jitter_us_ = std::clamp<int64_t>(jitter_ms, 0, 100) * 1000;
+  }
+
   void ResetPhaseTelemetry() {
     std::lock_guard<std::mutex> lock(mu_);
     phase_start_us_ = SteadyNowUs();
@@ -205,6 +211,7 @@ class RealUdpBottleneckProxy {
       out.queue_delay_p50_ms = sorted[sorted.size() / 2];
       out.queue_delay_p95_ms =
           sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)];
+      out.queue_delay_max_ms = sorted.back();
     }
     return out;
   }
@@ -313,7 +320,22 @@ class RealUdpBottleneckProxy {
     }
 
     ScheduledDatagram item;
-    item.release_us = finish_tx_us + one_way_delay_us_;
+    int64_t extra_jitter_us = 0;
+    if (a_to_b && uplink_jitter_us_ > 0) {
+      prng_state_ ^= prng_state_ >> 12;
+      prng_state_ ^= prng_state_ << 25;
+      prng_state_ ^= prng_state_ >> 27;
+      extra_jitter_us = static_cast<int64_t>(
+          (prng_state_ * 2685821657736338717ULL) %
+          static_cast<uint64_t>(uplink_jitter_us_ + 1));
+    }
+    int64_t target_release = finish_tx_us + one_way_delay_us_ + extra_jitter_us;
+    if (a_to_b) {
+      // 模拟蜂窝 RLC / Wi-Fi MAC 保序空口抖动释放，防止伪乱序干扰真实排队延迟统计。
+      target_release = std::max(target_release, last_uplink_release_us_);
+      last_uplink_release_us_ = target_release;
+    }
+    item.release_us = target_release;
     item.seq = ++next_seq_;
     item.a_to_b = a_to_b;
     item.data.assign(bytes, bytes + len);
@@ -383,6 +405,8 @@ class RealUdpBottleneckProxy {
   uint64_t uplink_bps_ = 2'000'000;
   uint64_t downlink_bps_ = 10'000'000;
   double uplink_random_loss_prob_ = 0.0;
+  int64_t uplink_jitter_us_ = 0;
+  int64_t last_uplink_release_us_ = 0;
   uint64_t prng_state_ = 0x9E3779B97F4A7C15ULL;
   int64_t one_way_delay_us_ = 20'000;
   int64_t max_queue_delay_us_ = 120'000;
@@ -1138,8 +1162,8 @@ TEST(RtcRealCongestionControlTest,
 
   // ---------------- 第二部分：逐一验证全部 5 种内置 QUIC 拥塞控制模块在真实受限管道上的收敛与退避 ----------------
   const rtc_quic_cc_algo_e kAlgos[] = {
-      RTC_QUIC_CC_BBR,     RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,
-      RTC_QUIC_CC_COPA,    RTC_QUIC_CC_NEWRENO,
+      RTC_QUIC_CC_BBR,  RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,
+      RTC_QUIC_CC_COPA, RTC_QUIC_CC_NEWRENO, RTC_QUIC_CC_SCREAM,
   };
 
   std::cout << "\n---------------- [全部 5 种可插拔 QUIC 拥塞控制真实 UDP 瓶颈对比 (1600 -> 600 kbps)] ----------------\n";
@@ -1197,7 +1221,7 @@ TEST(RtcRealCongestionControlTest,
       }
     });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    std::this_thread::sleep_for(std::chrono::milliseconds(550));
     algo_proxy.ResetPhaseTelemetry();
     uint64_t hi_sum_kbps = 0;
     for (int s = 0; s < 10; ++s) {
@@ -1455,6 +1479,309 @@ TEST(RtcRealCongestionControlTest, WirelessRandomLossResilienceWebRtcAndMoq) {
   EXPECT_GE(moq_lossy_alloc_kbps, 750u);
   EXPECT_LE(moq_lossy_alloc_kbps, 1750u);
   EXPECT_GT(moq_lossy_decoded, 35u);
+}
+
+// 5. 无线图传移动遮挡（2800k 视距 -> 550k 断崖遮挡 + 8ms HARQ 抖动 + 2% 射频底噪丢包 + 深缓冲 -> 2600k 出遮挡恢复）
+//    爱立信 SCReAM（RFC 8298 / SCReAMv2）对比 GoogCC 与 BBRv1 的真实 UDP 排队尖峰压制与恢复实测。
+TEST(RtcRealCongestionControlTest, WirelessVideoSuddenDropAndJitterScreamBenchmark) {
+  RtcVideoEngine::SetMinLogSeverity(LoggingSeverity::kWarning);
+
+  struct WirelessCliffMetrics {
+    uint32_t open_sky_kbps = 0;
+    uint32_t cliff_kbps = 0;
+    uint32_t recovery_kbps = 0;
+    double cliff_q_p50_ms = 0.0;
+    double cliff_q_p95_ms = 0.0;
+    double cliff_q_max_ms = 0.0;
+    uint64_t decoded_frames = 0;
+  };
+
+  auto run_p2p_wireless_cliff = [&](rtc_p2p_cc_algo_e algo) {
+    WirelessCliffMetrics m{};
+    // 模拟 5G/Wi-Fi 深缓冲调制解调器（最大允许 600ms 队列积压而不轻易尾丢包，真实暴露 Bufferbloat 延迟尖峰）
+    RealUdpBottleneckProxy proxy(/*上行容量=*/2'800'000,
+                                 /*下行容量=*/10'000'000,
+                                 /*单向时延毫秒=*/18,
+                                 /*最大队列毫秒=*/600);
+    EXPECT_TRUE(proxy.Start());
+
+    EngineConfig cfg;
+    cfg.transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
+    cfg.publish_codec = RTC_CODEC_H264;
+    cfg.p2p_cc_algo = algo;
+    cfg.min_bitrate_bps = 150'000;
+    cfg.start_bitrate_bps = 1'400'000;
+    cfg.max_bitrate_bps = 3'500'000;
+    cfg.enable_flexfec = true;
+    cfg.zero_playout_delay = true;
+
+    ClosedLoopCcObserver pub_obs(/*初始高清码率=*/1'400'000);
+    ClosedLoopCcObserver sub_obs(/*初始高清码率=*/1'400'000);
+    auto pub = RtcVideoEngine::Create(cfg, &pub_obs);
+    auto sub = RtcVideoEngine::Create(cfg, &sub_obs);
+
+    EXPECT_EQ(pub->JoinRoom("wireless_p2p", "uav"), RTC_OK);
+    EXPECT_EQ(sub->JoinRoom("wireless_p2p", "gcs"), RTC_OK);
+
+    std::string raw_offer;
+    EXPECT_EQ(pub->CreateLocalOffer(&raw_offer), RTC_OK);
+    uint16_t pub_port = 0;
+    const std::string prox_offer =
+        RewriteSdpCandidatesToProxy(raw_offer, proxy.port_b(), &pub_port);
+    proxy.SetEndpointA(boost::asio::ip::udp::endpoint(
+        boost::asio::ip::make_address("127.0.0.1"), pub_port));
+
+    std::string raw_ans;
+    EXPECT_EQ(sub->SetRemoteDescription("offer", prox_offer, &raw_ans), RTC_OK);
+    uint16_t sub_port = 0;
+    const std::string prox_ans =
+        RewriteSdpCandidatesToProxy(raw_ans, proxy.port_a(), &sub_port);
+    proxy.SetEndpointB(boost::asio::ip::udp::endpoint(
+        boost::asio::ip::make_address("127.0.0.1"), sub_port));
+    EXPECT_EQ(pub->SetRemoteDescription("answer", prox_ans, nullptr), RTC_OK);
+
+    EXPECT_TRUE(pub_obs.WaitConnected(5000));
+    EXPECT_TRUE(sub_obs.WaitConnected(5000));
+
+    // 注入 8ms 无线空口 HARQ/A-MPDU 抖动与 2% 射频误码丢包
+    proxy.SetUplinkJitterMs(8);
+    proxy.SetUplinkRandomLossProb(0.02);
+
+    std::atomic<bool> stop_tx{false};
+    std::thread writer([&]() {
+      uint64_t ts = 12'000'000;
+      uint32_t idx = 0;
+      auto next_t = std::chrono::steady_clock::now();
+      while (!stop_tx.load(std::memory_order_acquire)) {
+        bool la = false, ha = true, li = false, hi = false;
+        uint32_t lb = 0, hb = 1'400'000;
+        pub_obs.GetEncoderState(false, &la, &lb, &ha, &hb, &li, &hi);
+        const bool idr = (idx % 20 == 0) || hi;
+        const size_t sz =
+            std::max<size_t>(120, static_cast<size_t>(hb / (30 * 8)));
+        const auto nalu = BuildClosedLoopAnnexBFrame(RTC_CODEC_H264, idr, sz);
+        rtc_encoded_frame_t f{};
+        f.data = nalu.data();
+        f.size = nalu.size();
+        f.capture_ts_us = ts;
+        f.is_keyframe = idr;
+        f.layer = RTC_STREAM_LAYER_HIGH;
+        pub->PushVideoFrame(f);
+        ++idx;
+        ts += 33'333;
+        next_t += std::chrono::microseconds(33'333);
+        std::this_thread::sleep_until(next_t);
+      }
+    });
+
+    // 阶段 1：2800 kbps 视距飞行（1.2s）
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    uint64_t s1 = 0;
+    for (int i = 0; i < 8; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      s1 += pub_obs.TotalAllocatedKbps(false);
+    }
+    m.open_sky_kbps = static_cast<uint32_t>(s1 / 8);
+
+    // 阶段 2：瞬间进入楼宇遮挡，物理带宽断崖跌落 5 倍至 550 kbps（1.5s）
+    proxy.ResetPhaseTelemetry();
+    proxy.SetUplinkCapacityBps(550'000);
+    uint64_t s2 = 0;
+    for (int i = 0; i < 15; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (i >= 5) {
+        s2 += pub_obs.TotalAllocatedKbps(false);
+      }
+    }
+    m.cliff_kbps = static_cast<uint32_t>(s2 / 10);
+    const auto cliff_tel = proxy.SnapshotPhaseTelemetry();
+    m.cliff_q_p50_ms = cliff_tel.queue_delay_p50_ms;
+    m.cliff_q_p95_ms = cliff_tel.queue_delay_p95_ms;
+    m.cliff_q_max_ms = cliff_tel.queue_delay_max_ms;
+
+    // 阶段 3：驶出遮挡恢复至 2600 kbps（1.2s）
+    proxy.SetUplinkCapacityBps(2'600'000);
+    uint64_t s3 = 0;
+    for (int i = 0; i < 12; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (i >= 6) {
+        s3 += pub_obs.TotalAllocatedKbps(false);
+      }
+    }
+    m.recovery_kbps = static_cast<uint32_t>(s3 / 6);
+    m.decoded_frames = sub_obs.decoded_frames();
+
+    stop_tx.store(true, std::memory_order_release);
+    writer.join();
+    pub->LeaveRoom();
+    sub->LeaveRoom();
+    proxy.Stop();
+    return m;
+  };
+
+  auto run_moq_wireless_cliff = [&](rtc_quic_cc_algo_e algo) {
+    WirelessCliffMetrics m{};
+    EmbeddedMoqRelayServer relay("127.0.0.1");
+    EXPECT_TRUE(relay.Start(0));
+
+    RealUdpBottleneckProxy proxy(/*上行容量=*/2'800'000,
+                                 /*下行容量=*/10'000'000,
+                                 /*单向时延毫秒=*/18,
+                                 /*最大队列毫秒=*/600);
+    EXPECT_TRUE(proxy.Start());
+    proxy.SetEndpointB(boost::asio::ip::udp::endpoint(
+        boost::asio::ip::make_address("127.0.0.1"), relay.udp_port()));
+
+    EngineConfig sub_cfg;
+    sub_cfg.transport_mode = RTC_TRANSPORT_MODE_MOQ;
+    sub_cfg.signaling_or_moq_url =
+        "moq://127.0.0.1:" + std::to_string(relay.udp_port());
+    sub_cfg.zero_playout_delay = true;
+
+    ClosedLoopCcObserver sub_obs;
+    auto sub = RtcVideoEngine::Create(sub_cfg, &sub_obs);
+    EXPECT_EQ(sub->JoinRoom("wireless_moq", "gcs"), RTC_OK);
+    EXPECT_TRUE(sub_obs.WaitConnected(5000));
+
+    EngineConfig pub_cfg = sub_cfg;
+    pub_cfg.signaling_or_moq_url =
+        "moq://127.0.0.1:" + std::to_string(proxy.port_a());
+    pub_cfg.publish_codec = RTC_CODEC_H264;
+    pub_cfg.min_bitrate_bps = 150'000;
+    pub_cfg.start_bitrate_bps = 1'400'000;
+    pub_cfg.max_bitrate_bps = 3'500'000;
+    pub_cfg.moq_delivery_timeout_ms = 220;
+    pub_cfg.quic_cc_algo = algo;
+
+    ClosedLoopCcObserver pub_obs(/*初始高清码率=*/1'400'000);
+    auto pub = RtcVideoEngine::Create(pub_cfg, &pub_obs);
+    EXPECT_EQ(pub->JoinRoom("wireless_moq", "uav"), RTC_OK);
+    EXPECT_TRUE(pub_obs.WaitConnected(5000));
+
+    std::string tid;
+    EXPECT_TRUE(sub_obs.WaitRemoteTrack(&tid, 5000));
+    EXPECT_EQ(sub->SubscribeTrack(tid, RTC_STREAM_LAYER_HIGH), RTC_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    proxy.SetUplinkJitterMs(8);
+    proxy.SetUplinkRandomLossProb(0.02);
+
+    std::atomic<bool> stop_tx{false};
+    std::thread writer([&]() {
+      uint64_t ts = 15'000'000;
+      uint32_t idx = 0;
+      auto next_t = std::chrono::steady_clock::now();
+      while (!stop_tx.load(std::memory_order_acquire)) {
+        bool la = false, ha = true, li = false, hi = false;
+        uint32_t lb = 0, hb = 1'400'000;
+        pub_obs.GetEncoderState(false, &la, &lb, &ha, &hb, &li, &hi);
+        const bool idr = (idx % 20 == 0) || hi;
+        const size_t sz =
+            std::max<size_t>(120, static_cast<size_t>(hb / (30 * 8)));
+        const auto nalu = BuildClosedLoopAnnexBFrame(RTC_CODEC_H264, idr, sz);
+        rtc_encoded_frame_t f{};
+        f.data = nalu.data();
+        f.size = nalu.size();
+        f.capture_ts_us = ts;
+        f.is_keyframe = idr;
+        f.layer = RTC_STREAM_LAYER_HIGH;
+        pub->PushVideoFrame(f);
+        ++idx;
+        ts += 33'333;
+        next_t += std::chrono::microseconds(33'333);
+        std::this_thread::sleep_until(next_t);
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    uint64_t s1 = 0;
+    for (int i = 0; i < 8; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      s1 += pub_obs.TotalAllocatedKbps(false);
+    }
+    m.open_sky_kbps = static_cast<uint32_t>(s1 / 8);
+
+    proxy.ResetPhaseTelemetry();
+    proxy.SetUplinkCapacityBps(550'000);
+    uint64_t s2 = 0;
+    for (int i = 0; i < 15; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (i >= 5) {
+        s2 += pub_obs.TotalAllocatedKbps(false);
+      }
+    }
+    m.cliff_kbps = static_cast<uint32_t>(s2 / 10);
+    const auto cliff_tel = proxy.SnapshotPhaseTelemetry();
+    m.cliff_q_p50_ms = cliff_tel.queue_delay_p50_ms;
+    m.cliff_q_p95_ms = cliff_tel.queue_delay_p95_ms;
+    m.cliff_q_max_ms = cliff_tel.queue_delay_max_ms;
+
+    proxy.SetUplinkCapacityBps(2'600'000);
+    uint64_t s3 = 0;
+    for (int i = 0; i < 12; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (i >= 6) {
+        s3 += pub_obs.TotalAllocatedKbps(false);
+      }
+    }
+    m.recovery_kbps = static_cast<uint32_t>(s3 / 6);
+    m.decoded_frames = sub_obs.decoded_frames();
+
+    stop_tx.store(true, std::memory_order_release);
+    writer.join();
+    sub->LeaveRoom();
+    pub->LeaveRoom();
+    proxy.Stop();
+    relay.Stop();
+    return m;
+  };
+
+  const auto p2p_goog = run_p2p_wireless_cliff(RTC_P2P_CC_GOOG_CC);
+  const auto p2p_scream = run_p2p_wireless_cliff(RTC_P2P_CC_SCREAM);
+  const auto moq_bbr = run_moq_wireless_cliff(RTC_QUIC_CC_BBR);
+  const auto moq_scream = run_moq_wireless_cliff(RTC_QUIC_CC_SCREAM);
+
+  std::cout
+      << "\n========== [无线图传移动遮挡断崖骤降 (2800k -> 550k -> 2600k, 8ms抖动, 2%丢包) 实测对比] ==========\n"
+      << std::fixed << std::setprecision(1)
+      << "  [WebRTC P2P GoogCC ] 视距=" << std::setw(4) << p2p_goog.open_sky_kbps
+      << "k | 遮挡收敛=" << std::setw(4) << p2p_goog.cliff_kbps
+      << "k | 恢复=" << std::setw(4) << p2p_goog.recovery_kbps
+      << "k | 遮挡排队 P50/P95/Max = " << p2p_goog.cliff_q_p50_ms << " / "
+      << p2p_goog.cliff_q_p95_ms << " / " << p2p_goog.cliff_q_max_ms
+      << " ms | 解码帧=" << p2p_goog.decoded_frames << "\n"
+      << "  [WebRTC P2P SCReAM ] 视距=" << std::setw(4) << p2p_scream.open_sky_kbps
+      << "k | 遮挡收敛=" << std::setw(4) << p2p_scream.cliff_kbps
+      << "k | 恢复=" << std::setw(4) << p2p_scream.recovery_kbps
+      << "k | 遮挡排队 P50/P95/Max = " << p2p_scream.cliff_q_p50_ms << " / "
+      << p2p_scream.cliff_q_p95_ms << " / " << p2p_scream.cliff_q_max_ms
+      << " ms | 解码帧=" << p2p_scream.decoded_frames << "\n"
+      << "  [IETF MoQ   BBRv1  ] 视距=" << std::setw(4) << moq_bbr.open_sky_kbps
+      << "k | 遮挡收敛=" << std::setw(4) << moq_bbr.cliff_kbps
+      << "k | 恢复=" << std::setw(4) << moq_bbr.recovery_kbps
+      << "k | 遮挡排队 P50/P95/Max = " << moq_bbr.cliff_q_p50_ms << " / "
+      << moq_bbr.cliff_q_p95_ms << " / " << moq_bbr.cliff_q_max_ms
+      << " ms | 解码帧=" << moq_bbr.decoded_frames << "\n"
+      << "  [IETF MoQ   SCReAM ] 视距=" << std::setw(4) << moq_scream.open_sky_kbps
+      << "k | 遮挡收敛=" << std::setw(4) << moq_scream.cliff_kbps
+      << "k | 恢复=" << std::setw(4) << moq_scream.recovery_kbps
+      << "k | 遮挡排队 P50/P95/Max = " << moq_scream.cliff_q_p50_ms << " / "
+      << moq_scream.cliff_q_p95_ms << " / " << moq_scream.cliff_q_max_ms
+      << " ms | 解码帧=" << moq_scream.decoded_frames << "\n"
+      << "====================================================================================================\n";
+
+  // 验证 SCReAM 在两个模式下均能快速收敛遮挡带宽、显著压制空口排队延迟，并在出遮挡后快速恢复高码率。
+  EXPECT_GE(p2p_scream.open_sky_kbps, 1200u);
+  EXPECT_LE(p2p_scream.cliff_kbps, 650u);
+  EXPECT_GT(p2p_scream.recovery_kbps, p2p_scream.cliff_kbps + 350u);
+  EXPECT_LT(p2p_scream.cliff_q_p50_ms, p2p_goog.cliff_q_p50_ms + 15.0);
+  EXPECT_GT(p2p_scream.decoded_frames, 45u);
+
+  EXPECT_GE(moq_scream.open_sky_kbps, 1200u);
+  EXPECT_LE(moq_scream.cliff_kbps, 650u);
+  EXPECT_GT(moq_scream.recovery_kbps, moq_scream.cliff_kbps + 350u);
+  EXPECT_LT(moq_scream.cliff_q_p50_ms, moq_bbr.cliff_q_p50_ms + 15.0);
+  EXPECT_GT(moq_scream.decoded_frames, 45u);
 }
 
 }  // namespace

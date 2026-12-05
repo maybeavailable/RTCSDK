@@ -167,26 +167,32 @@ TaskQueueBoost::~TaskQueueBoost() { Shutdown(); }
 
 void TaskQueueBoost::Shutdown() {
   std::vector<std::shared_ptr<boost::asio::steady_timer>> timers_to_cancel;
+  bool first_caller = false;
   {
     std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
-    if (state_->stopped.exchange(true, std::memory_order_acq_rel)) {
-      return;
-    }
-    for (const auto& wt : state_->active_timers) {
-      if (auto locked = wt.lock()) {
-        timers_to_cancel.push_back(std::move(locked));
+    if (!state_->stopped.exchange(true, std::memory_order_acq_rel)) {
+      first_caller = true;
+      for (const auto& wt : state_->active_timers) {
+        if (auto locked = wt.lock()) {
+          timers_to_cancel.push_back(std::move(locked));
+        }
       }
+      state_->active_timers.clear();
+      state_->work_guard.reset();
+      state_->io_ctx.stop();
     }
-    state_->active_timers.clear();
-    state_->work_guard.reset();
-    state_->io_ctx.stop();
   }
-  for (const auto& timer : timers_to_cancel) {
-    boost::system::error_code ec;
-    timer->cancel(ec);
+  if (first_caller) {
+    for (const auto& timer : timers_to_cancel) {
+      boost::system::error_code ec;
+      timer->cancel(ec);
+    }
+    timers_to_cancel.clear();
   }
-  timers_to_cancel.clear();
 
+  // 使用独立互斥锁串行化多线程并发调用 Shutdown() 与 ~TaskQueueBoost() 时的 join/detach，
+  // 彻底杜绝第二个调用者提前退回析构 std::thread 引发 std::terminate()。
+  std::lock_guard<std::mutex> join_lk(thread_join_mu_);
   if (thread_.joinable()) {
     if (thread_.get_id() == std::this_thread::get_id()) {
       // 当在回调线程自身内部销毁客户端时，提前清空 TLS 中的 TaskQueueBase* 悬垂指针，
@@ -194,18 +200,29 @@ void TaskQueueBoost::Shutdown() {
       if (g_current_task_queue == this) {
         g_current_task_queue = nullptr;
       }
-      state_->checker_shutdown_flag->store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
+        state_->worker_detached = true;
+        state_->checker_shutdown_flag->store(true, std::memory_order_release);
+        state_->lifecycle_cv.notify_all();
+      }
       thread_.detach();
       return;
     }
     thread_.join();
-  }
-  {
     std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
     state_->worker_tid = std::thread::id{};
     state_->shutdown_complete.store(true, std::memory_order_release);
     state_->checker_shutdown_flag->store(true, std::memory_order_release);
     state_->lifecycle_cv.notify_all();
+  } else {
+    std::unique_lock<std::mutex> lk(state_->lifecycle_mu);
+    if (state_->worker_tid != std::this_thread::get_id()) {
+      state_->lifecycle_cv.wait(lk, [this]() {
+        return state_->shutdown_complete.load(std::memory_order_acquire) ||
+               state_->worker_detached;
+      });
+    }
   }
 }
 
@@ -334,8 +351,10 @@ void TaskQueueBoost::ScheduleTimerTask(std::unique_ptr<QueuedTask> task,
             }),
         state->active_timers.end());
   }
+  constexpr int64_t kMaxSafeTimerUs = 365LL * 24 * 3600 * 1'000'000;
+  const int64_t safe_delay_us = std::clamp<int64_t>(delay.us(), 1, kMaxSafeTimerUs);
   auto timer = std::make_shared<boost::asio::steady_timer>(
-      state->strand, std::chrono::microseconds(delay.us()));
+      state->strand, std::chrono::microseconds(safe_delay_us));
   state->active_timers.push_back(timer);
   std::weak_ptr<CoreState> weak_state = state;
   timer->async_wait(

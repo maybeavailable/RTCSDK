@@ -40,6 +40,9 @@ class JsonObject {
 bool ParseUint16(std::string_view text, uint16_t* out_value);
 bool ParseUint32(std::string_view text, uint32_t* out_value);
 
+// RFC 3629 / RFC 8259 严格 UTF-8 字节序列合法性校验（拒绝孤立续字节、过长编码、代理对及 > U+10FFFF）。
+bool IsValidUtf8(std::string_view text);
+
 }  // namespace rtc
 
 #endif  // SRC_RTC_BASE_JSON_UTILS_H_

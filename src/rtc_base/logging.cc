@@ -214,15 +214,20 @@ LogMessage::~LogMessage() {
       }
       ++item->inflight_count;
     }
-    g_current_dispatch_sink = item.get();
-    item->sink->OnLogMessage(view, formatted);
-    g_current_dispatch_sink = nullptr;
-    {
-      std::lock_guard<std::mutex> lk(item->inflight_mu);
-      if (--item->inflight_count == 0) {
-        item->inflight_cv.notify_all();
+    struct InflightScopeGuard {
+      explicit InflightScopeGuard(RegisteredSink* s) : target(s) {
+        g_current_dispatch_sink = target;
       }
-    }
+      ~InflightScopeGuard() {
+        g_current_dispatch_sink = nullptr;
+        std::lock_guard<std::mutex> lk(target->inflight_mu);
+        if (--target->inflight_count == 0) {
+          target->inflight_cv.notify_all();
+        }
+      }
+      RegisteredSink* target;
+    } inflight_guard(item.get());
+    item->sink->OnLogMessage(view, formatted);
   }
 }
 

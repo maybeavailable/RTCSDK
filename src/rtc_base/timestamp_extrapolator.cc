@@ -101,7 +101,8 @@ std::optional<Timestamp> TimestampExtrapolator::ExtrapolateLocalTime(
   if (!first_unwrapped_timestamp_.has_value()) {
     return std::nullopt;
   }
-  constexpr double kMaxExtrapolateDeltaUs = 3.6e10;  // 10 小时安全边界
+  constexpr double kMaxExtrapolateDeltaUs = 3.6e10;  // 相对于最近观测包的 10 小时跳变上限
+  constexpr double kMaxTotalUptimeUs = 9.0e15;       // 约 285 年连续推流安全边界（防 int64 溢出）
   const int64_t unwrapped_ts90khz = unwrapper_.PeekUnwrap(timestamp90khz);
   if (packet_count_ < kStartUpFilterDelayInPackets) {
     if (!prev_unwrapped_timestamp_.has_value() || !prev_.IsFinite()) {
@@ -129,13 +130,18 @@ std::optional<Timestamp> TimestampExtrapolator::ExtrapolateLocalTime(
   const double timestamp_diff =
       static_cast<double>(unwrapped_ts90khz - *first_unwrapped_timestamp_);
   const double raw_us = ((timestamp_diff - w_[1]) / w_[0]) * 1000.0;
-  if (!std::isfinite(raw_us) || std::fabs(raw_us) > kMaxExtrapolateDeltaUs) {
+  if (!std::isfinite(raw_us) || std::fabs(raw_us) > kMaxTotalUptimeUs) {
     return std::nullopt;
   }
   const TimeDelta diff_ms =
       TimeDelta::Micros(static_cast<int64_t>(std::llround(raw_us)));
   const Timestamp res = start_ + diff_ms;
   if (!res.IsFinite() || res.us() < 0) {
+    return std::nullopt;
+  }
+  if (prev_.IsFinite() &&
+      std::fabs(static_cast<double>((res - prev_).us())) >
+          kMaxExtrapolateDeltaUs) {
     return std::nullopt;
   }
   return res;

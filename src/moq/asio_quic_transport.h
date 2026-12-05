@@ -139,6 +139,10 @@ class QuicCryptoUtils {
       const std::array<uint8_t, 32>& secret,
       QuicTrafficKeys* out_keys);
 
+  // 根据 RFC 9001 第 6.1 节派生下一阶段 1-RTT 密钥（保留包头保护密钥 hp_key 不变）。
+  static bool DeriveNextTrafficKeys(const QuicTrafficKeys& current_keys,
+                                    QuicTrafficKeys* out_next_keys);
+
   // 根据 RFC 9001 第 5.2 节派生客户端与服务端 Initial 密钥。
   static bool DeriveInitialKeys(ArrayView<const uint8_t> client_dst_cid,
                                 QuicTrafficKeys* out_client_keys,

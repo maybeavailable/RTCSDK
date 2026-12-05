@@ -36,6 +36,7 @@ class RtcVideoEngineImpl final : public RtcVideoEngine,
                             rtc_stream_layer_e preferred_layer) override;
   int UnsubscribeTrack(const std::string& remote_track_id) override;
   int RequestRemoteIdr(const std::string& remote_track_id) override;
+  int SetP2pCongestionControl(rtc_p2p_cc_algo_e algo) override;
   int SetQuicCongestionControl(rtc_quic_cc_algo_e algo) override;
   int SetCustomQuicCongestionController(
       std::shared_ptr<IQuicCongestionControllerFactory> factory) override;

@@ -45,8 +45,8 @@ TEST(Cpp17SharedSdkTest, LogSinkAndBuiltinQuicCongestionControllers) {
   rtc::RtcVideoEngine::AddLogSink(&sink, rtc::LoggingSeverity::kInfo);
 
   const rtc_quic_cc_algo_e algos[] = {
-      RTC_QUIC_CC_BBR, RTC_QUIC_CC_BBR2, RTC_QUIC_CC_CUBIC,
-      RTC_QUIC_CC_COPA, RTC_QUIC_CC_NEWRENO};
+      RTC_QUIC_CC_BBR,  RTC_QUIC_CC_BBR2,    RTC_QUIC_CC_CUBIC,
+      RTC_QUIC_CC_COPA, RTC_QUIC_CC_NEWRENO, RTC_QUIC_CC_SCREAM};
   for (rtc_quic_cc_algo_e algo : algos) {
     const std::string_view expected_name = rtc::QuicCcAlgoName(algo);
     EXPECT_FALSE(expected_name.empty());
@@ -81,8 +81,13 @@ TEST(Cpp17SharedSdkTest, LogSinkAndBuiltinQuicCongestionControllers) {
     rtc::RingBufferLogSink scoped_ring(16);
     rtc::RtcVideoEngine::AddLogSink(&scoped_ring, rtc::LoggingSeverity::kInfo);
     rtc::EngineConfig tmp_cfg;
+    tmp_cfg.p2p_cc_algo = RTC_P2P_CC_SCREAM;
+    EXPECT_EQ(rtc::P2pCcAlgoName(RTC_P2P_CC_GOOG_CC), "GoogCC");
+    EXPECT_EQ(rtc::P2pCcAlgoName(RTC_P2P_CC_SCREAM), "SCReAM");
     auto tmp_eng = rtc::RtcVideoEngine::Create(tmp_cfg, nullptr);
     ASSERT_NE(tmp_eng, nullptr);
+    EXPECT_EQ(tmp_eng->SetP2pCongestionControl(RTC_P2P_CC_GOOG_CC), RTC_OK);
+    EXPECT_EQ(tmp_eng->SetP2pCongestionControl(RTC_P2P_CC_SCREAM), RTC_OK);
     EXPECT_GT(scoped_ring.Size(), 0u);
     EXPECT_FALSE(scoped_ring.Snapshot().empty());
   }

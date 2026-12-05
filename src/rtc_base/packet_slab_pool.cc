@@ -36,15 +36,20 @@ PacketSlabPool::PacketSlabPool(size_t preallocated_slots)
 }
 
 PacketSlabPool::PacketPtr PacketSlabPool::Acquire() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!free_list_.empty()) {
-    SlabPacketBuffer& front = free_list_.front();
-    free_list_.pop_front();
-    --free_count_;
-    front.Reset();
-    return PacketPtr(&front, Deleter{shared_from_this(), true});
+  size_t arena_cap = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!free_list_.empty()) {
+      SlabPacketBuffer& front = free_list_.front();
+      free_list_.pop_front();
+      --free_count_;
+      front.Reset();
+      return PacketPtr(&front, Deleter{shared_from_this(), true});
+    }
+    arena_cap = arena_.size();
   }
-  RTC_LOG(kWarning) << "PacketSlabPool exhausted (" << arena_.size()
+  // 在互斥锁外部执行日志输出与溢出堆分配，彻底消除自定义 LogSink 重入导致的锁序反转死锁隐患。
+  RTC_LOG(kWarning) << "PacketSlabPool exhausted (" << arena_cap
                     << " slots), allocating overflow buffer";
   auto* fallback = new SlabPacketBuffer();
   fallback->Reset();

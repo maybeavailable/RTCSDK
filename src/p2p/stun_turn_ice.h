@@ -212,8 +212,9 @@ class StunMessage {
 
 class TurnChannelDataCodec {
  public:
+  // RFC 8656 第 12.1 节与 RFC 7983 第 7 节：TURN ChannelData 通道号严格限定在 0x4000..0x4FFF（首字节 64..79）。
   static constexpr bool IsChannelData(ArrayView<const uint8_t> packet) {
-    return packet.size() >= 4 && (packet[0] & 0xC0) == 0x40;
+    return packet.size() >= 4 && (packet[0] & 0xF0u) == 0x40u;
   }
 
   static std::vector<uint8_t> Wrap(uint16_t channel_number,

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "api/array_view.h"
@@ -18,6 +19,7 @@ namespace rtc {
 namespace rtcp_type {
 constexpr uint8_t kSenderReport = 200;
 constexpr uint8_t kReceiverReport = 201;
+constexpr uint8_t kSdes = 202;
 constexpr uint8_t kRtpfb = 205;
 constexpr uint8_t kPsfb = 206;
 }  // namespace rtcp_type
@@ -67,6 +69,21 @@ class RtcpReceiverReport {
   static std::optional<RtcpReceiverReport> Parse(
       ArrayView<const uint8_t> payload,
       uint8_t report_count);
+};
+
+// RFC 3550 第 6.5 节：RTCP SDES（PT=202）源描述报文（携带强制 CNAME 项）。
+class RtcpSdes {
+ public:
+  struct Chunk {
+    uint32_t ssrc = 0;
+    std::string cname;
+  };
+
+  std::vector<Chunk> chunks;
+
+  std::vector<uint8_t> Build() const;
+  static std::optional<RtcpSdes> Parse(ArrayView<const uint8_t> payload,
+                                       uint8_t source_count);
 };
 
 class RtcpNack {
@@ -147,6 +164,7 @@ class RtcpTransportFeedback {
 struct ParsedCompoundRtcp {
   std::vector<RtcpSenderReport> sender_reports;
   std::vector<RtcpReceiverReport> receiver_reports;
+  std::vector<RtcpSdes> sdes_packets;
   std::vector<RtcpNack> nacks;
   std::vector<RtcpPli> plis;
   std::vector<RtcpFir> firs;

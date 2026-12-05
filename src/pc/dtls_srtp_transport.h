@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -75,7 +76,7 @@ class SrtpSessionPair {
 
   bool IsActive() const { return active_.load(std::memory_order_acquire); }
 
-  // Return the resulting byte count, or zero on failure.
+  // 返回加密/认证后的总字节数，失败时返回 0。
   size_t Protect(SrtpPacketType type, ArrayView<uint8_t> storage,
                  size_t plaintext_size);
   size_t Unprotect(SrtpPacketType type, ArrayView<uint8_t> packet);
@@ -144,6 +145,7 @@ class DtlsSrtpTransport final : public IceTransportObserver {
 
   void set_on_candidate_gathered(
       std::function<void(const IceCandidate&)> callback) {
+    std::lock_guard<std::mutex> lk(candidate_cb_mu_);
     on_candidate_gathered_ = std::move(callback);
   }
 
@@ -164,6 +166,7 @@ class DtlsSrtpTransport final : public IceTransportObserver {
   std::shared_ptr<DtlsCertificate> local_cert_;
   DtlsSrtpObserver* const observer_;
 
+  mutable std::mutex candidate_cb_mu_;
   std::function<void(const IceCandidate&)> on_candidate_gathered_;
   DtlsRole role_ = DtlsRole::kClient;
   std::string expected_remote_fingerprint_;
@@ -181,8 +184,7 @@ class DtlsSrtpTransport final : public IceTransportObserver {
   std::vector<uint8_t> dtls_app_rx_buf_;
   std::set<uint32_t> inbound_ssrcs_;
 
-  // ICE sends and observer callbacks consume their packet on the network queue.
-  // A few slots also allow synchronous sends from inside receive callbacks.
+  // ICE 发送与上层回调均在 network 队列上同步消费其槽位内存；预留多槽位以兼容收包回调内同步回包。
   const std::shared_ptr<PacketSlabPool> packet_pool_ = PacketSlabPool::Create(4);
   SrtpSessionPair srtp_;
   RtpHeaderExtensionMap rtp_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
@@ -269,6 +271,8 @@ struct DataChannelMediaDesc {
 
 struct PureVideoSdpDescription {
   std::string session_type = "offer";
+  uint64_t session_id = 4611731400430051336ULL;
+  uint32_t session_version = 2;
   IceParameters ice_params;
   std::string dtls_fingerprint_sha256;
   std::string dtls_setup = "actpass";

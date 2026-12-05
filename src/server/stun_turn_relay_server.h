@@ -148,7 +148,7 @@ class StunTurnRelayServer {
   mutable TaskQueueBoost queue_;
   SequenceChecker checker_;
   boost::asio::ip::udp::socket control_socket_;
-  std::array<uint8_t, 2048> rx_buf_{};
+  std::vector<uint8_t> rx_buf_;
   boost::asio::ip::udp::endpoint sender_ep_;
   std::atomic<uint16_t> bound_port_{0};
   uint16_t next_relay_port_cursor_ = 49152;

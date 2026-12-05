@@ -256,10 +256,12 @@ void AckedBitrateEstimator::UpdateWindow(Timestamp now,
     current_window_ = Timestamp::Zero();
   }
   if (prev_time_.IsFinite()) {
-    current_window_ = current_window_ + (now - prev_time_);
-    if (now - prev_time_ > TimeDelta::Millis(rate_window_ms)) {
+    // 兼容 < 7 fps 低帧率监控/图传场景：仅当静默间隔超过 1 秒时才清空滑动窗口，杜绝 200ms 帧间隔永远无法累积样本。
+    if (now - prev_time_ > TimeDelta::Seconds(1)) {
       sum_bytes_ = 0;
       current_window_ = Timestamp::Zero();
+    } else {
+      current_window_ = current_window_ + (now - prev_time_);
     }
   } else {
     current_window_ = Timestamp::Zero();
@@ -639,7 +641,9 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
         if (acknowledged_rate_.has_value()) {
           base = std::max(*acknowledged_rate_, current_target_ * 0.7);
         }
-        new_target = base * std::max(0.5, 1.0 - 0.5 * loss);
+        // 高丢包退避分支严禁反向上调目标码率（防止过时的历史吞吐峰值在丢包率 > 10% 时把码率推高）。
+        new_target =
+            std::min(current_target_, base * std::max(0.5, 1.0 - 0.5 * loss));
         is_loss_limited_ = true;
         time_last_decrease_ = at_time;
         time_last_loss_ramp_ = at_time;
@@ -1056,6 +1060,17 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
       res.sent_packet = rec.sent;
       res.receive_time = st.receive_time + base_offset;
       msg.packet_feedbacks.push_back(res);
+    } else if (st.receive_time.IsMinusInfinity()) {
+      // 符号 3（已收包但无到达时间增量）：正常核销在途字节，不误判为丢包且不注入虚假到达时间戳。
+      if (rec.has_been_acked) {
+        continue;
+      }
+      rec.has_been_acked = true;
+      if (rec.in_flight) {
+        rec.in_flight = false;
+        in_flight_bytes_ =
+            std::max(DataSize::Zero(), in_flight_bytes_ - rec.sent.size);
+      }
     } else {
       if (rec.has_been_acked || rec.reported_lost) {
         continue;
@@ -1142,6 +1157,7 @@ GoogCcNetworkController::GoogCcNetworkController(const GoogCcConfig& config)
 NetworkControlUpdate GoogCcNetworkController::OnNetworkAvailability(
     Timestamp at_time,
     bool network_available) {
+  network_available_ = network_available;
   NetworkControlUpdate update;
   if (network_available) {
     update.probe_cluster_configs = probe_controller_.SetBitrates(
@@ -1403,6 +1419,34 @@ void GoogCcNetworkController::MaybeTriggerOnNetworkChanged(
     update->congestion_window =
         std::max(DataSize::Bytes(4800), target * (rtt + TimeDelta::Millis(150)));
   }
+}
+
+P2pCcMigrationState GoogCcNetworkController::ExportMigrationState() const {
+  P2pCcMigrationState st;
+  st.target_rate = bandwidth_estimation_.target_rate();
+  st.rtt = bandwidth_estimation_.rtt();
+  st.loss_ratio = bandwidth_estimation_.loss_ratio();
+  st.network_available = network_available_;
+  return st;
+}
+
+NetworkControlUpdate GoogCcNetworkController::ImportMigrationState(
+    const P2pCcMigrationState& state,
+    Timestamp at_time) {
+  network_available_ = state.network_available;
+  const DataRate clamped_rate = std::clamp(
+      state.target_rate, config_.min_bitrate, config_.max_bitrate);
+  if (state.rtt > TimeDelta::Zero() && state.rtt.IsFinite()) {
+    delay_based_bwe_.set_rtt(state.rtt);
+    bandwidth_estimation_.UpdateRtt(state.rtt);
+  }
+  delay_based_bwe_.SetEstimate(clamped_rate, at_time);
+  bandwidth_estimation_.UpdateDelayBasedEstimate(at_time, clamped_rate);
+
+  last_reported_target_rate_ = DataRate::Zero();
+  NetworkControlUpdate update;
+  MaybeTriggerOnNetworkChanged(&update, at_time);
+  return update;
 }
 
 }  // namespace rtc

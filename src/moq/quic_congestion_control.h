@@ -7,6 +7,7 @@
 //   3. CubicQuicCongestionController   （RFC 9438 CUBIC + RFC 9406 HyStart++ 慢启动优化）
 //   4. CopaQuicCongestionController    （MIT / Meta mvfst Copa 时延目标型拥塞控制）
 //   5. NewRenoQuicCongestionController （RFC 9002 第 7 节 NewReno AIMD 拥塞控制）
+//   6. ScreamQuicCongestionController  （爱立信 RFC 8298 / SCReAMv2 自时钟无线视频拥塞控制）
 
 #include <cstddef>
 #include <cstdint>
@@ -277,13 +278,17 @@ class CubicQuicCongestionController final : public IQuicCongestionController {
   double w_est_segments_ = 0.0;
   double cwnd_frac_accum_ = 0.0;
 
-  // RFC 9406 HyStart++ 慢启动退出检测状态变量。
+  // RFC 9406 HyStart++ 慢启动退出与保守慢启动（CSS）检测状态变量。
   uint64_t highest_sent_pn_ = 0;
   uint64_t round_end_pn_ = 0;
   int64_t last_round_min_rtt_us_ = 0;
   int64_t curr_round_min_rtt_us_ = 0;
   uint32_t rtt_sample_count_ = 0;
+  bool in_css_ = false;
+  int64_t css_baseline_min_rtt_us_ = 0;
+  uint32_t css_rounds_ = 0;
 
+  int64_t min_rtt_us_ = 0;
   int64_t last_smoothed_rtt_us_ = 30'000;
   uint64_t delivered_bytes_ = 0;
 };
@@ -400,6 +405,80 @@ class NewRenoQuicCongestionController final : public IQuicCongestionController {
   int64_t recovery_start_time_us_ = -1;
   int64_t last_smoothed_rtt_us_ = 30'000;
   uint64_t delivered_bytes_ = 0;
+};
+
+// 6. 爱立信 RFC 8298 / SCReAMv2 自时钟无线低延迟多媒体拥塞控制算法。
+class ScreamQuicCongestionController final : public IQuicCongestionController {
+ public:
+  explicit ScreamQuicCongestionController(size_t max_datagram_size = 1200);
+  ~ScreamQuicCongestionController() override = default;
+
+  std::string_view Name() const override { return "SCReAM"; }
+
+  void OnPacketSent(int64_t now_us,
+                    uint64_t packet_number,
+                    size_t bytes,
+                    bool in_flight,
+                    size_t prior_in_flight_bytes) override;
+
+  void OnCongestionEvent(
+      int64_t now_us,
+      size_t prior_in_flight_bytes,
+      size_t bytes_in_flight,
+      const QuicRttSample& rtt,
+      const std::vector<QuicAckedPacket>& acked_packets,
+      const std::vector<QuicLostPacket>& lost_packets) override;
+
+  void OnPersistentCongestion(int64_t now_us) override;
+
+  size_t GetCongestionWindowBytes() const override { return cwnd_bytes_; }
+  int64_t GetPacingRateBps(int64_t smoothed_rtt_us) const override;
+  int64_t GetBandwidthEstimateBps() const override;
+  size_t GetSlowStartThresholdBytes() const override {
+    return in_fast_increase_ ? (8 * 1024 * 1024) : cwnd_bytes_;
+  }
+
+  QuicCcMigrationState ExportMigrationState() const override;
+  void ImportMigrationState(const QuicCcMigrationState& state,
+                            int64_t now_us) override;
+
+ private:
+  struct TimedVal {
+    int64_t time_us = 0;
+    int64_t val = 0;
+  };
+
+  int64_t UpdateStandingRttUs(int64_t now_us, int64_t window_us);
+  size_t MaxRecentInFlight(int64_t now_us) const;
+
+  const size_t mss_;
+  size_t cwnd_bytes_ = 0;
+  double cwnd_bytes_fp_ = 0.0;
+  size_t cwnd_last_max_bytes_ = 0;
+  bool in_fast_increase_ = true;
+
+  int64_t base_min_rtt_us_ = 0;
+  int64_t base_min_rtt_stamp_us_ = 0;
+  int64_t standing_rtt_us_ = 30'000;
+  int64_t smoothed_rtt_us_ = 30'000;
+  int64_t qdelay_us_ = 0;
+  int64_t base_qdelay_target_us_ = 40'000;
+  int64_t effective_qdelay_target_us_ = 40'000;
+
+  QuicWindowedMaxFilter max_delivery_bps_{8};
+  uint64_t delivered_bytes_ = 0;
+  int64_t delivered_time_us_ = 0;
+  uint64_t next_round_delivered_ = 0;
+  uint64_t round_count_ = 0;
+
+  std::deque<TimedVal> rtt_samples_;
+  std::deque<TimedVal> inflight_samples_;
+  int64_t last_loss_backoff_us_ = -1;
+  int64_t last_delay_backoff_us_ = -1;
+  int64_t low_qdelay_since_us_ = -1;
+  int64_t sustained_queue_since_us_ = -1;
+  size_t round_acked_bytes_ = 0;
+  size_t round_lost_bytes_ = 0;
 };
 
 }  // namespace rtc

@@ -328,6 +328,7 @@ class SctpDataChannelManager {
   int64_t rttvar_us_ = 50'000;
   int64_t rto_us_ = 200'000;
   bool has_rtt_sample_ = false;
+  uint32_t assoc_rtx_count_ = 0;
   Timestamp t3_rtx_deadline_ = Timestamp::PlusInfinity();
 
   uint64_t next_msg_seq_id_ = 1;
