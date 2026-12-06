@@ -217,6 +217,45 @@ if(RTC_BUILD_EXAMPLES AND RTC_BUILD_SERVERS)
     rtc_companion_servers
     rtc_video_core
   )
+
+  # 5.5 桌面屏幕实时采集推流端与低延迟拉流播放端双客户端示例（检测到系统桌面多媒体库时自动构建）
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SCREEN_CODEC QUIET IMPORTED_TARGET libavcodec libavutil libswscale)
+    pkg_check_modules(SCREEN_CAPTURE QUIET IMPORTED_TARGET x11 xext gio-2.0 gio-unix-2.0)
+    pkg_check_modules(SCREEN_SDL2 QUIET IMPORTED_TARGET sdl2)
+    set(RTC_EXAMPLE_SDK_LIB rtc_video_core)
+    if(RTC_BUILD_SHARED_SDK)
+      set(RTC_EXAMPLE_SDK_LIB rtc_video_sdk)
+    endif()
+
+    if(SCREEN_CODEC_FOUND AND SCREEN_CAPTURE_FOUND)
+      add_executable(rtc_screen_push_client examples/screen_push_client.cc)
+      target_compile_options(rtc_screen_push_client PRIVATE ${RTC_STRICT_CXX_FLAGS} -Wno-deprecated-declarations)
+      target_link_libraries(rtc_screen_push_client PRIVATE
+        ${RTC_EXAMPLE_SDK_LIB}
+        PkgConfig::SCREEN_CODEC
+        PkgConfig::SCREEN_CAPTURE
+        Threads::Threads
+      )
+      if(SCREEN_SDL2_FOUND)
+        target_compile_definitions(rtc_screen_push_client PRIVATE RTC_SCREEN_HAS_SDL2=1)
+        target_link_libraries(rtc_screen_push_client PRIVATE PkgConfig::SCREEN_SDL2)
+      endif()
+    endif()
+
+    if(SCREEN_CODEC_FOUND AND SCREEN_SDL2_FOUND)
+      add_executable(rtc_screen_pull_client examples/screen_pull_client.cc)
+      target_compile_options(rtc_screen_pull_client PRIVATE ${RTC_STRICT_CXX_FLAGS} -Wno-deprecated-declarations)
+      target_compile_definitions(rtc_screen_pull_client PRIVATE RTC_SCREEN_HAS_SDL2=1)
+      target_link_libraries(rtc_screen_pull_client PRIVATE
+        ${RTC_EXAMPLE_SDK_LIB}
+        PkgConfig::SCREEN_CODEC
+        PkgConfig::SCREEN_SDL2
+        Threads::Threads
+      )
+    endif()
+  endif()
 endif()
 
 # 6. 单元测试、纯 C++17 动态库隔离验证、弱网端到端（E2E）测试及完整示例验证套件
@@ -295,6 +334,12 @@ if(RTC_BUILD_TESTS)
     if(TARGET rtc_example_browser_moq)
       add_test(NAME SdkExampleBrowserMoqPlayer
         COMMAND rtc_example_browser_moq --self-test
+      )
+    endif()
+    if(TARGET rtc_screen_push_client AND TARGET rtc_screen_pull_client)
+      add_test(NAME SdkExampleScreenShareP2p
+        COMMAND bash -c
+          "$<TARGET_FILE:rtc_screen_pull_client> --listen 127.0.0.1:19490 --headless --max-frames 20 & PULL_PID=$!; $<TARGET_FILE:rtc_screen_push_client> --peer 127.0.0.1:19490 --capture synthetic --width 640 --height 360 --fps 30 --max-frames 30 && wait $PULL_PID"
       )
     endif()
   endif()
