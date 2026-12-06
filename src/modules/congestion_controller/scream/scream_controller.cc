@@ -526,8 +526,11 @@ void ScreamNetworkController::RecomputeTargetMediaRate(
         0.60 * static_cast<double>(desired.bps())));
   }
 
-  target_rate_ =
-      std::clamp(target_rate_, config_.min_bitrate, config_.max_bitrate);
+  const DataRate effective_max = std::max(
+      config_.min_bitrate,
+      remb_limit_.IsFinite() ? std::min(config_.max_bitrate, remb_limit_)
+                             : config_.max_bitrate);
+  target_rate_ = std::clamp(target_rate_, config_.min_bitrate, effective_max);
 }
 
 NetworkControlUpdate ScreamNetworkController::OnReceiverReport(
@@ -558,6 +561,20 @@ NetworkControlUpdate ScreamNetworkController::OnReceiverReport(
     cwnd_bytes_ = std::clamp(((target_rate_ * 1.25) * win_rtt).bytes(),
                              min_cwnd_bytes_, max_cwnd_bytes_);
   }
+  PopulateControlUpdate(&update, at_time, /*force_emit=*/false);
+  return update;
+}
+
+NetworkControlUpdate ScreamNetworkController::OnRemoteBitrateReport(
+    Timestamp at_time,
+    DataRate bitrate) {
+  remb_limit_ = bitrate > DataRate::Zero() ? bitrate : DataRate::Infinity();
+  const DataRate effective_max = std::max(
+      config_.min_bitrate,
+      remb_limit_.IsFinite() ? std::min(config_.max_bitrate, remb_limit_)
+                             : config_.max_bitrate);
+  target_rate_ = std::clamp(target_rate_, config_.min_bitrate, effective_max);
+  NetworkControlUpdate update;
   PopulateControlUpdate(&update, at_time, /*force_emit=*/false);
   return update;
 }
@@ -646,6 +663,7 @@ void ScreamNetworkController::PopulateControlUpdate(
 P2pCcMigrationState ScreamNetworkController::ExportMigrationState() const {
   P2pCcMigrationState st;
   st.target_rate = target_rate_;
+  st.receiver_limit = remb_limit_;
   st.rtt = smoothed_rtt_;
   st.loss_ratio = loss_ratio_;
   st.in_flight = DataSize::Bytes(cwnd_bytes_);
@@ -657,8 +675,16 @@ NetworkControlUpdate ScreamNetworkController::ImportMigrationState(
     const P2pCcMigrationState& state,
     Timestamp at_time) {
   network_available_ = state.network_available;
+  remb_limit_ = (state.receiver_limit.IsFinite() &&
+                 state.receiver_limit > DataRate::Zero())
+                    ? state.receiver_limit
+                    : DataRate::Infinity();
+  const DataRate effective_max = std::max(
+      config_.min_bitrate,
+      remb_limit_.IsFinite() ? std::min(config_.max_bitrate, remb_limit_)
+                             : config_.max_bitrate);
   target_rate_ =
-      std::clamp(state.target_rate, config_.min_bitrate, config_.max_bitrate);
+      std::clamp(state.target_rate, config_.min_bitrate, effective_max);
   loss_ratio_ = std::clamp(state.loss_ratio, 0.0, 1.0);
   if (state.rtt > TimeDelta::Zero() && state.rtt.IsFinite()) {
     UpdateMinRtt(at_time, state.rtt);

@@ -308,6 +308,12 @@ std::vector<AssembledRtpFrame> PacketBuffer::FindFrames(uint16_t seq_num) {
 
       for (uint16_t s_num = start_seq;; ++s_num) {
         Slot& s = buffer_[s_num % buffer_.size()];
+        if (!frame.playout_delay.has_value() && s.playout_delay.has_value()) {
+          frame.playout_delay = s.playout_delay;
+        }
+        if (!frame.dependency_ext.has_value() && s.dep_ext.has_value()) {
+          frame.dependency_ext = s.dep_ext;
+        }
         frame.annexb_bitstream.insert(frame.annexb_bitstream.end(),
                                       s.annexb_chunk.begin(),
                                       s.annexb_chunk.end());
@@ -798,6 +804,31 @@ bool FrameBuffer3::HasContinuousKeyframe() const {
   return false;
 }
 
+std::optional<AssembledRtpFrame> FrameBuffer3::FastForwardToLatestKeyframe() {
+  if (!HasContinuousKeyframe()) {
+    return std::nullopt;
+  }
+  auto latest_kf = frames_.end();
+  for (auto it = frames_.begin(); it != frames_.end(); ++it) {
+    if (it->second.dep.is_keyframe) {
+      latest_kf = it;
+    }
+  }
+  if (latest_kf == frames_.end()) {
+    return std::nullopt;
+  }
+  AssembledRtpFrame out = std::move(latest_kf->second);
+  const int64_t decoded_id = out.dep.frame_id;
+  frames_.erase(frames_.begin(), std::next(latest_kf));
+  last_decoded_frame_id_ =
+      last_decoded_frame_id_.has_value()
+          ? std::max(*last_decoded_frame_id_, decoded_id)
+          : decoded_id;
+  decoded_history_.InsertDecoded(decoded_id, out.rtp_timestamp);
+  oldest_undecodable_since_ = Timestamp::MinusInfinity();
+  return out;
+}
+
 std::optional<AssembledRtpFrame> FrameBuffer3::ExtractNextDecodableFrame() {
   for (auto it = frames_.begin(); it != frames_.end(); ++it) {
     if (AllReferencesDecoded(it->second)) {
@@ -868,6 +899,7 @@ void VCMJitterEstimator::Reset() {
   avg_noise_ms_ = 0.0;
   var_noise_ms2_ = 4.0;
   startup_count_ = 0;
+  consecutive_clean_frames_ = 0;
   nack_count_ = 0;
 }
 
@@ -925,6 +957,12 @@ void VCMJitterEstimator::UpdateEstimate(TimeDelta frame_delay_delta,
         1.0, alpha * var_noise_ms2_ + (1.0 - alpha) * noise_err * noise_err);
   }
   ++startup_count_;
+  // 连续收到正常非重传帧后渐进衰减 nack_count_，使弱网恢复后自动卸除额外 RTT 缓冲延迟。
+  ++consecutive_clean_frames_;
+  if (nack_count_ > 0 && consecutive_clean_frames_ >= 30) {
+    --nack_count_;
+    consecutive_clean_frames_ = 0;
+  }
 }
 
 TimeDelta VCMJitterEstimator::GetJitterEstimate(double rtt_multiplier,
@@ -960,6 +998,20 @@ void VCMTiming::SetPlayoutDelay(PlayoutDelayLimits limits) {
   max_playout_delay_ =
       std::max(min_playout_delay_, TimeDelta::Millis(limits.max_ms));
   zero_playout_delay_ = (limits.min_ms == 0 && limits.max_ms == 0);
+}
+
+void VCMTiming::StopDecodeTimer(TimeDelta decode_time) {
+  const int64_t sample_us = std::clamp<int64_t>(decode_time.us(), 200, 50'000);
+  decode_samples_us_.push_back(sample_us);
+  while (decode_samples_us_.size() > 30) {
+    decode_samples_us_.pop_front();
+  }
+  std::vector<int64_t> sorted(decode_samples_us_.begin(),
+                              decode_samples_us_.end());
+  std::sort(sorted.begin(), sorted.end());
+  const size_t p95_idx =
+      std::min(sorted.size() - 1, (sorted.size() * 95 - 1) / 100);
+  estimated_decode_time_ = TimeDelta::Micros(sorted[p95_idx]);
 }
 
 void VCMTiming::IncomingTimestamp(uint32_t rtp_timestamp, Timestamp now) {

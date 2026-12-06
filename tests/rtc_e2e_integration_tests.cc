@@ -2520,5 +2520,496 @@ TEST(RtcE2ETest, MoqTlsCertPinningAuthTokenAndRejoinDataChannel) {
   }
 }
 
+// 18. 验证 WebRTC P2P 与 MoQ 双模式下 zero_playout_delay=true（极低延迟立即出帧）
+//     与 zero_playout_delay=false（VCMTiming 抖动缓冲平滑出帧 + render_ts_us 预计播放时间）的端到端行为。
+TEST(RtcE2ETest, PlayoutTimingZeroDelayVsSmoothJitterBufferE2E) {
+  class PlayoutProbeObserver final : public IRtcEventObserver {
+   public:
+    void OnEncoderBitrateAllocation(rtc_stream_layer_e,
+                                    bool,
+                                    uint32_t,
+                                    uint32_t) override {}
+    void OnEncoderForceIdr(rtc_stream_layer_e) override {}
+    void OnRemoteTrackPublished(const std::string&,
+                                const std::string& track_id,
+                                rtc_video_codec_e) override {
+      std::lock_guard<std::mutex> lk(mu_);
+      tracks_.push_back(track_id);
+      cv_.notify_all();
+    }
+    void OnRemoteTrackUnpublished(const std::string&,
+                                  const std::string&) override {}
+    void OnRemoteEncodedFrame(const std::string&,
+                              const std::string&,
+                              const rtc_encoded_frame_t& frame) override {
+      const int64_t now_us = Clock::GetRealTimeClock()->CurrentTime().us();
+      std::lock_guard<std::mutex> lk(mu_);
+      emit_steady_us_.push_back(now_us);
+      render_ts_us_.push_back(frame.render_ts_us);
+      capture_ts_us_.push_back(frame.capture_ts_us);
+      temporal_ids_.push_back(frame.temporal_id);
+      discardables_.push_back(frame.discardable);
+      cv_.notify_all();
+    }
+    void OnConnectionState(rtc_connection_state_e state, int) override {
+      std::lock_guard<std::mutex> lk(mu_);
+      state_ = state;
+      cv_.notify_all();
+    }
+
+    bool WaitConnected(int timeout_ms = 4000) {
+      std::unique_lock<std::mutex> lk(mu_);
+      return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this]() {
+        return state_ == RTC_CONN_STATE_CONNECTED;
+      });
+    }
+
+    bool WaitTrack(const std::string& t, int timeout_ms = 3000) {
+      std::unique_lock<std::mutex> lk(mu_);
+      return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [this, &t]() {
+                            for (const auto& x : tracks_) {
+                              if (x == t) {
+                                return true;
+                              }
+                            }
+                            return false;
+                          });
+    }
+
+    bool WaitFrames(size_t count, int timeout_ms = 4000) {
+      std::unique_lock<std::mutex> lk(mu_);
+      return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                          [this, count]() {
+                            return emit_steady_us_.size() >= count;
+                          });
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    rtc_connection_state_e state_ = RTC_CONN_STATE_IDLE;
+    std::vector<std::string> tracks_;
+    std::vector<int64_t> emit_steady_us_;
+    std::vector<uint64_t> render_ts_us_;
+    std::vector<uint64_t> capture_ts_us_;
+    std::vector<uint8_t> temporal_ids_;
+    std::vector<bool> discardables_;
+  };
+
+  auto run_p2p_burst = [](bool zero_playout, int64_t* burst_emit_span_ms_out) {
+    MinimalP2pWsSignalingServer ws_srv;
+    ASSERT_TRUE(ws_srv.Start());
+
+    EngineConfig pub_cfg;
+    pub_cfg.transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
+    pub_cfg.signaling_or_moq_url =
+        "ws://127.0.0.1:" + std::to_string(ws_srv.port()) + "/ws";
+    pub_cfg.publish_codec = RTC_CODEC_H264;
+    pub_cfg.zero_playout_delay = zero_playout;
+
+    EngineConfig sub_cfg = pub_cfg;
+    sub_cfg.zero_playout_delay = zero_playout;
+
+    PlayoutProbeObserver pub_obs;
+    PlayoutProbeObserver sub_obs;
+    auto pub = RtcVideoEngine::Create(pub_cfg, &pub_obs);
+    auto sub = RtcVideoEngine::Create(sub_cfg, &sub_obs);
+
+    ASSERT_EQ(pub->JoinRoom("playout_p2p_room", "pub_cam"), RTC_OK);
+    ASSERT_EQ(sub->JoinRoom("playout_p2p_room", "sub_view"), RTC_OK);
+    ASSERT_TRUE(pub_obs.WaitConnected());
+    ASSERT_TRUE(sub_obs.WaitConnected());
+    EXPECT_EQ(sub->ReportDecodeTime(3200), RTC_OK);
+
+    // 先按 33ms 真实节拍推送 6 帧热身帧，锁定 90kHz 时钟外推器基线（同时携带 SVC temporal_id / discardable 验证 P2P 帧依赖扩展透传）
+    uint64_t cap_us = 1'000'000ULL;
+    for (int i = 0; i < 6; ++i) {
+      const auto nalu = BuildSyntheticH264Frame(i == 0, 48);
+      rtc_encoded_frame_t f{};
+      f.data = nalu.data();
+      f.size = nalu.size();
+      f.capture_ts_us = cap_us;
+      f.is_keyframe = (i == 0);
+      f.layer = RTC_STREAM_LAYER_HIGH;
+      f.temporal_id = (i == 2) ? 2 : 0;
+      f.discardable = (i == 2);
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+      cap_us += 33'333ULL;
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    ASSERT_TRUE(sub_obs.WaitFrames(6, 3000));
+
+    // 紧接着零间隔连续突发推送 5 帧（采集时间戳仍间隔 33.33ms，模拟无线突发扎堆到达）
+    for (int i = 6; i < 11; ++i) {
+      const auto nalu = BuildSyntheticH264Frame(false, 48);
+      rtc_encoded_frame_t f{};
+      f.data = nalu.data();
+      f.size = nalu.size();
+      f.capture_ts_us = cap_us;
+      f.is_keyframe = false;
+      f.layer = RTC_STREAM_LAYER_HIGH;
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+      cap_us += 33'333ULL;
+    }
+    ASSERT_TRUE(sub_obs.WaitFrames(11, 4000));
+
+    {
+      std::lock_guard<std::mutex> lk(sub_obs.mu_);
+      ASSERT_GE(sub_obs.emit_steady_us_.size(), 11u);
+      EXPECT_EQ(sub_obs.temporal_ids_[2], 2u);
+      EXPECT_TRUE(sub_obs.discardables_[2]);
+      EXPECT_EQ(sub_obs.temporal_ids_[3], 0u);
+      EXPECT_FALSE(sub_obs.discardables_[3]);
+      for (size_t i = 0; i < sub_obs.render_ts_us_.size(); ++i) {
+        EXPECT_GT(sub_obs.render_ts_us_[i], 0u);
+        if (!zero_playout && i > 0) {
+          EXPECT_GE(sub_obs.render_ts_us_[i], sub_obs.render_ts_us_[i - 1]);
+        }
+      }
+      *burst_emit_span_ms_out =
+          (sub_obs.emit_steady_us_[10] - sub_obs.emit_steady_us_[6]) / 1000;
+    }
+
+    ASSERT_EQ(pub->LeaveRoom(), RTC_OK);
+    ASSERT_EQ(sub->LeaveRoom(), RTC_OK);
+    ws_srv.Stop();
+  };
+
+  int64_t zero_delay_span_ms = 0;
+  int64_t smooth_delay_span_ms = 0;
+  run_p2p_burst(/*zero_playout=*/true, &zero_delay_span_ms);
+  run_p2p_burst(/*zero_playout=*/false, &smooth_delay_span_ms);
+
+  // 零延迟模式下 5 帧突发瞬间排空；平滑模式下 VCMTiming 定时器将突发帧均匀铺开出帧
+  EXPECT_LT(zero_delay_span_ms, 55);
+  EXPECT_GE(smooth_delay_span_ms, 85);
+  EXPECT_GT(smooth_delay_span_ms - zero_delay_span_ms, 45);
+
+  // (B) 验证 MoQ 模式下 zero_playout_delay=false 同样执行平滑缓冲并填充单调递增 render_ts_us
+  {
+    EmbeddedMoqRelayServer relay("127.0.0.1");
+    ASSERT_TRUE(relay.Start(0));
+
+    EngineConfig cfg;
+    cfg.transport_mode = RTC_TRANSPORT_MODE_MOQ;
+    cfg.signaling_or_moq_url =
+        "moq://127.0.0.1:" + std::to_string(relay.udp_port());
+    cfg.publish_codec = RTC_CODEC_H264;
+    cfg.zero_playout_delay = false;
+
+    PlayoutProbeObserver pub_obs;
+    PlayoutProbeObserver sub_obs;
+    auto pub = RtcVideoEngine::Create(cfg, &pub_obs);
+    auto sub = RtcVideoEngine::Create(cfg, &sub_obs);
+
+    ASSERT_EQ(pub->JoinRoom("playout_moq_room", "moq_cam"), RTC_OK);
+    ASSERT_EQ(sub->JoinRoom("playout_moq_room", "moq_viewer"), RTC_OK);
+    ASSERT_TRUE(pub_obs.WaitConnected());
+    ASSERT_TRUE(sub_obs.WaitConnected());
+    ASSERT_TRUE(sub_obs.WaitTrack("moq_cam"));
+    ASSERT_EQ(sub->SubscribeTrack("moq_cam", RTC_STREAM_LAYER_HIGH), RTC_OK);
+    EXPECT_EQ(sub->ReportDecodeTime(2600), RTC_OK);
+
+    // 等待异步 SUBSCRIBE / SUBSCRIBE_OK 在中继侧生效并确认首帧送达后，再注入稳态热身帧与突发帧
+    uint64_t cap_us = 2'000'000ULL;
+    for (int attempt = 0; attempt < 20 && !sub_obs.WaitFrames(1, 30); ++attempt) {
+      const auto nalu = BuildSyntheticH264Frame(true, 48);
+      rtc_encoded_frame_t f{};
+      f.data = nalu.data();
+      f.size = nalu.size();
+      f.capture_ts_us = cap_us;
+      f.is_keyframe = true;
+      f.layer = RTC_STREAM_LAYER_HIGH;
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+      cap_us += 33'333ULL;
+    }
+    ASSERT_TRUE(sub_obs.WaitFrames(1, 2000));
+    const size_t base_idx = [&]() {
+      std::lock_guard<std::mutex> lk(sub_obs.mu_);
+      return sub_obs.emit_steady_us_.size();
+    }();
+
+    for (int i = 0; i < 6; ++i) {
+      const auto nalu = BuildSyntheticH264Frame((i % 3) == 0, 48);
+      rtc_encoded_frame_t f{};
+      f.data = nalu.data();
+      f.size = nalu.size();
+      f.capture_ts_us = cap_us;
+      f.is_keyframe = ((i % 3) == 0);
+      f.layer = RTC_STREAM_LAYER_HIGH;
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+      cap_us += 33'333ULL;
+      std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    ASSERT_TRUE(sub_obs.WaitFrames(base_idx + 6, 3000));
+
+    for (int i = 0; i < 5; ++i) {
+      const auto nalu = BuildSyntheticH264Frame(i == 0, 48);
+      rtc_encoded_frame_t f{};
+      f.data = nalu.data();
+      f.size = nalu.size();
+      f.capture_ts_us = cap_us;
+      f.is_keyframe = (i == 0);
+      f.layer = RTC_STREAM_LAYER_HIGH;
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+      cap_us += 33'333ULL;
+    }
+    ASSERT_TRUE(sub_obs.WaitFrames(base_idx + 11, 4000));
+
+    {
+      std::lock_guard<std::mutex> lk(sub_obs.mu_);
+      ASSERT_GE(sub_obs.emit_steady_us_.size(), base_idx + 11);
+      for (size_t i = 0; i < sub_obs.render_ts_us_.size(); ++i) {
+        EXPECT_GT(sub_obs.render_ts_us_[i], 0u);
+        // 验证 MoQ 订阅端完整保留了推流端原始 capture_ts_us（2,000,000us 起步），未被本地收包时间覆盖
+        EXPECT_GE(sub_obs.capture_ts_us_[i], 2'000'000ULL);
+        EXPECT_LT(sub_obs.capture_ts_us_[i], 10'000'000ULL);
+        if (i > 0) {
+          EXPECT_GE(sub_obs.render_ts_us_[i], sub_obs.render_ts_us_[i - 1]);
+          EXPECT_GT(sub_obs.capture_ts_us_[i], sub_obs.capture_ts_us_[i - 1]);
+        }
+      }
+      const int64_t moq_burst_span_ms =
+          (sub_obs.emit_steady_us_[base_idx + 10] -
+           sub_obs.emit_steady_us_[base_idx + 6]) /
+          1000;
+      EXPECT_GE(moq_burst_span_ms, 80);
+    }
+
+    ASSERT_EQ(pub->LeaveRoom(), RTC_OK);
+    ASSERT_EQ(sub->LeaveRoom(), RTC_OK);
+    relay.Stop();
+  }
+}
+
+// 19. 验证 WebRTC P2P 同一房间对端退房（peer_left）后的状态清零、连接/数据通道关闭通知与新节点无缝重协商恢复
+TEST(RtcE2ETest, WebRtcP2pPeerLeftCleanResetAndNewPeerHandoverE2E) {
+  P2pWsSignalingServer ws_srv("127.0.0.1");
+  ASSERT_TRUE(ws_srv.Start());
+
+  struct HandoverObs final : public IRtcEventObserver {
+    explicit HandoverObs(std::string name_in) : name(std::move(name_in)) {}
+
+    void OnConnectionState(rtc_connection_state_e state, int) override {
+      std::lock_guard<std::mutex> lk(mu);
+      states.push_back(state);
+      last_state = state;
+      if (state == RTC_CONN_STATE_CONNECTED) {
+        ++connected_count;
+      } else if (state == RTC_CONN_STATE_DISCONNECTED) {
+        ++disconnected_count;
+      }
+      cv.notify_all();
+    }
+    void OnEncoderBitrateAllocation(rtc_stream_layer_e,
+                                    bool,
+                                    uint32_t,
+                                    uint32_t) override {}
+    void OnEncoderForceIdr(rtc_stream_layer_e) override {}
+    void OnRemoteTrackPublished(const std::string& peer_id,
+                                const std::string& track_id,
+                                rtc_video_codec_e codec) override {
+      if (eng != nullptr) {
+        eng->SubscribeTrack(track_id, RTC_STREAM_LAYER_HIGH);
+      }
+      std::lock_guard<std::mutex> lk(mu);
+      published_peers.emplace_back(peer_id, codec);
+      cv.notify_all();
+    }
+    void OnRemoteTrackUnpublished(const std::string& peer_id,
+                                  const std::string&) override {
+      std::lock_guard<std::mutex> lk(mu);
+      unpublished_peers.push_back(peer_id);
+      cv.notify_all();
+    }
+    void OnRemoteEncodedFrame(const std::string&,
+                              const std::string&,
+                              const rtc_encoded_frame_t& frame) override {
+      std::lock_guard<std::mutex> lk(mu);
+      ++frames_rx;
+      last_temporal_id = frame.temporal_id;
+      last_discardable = frame.discardable;
+      cv.notify_all();
+    }
+    void OnDataChannelState(const std::string& peer_id,
+                            int cid,
+                            const std::string& label,
+                            rtc_data_channel_state_e state) override {
+      std::lock_guard<std::mutex> lk(mu);
+      if (state == RTC_DATA_CHANNEL_OPEN) {
+        open_dc_id = cid;
+        open_dc_label = label;
+      } else if (state == RTC_DATA_CHANNEL_CLOSED) {
+        closed_dc_peers.push_back(peer_id);
+      }
+      cv.notify_all();
+    }
+    void OnDataChannelMessage(const std::string&,
+                              int,
+                              bool,
+                              const uint8_t* data,
+                              size_t size) override {
+      std::lock_guard<std::mutex> lk(mu);
+      dc_msgs.emplace_back(reinterpret_cast<const char*>(data), size);
+      cv.notify_all();
+    }
+
+    bool WaitPred(const std::function<bool()>& pred, int timeout_ms) {
+      std::unique_lock<std::mutex> lk(mu);
+      return cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred);
+    }
+
+    std::string name;
+    RtcVideoEngine* eng = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<rtc_connection_state_e> states;
+    rtc_connection_state_e last_state = RTC_CONN_STATE_IDLE;
+    int connected_count = 0;
+    int disconnected_count = 0;
+    size_t frames_rx = 0;
+    uint8_t last_temporal_id = 0;
+    bool last_discardable = false;
+    int open_dc_id = -1;
+    std::string open_dc_label;
+    std::vector<std::pair<std::string, rtc_video_codec_e>> published_peers;
+    std::vector<std::string> unpublished_peers;
+    std::vector<std::string> closed_dc_peers;
+    std::vector<std::string> dc_msgs;
+  };
+
+  EngineConfig host_cfg;
+  host_cfg.transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
+  host_cfg.signaling_or_moq_url =
+      "ws://127.0.0.1:" + std::to_string(ws_srv.port()) + "/ws";
+  host_cfg.publish_codec = RTC_CODEC_H265;
+  host_cfg.enable_datachannel = true;
+
+  HandoverObs host_obs("host");
+  auto host_eng = RtcVideoEngine::Create(host_cfg, &host_obs);
+  ASSERT_NE(host_eng, nullptr);
+  host_obs.eng = host_eng.get();
+  ASSERT_EQ(host_eng->JoinRoom("handover_room", "host_peer"), RTC_OK);
+
+  // 第一阶段：仅支持 H.264 的 peer_a 进房，迫使 host_peer 在第一轮会话中协商降级为 H.264 并建立 DataChannel
+  {
+    EngineConfig a_cfg = host_cfg;
+    a_cfg.publish_codec = RTC_CODEC_H264;
+    HandoverObs obs_a("peer_a");
+    auto peer_a = RtcVideoEngine::Create(a_cfg, &obs_a);
+    ASSERT_NE(peer_a, nullptr);
+    obs_a.eng = peer_a.get();
+    DataChannelConfig dcfg;
+    dcfg.label = "ctrl_a";
+    const int dc_a = peer_a->CreateDataChannel(dcfg);
+    ASSERT_GE(dc_a, 0);
+
+    ASSERT_EQ(peer_a->JoinRoom("handover_room", "peer_a"), RTC_OK);
+    ASSERT_TRUE(host_obs.WaitPred(
+        [&]() {
+          return host_obs.connected_count >= 1 && host_obs.open_dc_id >= 0;
+        },
+        5000));
+    ASSERT_TRUE(obs_a.WaitPred([&]() { return obs_a.connected_count >= 1; }, 5000));
+
+    const char kMsgA[] = "hello_from_a";
+    ASSERT_EQ(peer_a->SendData(dc_a, reinterpret_cast<const uint8_t*>(kMsgA),
+                               sizeof(kMsgA) - 1, false),
+              RTC_OK);
+    ASSERT_TRUE(
+        host_obs.WaitPred([&]() { return !host_obs.dc_msgs.empty(); }, 3000));
+    EXPECT_EQ(host_obs.dc_msgs.front(), "hello_from_a");
+
+    // peer_a 退房：host_peer 必须收到轨道下线、DataChannel CLOSED 与连接 DISCONNECTED 通知
+    ASSERT_EQ(peer_a->LeaveRoom(), RTC_OK);
+  }
+
+  ASSERT_TRUE(host_obs.WaitPred(
+      [&]() {
+        return host_obs.disconnected_count >= 1 &&
+               !host_obs.unpublished_peers.empty() &&
+               !host_obs.closed_dc_peers.empty();
+      },
+      4000));
+  {
+    std::lock_guard<std::mutex> lk(host_obs.mu);
+    EXPECT_EQ(host_obs.unpublished_peers.back(), "peer_a");
+    EXPECT_EQ(host_obs.closed_dc_peers.back(), "peer_a");
+  }
+
+  // 第二阶段：支持 H.265 的新节点 peer_b 进入同一房间（host_peer 未重启会话），验证恢复 H.265 + SVC 扩展 + 新 DataChannel 互通
+  {
+    EngineConfig b_cfg = host_cfg;
+    b_cfg.publish_codec = RTC_CODEC_H265;
+    HandoverObs obs_b("peer_b");
+    auto peer_b = RtcVideoEngine::Create(b_cfg, &obs_b);
+    ASSERT_NE(peer_b, nullptr);
+    obs_b.eng = peer_b.get();
+    DataChannelConfig dcfg2;
+    dcfg2.label = "ctrl_b";
+    const int dc_b = peer_b->CreateDataChannel(dcfg2);
+    ASSERT_GE(dc_b, 0);
+
+    ASSERT_EQ(peer_b->JoinRoom("handover_room", "peer_b"), RTC_OK);
+    ASSERT_TRUE(host_obs.WaitPred(
+        [&]() {
+          return host_obs.connected_count >= 2 &&
+                 host_obs.open_dc_label == "ctrl_b";
+        },
+        5000));
+    ASSERT_TRUE(obs_b.WaitPred([&]() { return obs_b.connected_count >= 1; }, 5000));
+
+    // 验证第二轮会话成功恢复 H.265 编解码协商并透传 SVC 帧依赖扩展属性
+    {
+      std::lock_guard<std::mutex> lk(obs_b.mu);
+      ASSERT_FALSE(obs_b.published_peers.empty());
+      EXPECT_EQ(obs_b.published_peers.back().second, RTC_CODEC_H265);
+    }
+    const std::vector<uint8_t> h265_idr = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x42, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x73,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x08};
+    const std::vector<uint8_t> h265_p = {0x00, 0x00, 0x00, 0x01,
+                                         0x02, 0x01, 0xD0, 0x09};
+    rtc_encoded_frame_t f0{};
+    f0.data = h265_idr.data();
+    f0.size = h265_idr.size();
+    f0.capture_ts_us = 1'000'000ULL;
+    f0.is_keyframe = true;
+    f0.layer = RTC_STREAM_LAYER_HIGH;
+    ASSERT_EQ(host_eng->PushVideoFrame(f0), RTC_OK);
+
+    rtc_encoded_frame_t f1{};
+    f1.data = h265_p.data();
+    f1.size = h265_p.size();
+    f1.capture_ts_us = 1'033'333ULL;
+    f1.is_keyframe = false;
+    f1.layer = RTC_STREAM_LAYER_HIGH;
+    f1.temporal_id = 2;
+    f1.discardable = true;
+    ASSERT_EQ(host_eng->PushVideoFrame(f1), RTC_OK);
+
+    ASSERT_TRUE(obs_b.WaitPred([&]() { return obs_b.frames_rx >= 2; }, 3000));
+    {
+      std::lock_guard<std::mutex> lk(obs_b.mu);
+      EXPECT_EQ(obs_b.last_temporal_id, 2u);
+      EXPECT_TRUE(obs_b.last_discardable);
+    }
+
+    const char kMsgB[] = "hello_from_b";
+    ASSERT_EQ(peer_b->SendData(dc_b, reinterpret_cast<const uint8_t*>(kMsgB),
+                               sizeof(kMsgB) - 1, false),
+              RTC_OK);
+    ASSERT_TRUE(
+        host_obs.WaitPred([&]() { return host_obs.dc_msgs.size() >= 2; }, 3000));
+    EXPECT_EQ(host_obs.dc_msgs.back(), "hello_from_b");
+
+    ASSERT_EQ(peer_b->LeaveRoom(), RTC_OK);
+  }
+
+  ASSERT_EQ(host_eng->LeaveRoom(), RTC_OK);
+  ws_srv.Stop();
+}
+
 }  // namespace
 }  // namespace rtc

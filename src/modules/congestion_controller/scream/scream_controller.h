@@ -54,6 +54,8 @@ class ScreamNetworkController final : public INetworkController {
   NetworkControlUpdate OnReceiverReport(Timestamp at_time,
                                         uint8_t fraction_lost,
                                         TimeDelta rtt) override;
+  NetworkControlUpdate OnRemoteBitrateReport(Timestamp at_time,
+                                             DataRate bitrate) override;
   NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time,
                                              TimeDelta rtt) override;
   NetworkControlUpdate OnProcessInterval(Timestamp at_time) override;
@@ -118,6 +120,7 @@ class ScreamNetworkController final : public INetworkController {
   int64_t cwnd_bytes_ = 12'000;
   int64_t cwnd_last_max_bytes_ = 0;
   DataRate target_rate_;
+  DataRate remb_limit_ = DataRate::Infinity();
   double loss_ratio_ = 0.0;
 
   DataSize rtp_queue_bytes_ = DataSize::Zero();

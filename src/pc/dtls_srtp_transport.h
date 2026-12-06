@@ -184,8 +184,9 @@ class DtlsSrtpTransport final : public IceTransportObserver {
   std::vector<uint8_t> dtls_app_rx_buf_;
   std::set<uint32_t> inbound_ssrcs_;
 
-  // ICE 发送与上层回调均在 network 队列上同步消费其槽位内存；预留多槽位以兼容收包回调内同步回包。
-  const std::shared_ptr<PacketSlabPool> packet_pool_ = PacketSlabPool::Create(4);
+  // ICE 发送与上层回调均在 network 队列上同步消费其槽位内存；预分配 256 槽位以消除高帧率大关键帧与 FEC 突发下的堆内存分配。
+  const std::shared_ptr<PacketSlabPool> packet_pool_ =
+      PacketSlabPool::Create(256);
   SrtpSessionPair srtp_;
   RtpHeaderExtensionMap rtp_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
   ScopedTaskSafety safety_;

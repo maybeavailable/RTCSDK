@@ -1587,6 +1587,7 @@ void IceTransportChannel::RestartIce(const IceParameters& new_local_params) {
     RTC_LOG(kInfo) << "Performing ICE Restart (new ufrag="
                    << new_local_params.ufrag << ")";
     local_params_ = new_local_params;
+    remote_params_ = IceParameters{};
     remote_candidates_.clear();
     pairs_.clear();
     selected_pair_idx_.reset();

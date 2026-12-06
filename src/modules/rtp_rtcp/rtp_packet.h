@@ -37,11 +37,16 @@ struct RtpHeaderExtensionMap {
   uint8_t playout_delay_id = rtp_ext_id::kPlayoutDelay;
   uint8_t dependency_descriptor_id = rtp_ext_id::kDependencyDescriptor;
 
+  static constexpr RtpHeaderExtensionMap Empty() {
+    return RtpHeaderExtensionMap{0, 0, 0, 0, 0, 0, 0};
+  }
+
   static RtpHeaderExtensionMap BrowserDefault() {
     RtpHeaderExtensionMap m;
     m.rid_id = 0;
     m.repaired_rid_id = 0;
-    m.dependency_descriptor_id = 0;
+    // 默认提供紧凑帧依赖扩展（使用独立命名空间 URI；标准浏览器对端忽略未知 extmap 后自动协商降级为 0）。
+    m.dependency_descriptor_id = rtp_ext_id::kDependencyDescriptor;
     return m;
   }
 };

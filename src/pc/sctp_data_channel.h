@@ -65,8 +65,8 @@ class SctpDataChannelManager {
                          uint16_t local_port,
                          uint16_t remote_port);
 
-  // 关闭关联并清理所有挂起队列与握手/流状态。
-  void Shutdown();
+  // 关闭关联并清理所有挂起队列与握手/流状态；若 notify_closed 为 true，则向未关闭通道派发 CLOSED 状态通知。
+  void Shutdown(bool notify_closed = false);
 
   // 设置远端 SDP `a=max-message-size:` 上限（0 表示不额外限制，最高允许 kMaxSctpMessageSize）。
   void set_remote_max_message_size(uint32_t max_bytes);

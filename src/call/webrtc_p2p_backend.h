@@ -62,6 +62,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
   void StopSession() override;
 
   int SendEncodedFrame(EncodedVideoFrame frame) override;
+  void ReportDecodeTime(TimeDelta decode_time) override;
   int SubscribeRemoteTrack(const std::string& track_id,
                            SpatialLayer preferred_layer) override;
   int SwitchSubscribedLayer(const std::string& track_id,
@@ -125,6 +126,9 @@ class WebRtcP2pBackend final : public ISessionBackend,
     uint32_t media_pkts_sent = 0;
     uint32_t media_octets_sent = 0;
     uint32_t last_rtp_timestamp = 0;
+    uint16_t next_dep_frame_num = 0;
+    std::optional<uint16_t> last_dep_base_frame_num;
+    std::optional<uint16_t> last_dep_tl_frame_num[4];
     std::string local_cname = "rtc";
     H264Packetizer h264_packetizer{1150};
     H265Packetizer h265_packetizer{1150};
@@ -160,6 +164,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
 
     RtpTimestampUnwrapper rtp_ts_unwrapper;
     std::optional<int64_t> base_unwrapped_rtp_ts;
+    std::optional<int64_t> prev_emitted_unwrapped_rtp_ts;
     Timestamp base_capture_time = Timestamp::MinusInfinity();
     int64_t last_emitted_capture_us = 0;
 
@@ -167,14 +172,24 @@ class WebRtcP2pBackend final : public ISessionBackend,
     uint64_t packets_received = 0;
     uint64_t wire_media_packets_received = 0;
     RtpSeqUnwrapper wire_seq_unwrapper;
+    std::optional<int64_t> base_wire_unwrapped_seq;
     std::optional<int64_t> max_wire_unwrapped_seq;
+    std::optional<int64_t> prev_wire_rx_ticks90k;
+    std::optional<uint32_t> prev_wire_rtp_ts;
+    double rfc3550_jitter_ticks = 0.0;
     int64_t prev_rr_max_seq = -1;
     uint64_t prev_rr_pkts = 0;
     float latest_downlink_loss = 0.0f;
     uint32_t last_remote_sr_compact_ntp = 0;
     Timestamp last_remote_sr_rx_time = Timestamp::MinusInfinity();
+    RtpTimestampUnwrapper jitter_ts_unwrapper;
+    std::optional<int64_t> prev_jitter_unwrapped_ts;
     std::optional<Timestamp> prev_frame_arrival;
     std::optional<DataSize> prev_frame_size;
+    bool first_frame_rendered = false;
+    Timestamp last_emitted_render_time = Timestamp::MinusInfinity();
+    Timestamp next_playout_wakeup = Timestamp::PlusInfinity();
+    uint64_t active_playout_timer_token = 0;
     Timestamp last_pli_sent = Timestamp::MinusInfinity();
 
     InboundStreamState(VideoCodec codec_in, Timestamp now, bool zero_playout)
@@ -330,6 +345,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
 
   OutboundStreamState outbound_;
   std::unique_ptr<InboundStreamState> inbound_;
+  uint64_t next_playout_timer_token_ = 0;
   RtpDemuxer demuxer_;
   std::atomic<uint16_t> next_twcc_seq_{1};
 

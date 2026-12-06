@@ -202,6 +202,10 @@ TEST(Cpp17SharedSdkTest, WebRtcP2pOfferAnswerAndDataChannel) {
     }));
   }
 
+  rtc_encoded_frame_t default_frame{};
+  EXPECT_EQ(default_frame.render_ts_us, 0u);
+  EXPECT_EQ(peer_b->ReportDecodeTime(2800), RTC_OK);
+
   EXPECT_EQ(peer_a->CloseDataChannel(dc_id), RTC_OK);
   obs_a.BindPeer(nullptr);
   obs_b.BindPeer(nullptr);

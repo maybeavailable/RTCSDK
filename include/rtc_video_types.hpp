@@ -101,6 +101,7 @@ struct rtc_encoded_frame_t {
   rtc_stream_layer_e layer = RTC_STREAM_LAYER_HIGH;  // 空间层（低清层或高清层）
   uint8_t temporal_id = 0;                           // 时域层 ID（0 表示基础层，1..3 表示 SVC 增强层）
   bool discardable = false;                          // 是否为非参考帧（MoQ 拥塞时可安全丢弃）
+  uint64_t render_ts_us = 0;                         // 接收端预计本地平滑播放/上屏单调时间戳（微秒；推流侧忽略）
 };
 
 // 周期性实时网络与媒体传输统计快照。

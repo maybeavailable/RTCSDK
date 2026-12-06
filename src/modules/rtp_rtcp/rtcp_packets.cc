@@ -334,6 +334,72 @@ std::optional<RtcpFir> RtcpFir::Parse(ArrayView<const uint8_t> payload) {
   return fir;
 }
 
+std::vector<uint8_t> RtcpRemb::Build() const {
+  const size_t count = std::min<size_t>(ssrcs.size(), 255);
+  const size_t total = 20 + count * 4;
+  std::vector<uint8_t> out(total, 0);
+  WriteRtcpHeader(out.data(), 15, rtcp_type::kPsfb, total);
+  WriteBigEndian32(out.data() + 4, sender_ssrc);
+  WriteBigEndian32(out.data() + 8, 0);
+  out[12] = 'R';
+  out[13] = 'E';
+  out[14] = 'M';
+  out[15] = 'B';
+  out[16] = static_cast<uint8_t>(count);
+
+  uint64_t mantissa = bitrate_bps;
+  uint8_t exp = 0;
+  while (mantissa > 0x3FFFFULL && exp < 63) {
+    mantissa >>= 1;
+    ++exp;
+  }
+  if (mantissa > 0x3FFFFULL) {
+    mantissa = 0x3FFFFULL;
+  }
+  const uint32_t br_word =
+      (static_cast<uint32_t>(exp & 0x3Fu) << 18) |
+      static_cast<uint32_t>(mantissa & 0x3FFFFULL);
+  out[17] = static_cast<uint8_t>((br_word >> 16) & 0xFFu);
+  out[18] = static_cast<uint8_t>((br_word >> 8) & 0xFFu);
+  out[19] = static_cast<uint8_t>(br_word & 0xFFu);
+  for (size_t i = 0; i < count; ++i) {
+    WriteBigEndian32(out.data() + 20 + i * 4, ssrcs[i]);
+  }
+  return out;
+}
+
+std::optional<RtcpRemb> RtcpRemb::Parse(ArrayView<const uint8_t> payload) {
+  if (payload.size() < 16) {
+    return std::nullopt;
+  }
+  if (payload[8] != 'R' || payload[9] != 'E' || payload[10] != 'M' ||
+      payload[11] != 'B') {
+    return std::nullopt;
+  }
+  const uint8_t num_ssrc = payload[12];
+  if (payload.size() < 16 + static_cast<size_t>(num_ssrc) * 4) {
+    return std::nullopt;
+  }
+  const uint8_t exp = (payload[13] >> 2) & 0x3Fu;
+  const uint64_t mantissa =
+      (static_cast<uint64_t>(payload[13] & 0x03u) << 16) |
+      (static_cast<uint64_t>(payload[14]) << 8) |
+      static_cast<uint64_t>(payload[15]);
+
+  RtcpRemb remb;
+  remb.sender_ssrc = ReadBigEndian32(payload.data());
+  if (exp >= 46 && mantissa > 0) {
+    remb.bitrate_bps = std::numeric_limits<uint64_t>::max();
+  } else {
+    remb.bitrate_bps = mantissa << exp;
+  }
+  remb.ssrcs.reserve(num_ssrc);
+  for (uint8_t i = 0; i < num_ssrc; ++i) {
+    remb.ssrcs.push_back(ReadBigEndian32(payload.data() + 16 + i * 4));
+  }
+  return remb;
+}
+
 // ======================= TWCC TransportFeedback 传输层反馈（FMT=15） =======================
 
 void RtcpTransportFeedback::SetBase(uint16_t base_sequence,
@@ -716,6 +782,10 @@ ParsedCompoundRtcp ParseCompoundRtcp(ArrayView<const uint8_t> data) {
         } else if (fmt_or_rc == 4) {
           if (auto fir = RtcpFir::Parse(body)) {
             res.firs.push_back(std::move(*fir));
+          }
+        } else if (fmt_or_rc == 15) {
+          if (auto remb = RtcpRemb::Parse(body)) {
+            res.rembs.push_back(std::move(*remb));
           }
         }
         break;

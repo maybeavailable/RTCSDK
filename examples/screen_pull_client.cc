@@ -25,6 +25,7 @@ void SignalHandler(int /*sig*/) {
 
 struct SharedDecodedVideoFrame {
   uint64_t seq = 0;
+  uint64_t render_ts_us = 0;
   int width = 0;
   int height = 0;
   std::vector<uint8_t> y_plane;
@@ -38,11 +39,13 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
                      screen_demo::UdpDirectP2pSignaler* udp_sig,
                      screen_demo::DualCcHistoryBuffer* shared_history,
                      bool clear_history_on_reset,
+                     bool smooth_playout,
                      const std::string& dump_path)
       : tag_(std::move(tag)),
         udp_sig_(udp_sig),
         shared_history_(shared_history),
-        clear_history_on_reset_(clear_history_on_reset) {
+        clear_history_on_reset_(clear_history_on_reset),
+        smooth_playout_(smooth_playout) {
     if (!dump_path.empty()) {
       dump_file_.open(dump_path, std::ios::binary | std::ios::trunc);
     }
@@ -60,6 +63,10 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
       engine_ = eng;
       is_moq_ = is_moq;
       remote_track_id_.clear();
+    }
+    {
+      std::lock_guard<std::mutex> f_lock(frame_mu_);
+      render_queue_.clear();
     }
     dc_open_id_.store(-1, std::memory_order_release);
     reset_decoder_.store(true, std::memory_order_release);
@@ -122,41 +129,71 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
       }
     }
 
-    decoder_.DecodeAnnexB(frame.data, frame.size, [this](const AVFrame* avf) {
-      if (avf->width <= 0 || avf->height <= 0 || avf->data[0] == nullptr ||
-          avf->data[1] == nullptr || avf->data[2] == nullptr) {
-        return;
-      }
-      const int w = avf->width;
-      const int h = avf->height;
-      const int uv_w = (w + 1) / 2;
-      const int uv_h = (h + 1) / 2;
+    const auto dec_t0 = std::chrono::steady_clock::now();
+    const uint64_t target_render_us = frame.render_ts_us;
+    decoder_.DecodeAnnexB(
+        frame.data, frame.size, [this, target_render_us](const AVFrame* avf) {
+          if (avf->width <= 0 || avf->height <= 0 || avf->data[0] == nullptr ||
+              avf->data[1] == nullptr || avf->data[2] == nullptr) {
+            return;
+          }
+          const int w = avf->width;
+          const int h = avf->height;
+          const int uv_w = (w + 1) / 2;
+          const int uv_h = (h + 1) / 2;
 
-      std::lock_guard<std::mutex> lock(frame_mu_);
-      latest_frame_.width = w;
-      latest_frame_.height = h;
-      latest_frame_.y_plane.resize(static_cast<size_t>(w) * h);
-      latest_frame_.u_plane.resize(static_cast<size_t>(uv_w) * uv_h);
-      latest_frame_.v_plane.resize(static_cast<size_t>(uv_w) * uv_h);
+          SharedDecodedVideoFrame built;
+          built.render_ts_us = target_render_us;
+          built.width = w;
+          built.height = h;
+          built.y_plane.resize(static_cast<size_t>(w) * h);
+          built.u_plane.resize(static_cast<size_t>(uv_w) * uv_h);
+          built.v_plane.resize(static_cast<size_t>(uv_w) * uv_h);
 
-      for (int r = 0; r < h; ++r) {
-        std::memcpy(latest_frame_.y_plane.data() + static_cast<size_t>(r) * w,
-                    avf->data[0] + static_cast<size_t>(r) * avf->linesize[0],
-                    static_cast<size_t>(w));
-      }
-      for (int r = 0; r < uv_h; ++r) {
-        std::memcpy(
-            latest_frame_.u_plane.data() + static_cast<size_t>(r) * uv_w,
-            avf->data[1] + static_cast<size_t>(r) * avf->linesize[1],
-            static_cast<size_t>(uv_w));
-        std::memcpy(
-            latest_frame_.v_plane.data() + static_cast<size_t>(r) * uv_w,
-            avf->data[2] + static_cast<size_t>(r) * avf->linesize[2],
-            static_cast<size_t>(uv_w));
-      }
-      ++latest_frame_.seq;
-      decoded_frames_.fetch_add(1, std::memory_order_release);
-    });
+          for (int r = 0; r < h; ++r) {
+            std::memcpy(
+                built.y_plane.data() + static_cast<size_t>(r) * w,
+                avf->data[0] + static_cast<size_t>(r) * avf->linesize[0],
+                static_cast<size_t>(w));
+          }
+          for (int r = 0; r < uv_h; ++r) {
+            std::memcpy(
+                built.u_plane.data() + static_cast<size_t>(r) * uv_w,
+                avf->data[1] + static_cast<size_t>(r) * avf->linesize[1],
+                static_cast<size_t>(uv_w));
+            std::memcpy(
+                built.v_plane.data() + static_cast<size_t>(r) * uv_w,
+                avf->data[2] + static_cast<size_t>(r) * avf->linesize[2],
+                static_cast<size_t>(uv_w));
+          }
+
+          {
+            std::lock_guard<std::mutex> lock(frame_mu_);
+            built.seq = ++next_frame_seq_;
+            if (smooth_playout_) {
+              while (render_queue_.size() >= 8) {
+                render_queue_.pop_front();
+              }
+              render_queue_.push_back(std::move(built));
+            } else {
+              latest_frame_ = std::move(built);
+            }
+          }
+          decoded_frames_.fetch_add(1, std::memory_order_release);
+        });
+    const auto dec_t1 = std::chrono::steady_clock::now();
+    const uint32_t dec_us = static_cast<uint32_t>(std::max<int64_t>(
+        1,
+        std::chrono::duration_cast<std::chrono::microseconds>(dec_t1 - dec_t0)
+            .count()));
+    rtc::RtcVideoEngine* eng_for_dec = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      eng_for_dec = engine_;
+    }
+    if (eng_for_dec != nullptr) {
+      eng_for_dec->ReportDecodeTime(dec_us);
+    }
   }
 
   void OnConnectionState(rtc_connection_state_e state,
@@ -217,7 +254,25 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
 
   bool CopyLatestFrameIfNew(uint64_t* io_last_seq,
                             SharedDecodedVideoFrame* out) {
+    const uint64_t now_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
     std::lock_guard<std::mutex> lock(frame_mu_);
+    if (smooth_playout_) {
+      if (render_queue_.empty()) {
+        return false;
+      }
+      // 平滑上屏模式：按预计播放时间 render_ts_us 到期出队（队列超 4 帧积压时立即快进释放最老帧）。
+      if (render_queue_.front().render_ts_us > now_us &&
+          render_queue_.size() <= 4) {
+        return false;
+      }
+      *out = std::move(render_queue_.front());
+      render_queue_.pop_front();
+      *io_last_seq = out->seq;
+      return true;
+    }
     if (latest_frame_.seq == 0 || latest_frame_.seq == *io_last_seq) {
       return false;
     }
@@ -274,6 +329,7 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
   screen_demo::UdpDirectP2pSignaler* udp_sig_ = nullptr;
   screen_demo::DualCcHistoryBuffer* shared_history_ = nullptr;
   bool clear_history_on_reset_ = false;
+  bool smooth_playout_ = false;
   std::ofstream dump_file_;
 
   std::mutex mu_;
@@ -284,7 +340,9 @@ class PullClientObserver final : public rtc::IRtcEventObserver {
 
   screen_demo::LowLatencyH26xDecoder decoder_;
   std::mutex frame_mu_;
+  uint64_t next_frame_seq_ = 0;
   SharedDecodedVideoFrame latest_frame_;
+  std::deque<SharedDecodedVideoFrame> render_queue_;
 
   std::atomic<int> dc_open_id_{-1};
   std::atomic<bool> reset_decoder_{false};
@@ -317,6 +375,7 @@ void PrintUsage(const char* prog) {
       << "  --moq <moqt://host:port>   可选：改用 IETF MoQ 拉流模式\n"
       << "  --room <id>                房间号前缀 (默认 screen_room)\n"
       << "  --codec <h264|h265>        无信令直连时的初始解码器提示 (默认 h264)\n"
+      << "  --smooth-playout           启用 VCMTiming 抖动缓冲与 render_ts_us 平滑定时上屏 (默认关闭以保持 0ms 极低延迟)\n"
       << "  --headless                 不弹出 SDL2 窗口，仅执行实时解码与双算法指标打印\n"
       << "  --dump <path.h264>         同时将主通道收到的裸码流录制保存至文件\n"
       << "  --max-frames <n>           主通道成功解码满 N 帧后自动退出 (默认 0=持续运行)\n";
@@ -334,6 +393,7 @@ int main(int argc, char* argv[]) {
   std::string room_id = "screen_room";
   std::string dump_path;
   rtc_video_codec_e codec_hint = RTC_CODEC_H264;
+  bool smooth_playout = false;
   bool headless = false;
   uint64_t max_frames = 0;
 
@@ -355,6 +415,8 @@ int main(int argc, char* argv[]) {
       room_id = next_val();
     } else if (arg == "--codec") {
       codec_hint = (next_val() == "h265") ? RTC_CODEC_H265 : RTC_CODEC_H264;
+    } else if (arg == "--smooth-playout") {
+      smooth_playout = true;
     } else if (arg == "--headless") {
       headless = true;
     } else if (arg == "--dump") {
@@ -379,7 +441,7 @@ int main(int argc, char* argv[]) {
   }
   cfg_scream.publish_codec = codec_hint;
   cfg_scream.enable_flexfec = true;
-  cfg_scream.zero_playout_delay = true;
+  cfg_scream.zero_playout_delay = !smooth_playout;
   cfg_scream.enable_datachannel = true;
 
   rtc::EngineConfig cfg_googcc = cfg_scream;
@@ -395,10 +457,10 @@ int main(int argc, char* argv[]) {
 
   PullClientObserver obs_scream("SCReAM",
                                 use_direct_udp ? &udp_sig_scream : nullptr,
-                                &history, true, dump_path);
+                                &history, true, smooth_playout, dump_path);
   PullClientObserver obs_googcc("WebRTC-GoogCC",
                                 use_direct_udp ? &udp_sig_googcc : nullptr,
-                                &history, false, "");
+                                &history, false, smooth_playout, "");
   obs_scream.SetInitialCodecHint(codec_hint);
   obs_googcc.SetInitialCodecHint(codec_hint);
 
@@ -516,15 +578,23 @@ int main(int argc, char* argv[]) {
           if (sym == SDLK_ESCAPE || sym == SDLK_q) {
             g_stop_requested.store(true, std::memory_order_release);
           } else if (sym == SDLK_i) {
-            obs_scream.RequestKeyFrame();
-            obs_googcc.RequestKeyFrame();
+            {
+              std::lock_guard<std::mutex> lock(eng_scream_mu);
+              obs_scream.RequestKeyFrame();
+            }
+            {
+              std::lock_guard<std::mutex> lock(eng_googcc_mu);
+              obs_googcc.RequestKeyFrame();
+            }
             std::cout << "[PullClient] 已向双通道推流端请求 IDR 关键帧\n";
           } else if (sym == SDLK_v) {
             active_video_src = 1 - active_video_src;
             rendered_seq = 0;
             if (active_video_src == 0) {
+              std::lock_guard<std::mutex> lock(eng_scream_mu);
               obs_scream.RequestKeyFrame();
             } else {
+              std::lock_guard<std::mutex> lock(eng_googcc_mu);
               obs_googcc.RequestKeyFrame();
             }
             force_redraw = true;
@@ -538,8 +608,14 @@ int main(int argc, char* argv[]) {
           } else if (sym >= SDLK_0 && sym <= SDLK_4) {
             const int prof = static_cast<int>(sym - SDLK_0);
             const std::string cmd = "set_profile=" + std::to_string(prof);
-            obs_scream.SendControlCommand(cmd);
-            obs_googcc.SendControlCommand(cmd);
+            {
+              std::lock_guard<std::mutex> lock(eng_scream_mu);
+              obs_scream.SendControlCommand(cmd);
+            }
+            {
+              std::lock_guard<std::mutex> lock(eng_googcc_mu);
+              obs_googcc.SendControlCommand(cmd);
+            }
             force_redraw = true;
           }
         }

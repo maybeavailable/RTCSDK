@@ -587,14 +587,25 @@ void SendSideBandwidthEstimation::UpdateDelayBasedEstimate(Timestamp at_time,
   UpdateEstimate(at_time);
 }
 
+void SendSideBandwidthEstimation::UpdateReceiverEstimate(Timestamp at_time,
+                                                         DataRate bandwidth) {
+  receiver_limit_ =
+      bandwidth > DataRate::Zero() ? bandwidth : DataRate::Infinity();
+  UpdateEstimate(at_time);
+}
+
 void SendSideBandwidthEstimation::ApplyProbeBitrate(Timestamp at_time,
                                                     DataRate bitrate) {
   delay_based_limit_ =
       bitrate > DataRate::Zero() ? bitrate : DataRate::Infinity();
+  const DataRate effective_max = std::max(
+      min_bitrate_,
+      receiver_limit_.IsFinite() ? std::min(max_bitrate_, receiver_limit_)
+                                 : max_bitrate_);
   // 当主动探测簇在当前低丢包条件下实测到更高的可用带宽时，解除陈旧的丢包限速状态并对齐目标码率。
   if (last_fraction_loss_ <= 12 && bitrate > current_target_) {
     is_loss_limited_ = false;
-    current_target_ = std::clamp(bitrate, min_bitrate_, max_bitrate_);
+    current_target_ = std::clamp(bitrate, min_bitrate_, effective_max);
     time_last_loss_ramp_ = at_time;
     return;
   }
@@ -615,12 +626,17 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
     last_fraction_loss_ = 0;
   }
 
+  const DataRate effective_max = std::max(
+      min_bitrate_,
+      receiver_limit_.IsFinite() ? std::min(max_bitrate_, receiver_limit_)
+                                 : max_bitrate_);
+
   if (!is_loss_limited_ &&
       (!last_loss_feedback_.IsFinite() || last_fraction_loss_ <= 26)) {
     const DataRate uncapped = delay_based_limit_.IsFinite()
                                   ? delay_based_limit_
                                   : current_target_;
-    current_target_ = std::clamp(uncapped, min_bitrate_, max_bitrate_);
+    current_target_ = std::clamp(uncapped, min_bitrate_, effective_max);
     time_last_loss_ramp_ = at_time;
     return;
   }
@@ -673,7 +689,7 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
   }
 
   new_target = std::min(new_target, delay_based_limit_);
-  current_target_ = std::clamp(new_target, min_bitrate_, max_bitrate_);
+  current_target_ = std::clamp(new_target, min_bitrate_, effective_max);
 }
 
 // ======================= 5b. ProbeBitrateEstimator 探测码率估计 =======================
@@ -1480,18 +1496,36 @@ void GoogCcNetworkController::MaybeTriggerOnNetworkChanged(
 P2pCcMigrationState GoogCcNetworkController::ExportMigrationState() const {
   P2pCcMigrationState st;
   st.target_rate = bandwidth_estimation_.target_rate();
+  st.receiver_limit = bandwidth_estimation_.receiver_limit();
   st.rtt = bandwidth_estimation_.rtt();
   st.loss_ratio = bandwidth_estimation_.loss_ratio();
   st.network_available = network_available_;
   return st;
 }
 
+NetworkControlUpdate GoogCcNetworkController::OnRemoteBitrateReport(
+    Timestamp at_time,
+    DataRate bitrate) {
+  bandwidth_estimation_.UpdateReceiverEstimate(at_time, bitrate);
+  NetworkControlUpdate update;
+  MaybeTriggerOnNetworkChanged(&update, at_time);
+  return update;
+}
+
 NetworkControlUpdate GoogCcNetworkController::ImportMigrationState(
     const P2pCcMigrationState& state,
     Timestamp at_time) {
   network_available_ = state.network_available;
-  const DataRate clamped_rate = std::clamp(
-      state.target_rate, config_.min_bitrate, config_.max_bitrate);
+  bandwidth_estimation_.UpdateReceiverEstimate(
+      at_time, state.receiver_limit.IsFinite() ? state.receiver_limit
+                                               : DataRate::Zero());
+  const DataRate effective_max = std::max(
+      config_.min_bitrate,
+      state.receiver_limit.IsFinite()
+          ? std::min(config_.max_bitrate, state.receiver_limit)
+          : config_.max_bitrate);
+  const DataRate clamped_rate =
+      std::clamp(state.target_rate, config_.min_bitrate, effective_max);
   if (state.rtt > TimeDelta::Zero() && state.rtt.IsFinite()) {
     delay_based_bwe_.set_rtt(state.rtt);
     bandwidth_estimation_.UpdateRtt(state.rtt);

@@ -127,6 +127,7 @@ struct NetworkControlUpdate {
 // WebRTC P2P 拥塞控制器在线热切换时的状态迁移快照。
 struct P2pCcMigrationState {
   DataRate target_rate = DataRate::KilobitsPerSec(1500);
+  DataRate receiver_limit = DataRate::Infinity();
   TimeDelta rtt = TimeDelta::Millis(50);
   double loss_ratio = 0.0;
   DataSize in_flight = DataSize::Zero();
@@ -149,6 +150,10 @@ class INetworkController {
   virtual NetworkControlUpdate OnReceiverReport(Timestamp at_time,
                                                 uint8_t fraction_lost,
                                                 TimeDelta rtt) = 0;
+  virtual NetworkControlUpdate OnRemoteBitrateReport(Timestamp /*at_time*/,
+                                                     DataRate /*bitrate*/) {
+    return {};
+  }
   virtual NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time,
                                                      TimeDelta rtt) = 0;
   virtual NetworkControlUpdate OnProcessInterval(Timestamp at_time) = 0;

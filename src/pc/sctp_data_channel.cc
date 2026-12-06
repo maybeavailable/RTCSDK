@@ -268,7 +268,16 @@ void SctpDataChannelManager::ConfigureAndStart(DtlsRole dtls_role,
   }
 }
 
-void SctpDataChannelManager::Shutdown() {
+void SctpDataChannelManager::Shutdown(bool notify_closed) {
+  std::vector<std::pair<int, std::string>> to_notify;
+  if (notify_closed && observer_ != nullptr) {
+    for (const auto& [cid, ch] : channels_) {
+      if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
+        to_notify.emplace_back(cid, ch.config.label);
+      }
+    }
+  }
+
   started_ = false;
   assoc_state_ = AssocState::kClosed;
   remote_max_message_size_ = 0;
@@ -281,6 +290,12 @@ void SctpDataChannelManager::Shutdown() {
 
   ResetAssociationTransportState();
   channels_.clear();
+
+  if (observer_ != nullptr) {
+    for (const auto& [cid, label] : to_notify) {
+      observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSED);
+    }
+  }
 }
 
 void SctpDataChannelManager::ClearStreamRxState(uint16_t sid,

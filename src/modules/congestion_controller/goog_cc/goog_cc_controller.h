@@ -206,6 +206,7 @@ class SendSideBandwidthEstimation {
                          int64_t number_of_packets,
                          Timestamp at_time);
   void UpdateDelayBasedEstimate(Timestamp at_time, DataRate bitrate);
+  void UpdateReceiverEstimate(Timestamp at_time, DataRate bandwidth);
   void ApplyProbeBitrate(Timestamp at_time, DataRate bitrate);
   void SetAcknowledgedRate(std::optional<DataRate> acked_rate,
                            Timestamp at_time);
@@ -217,6 +218,7 @@ class SendSideBandwidthEstimation {
   }
 
   DataRate target_rate() const { return current_target_; }
+  DataRate receiver_limit() const { return receiver_limit_; }
   uint8_t fraction_loss() const { return last_fraction_loss_; }
   double loss_ratio() const {
     return static_cast<double>(last_fraction_loss_) / 256.0;
@@ -228,6 +230,7 @@ class SendSideBandwidthEstimation {
   DataRate max_bitrate_;
   DataRate current_target_;
   DataRate delay_based_limit_ = DataRate::Infinity();
+  DataRate receiver_limit_ = DataRate::Infinity();
   std::optional<DataRate> acknowledged_rate_;
 
   uint8_t last_fraction_loss_ = 0;
@@ -372,6 +375,8 @@ class GoogCcNetworkController final : public INetworkController {
   NetworkControlUpdate OnReceiverReport(Timestamp at_time,
                                         uint8_t fraction_lost,
                                         TimeDelta rtt) override;
+  NetworkControlUpdate OnRemoteBitrateReport(Timestamp at_time,
+                                             DataRate bitrate) override;
   NetworkControlUpdate OnRoundTripTimeUpdate(Timestamp at_time,
                                              TimeDelta rtt) override;
   NetworkControlUpdate OnProcessInterval(Timestamp at_time) override;

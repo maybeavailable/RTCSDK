@@ -11,6 +11,7 @@ constexpr uint32_t kStartUpFilterDelayInPackets = 2;
 constexpr double kAlarmThreshold = 60e3;
 constexpr double kAccDrift = 6600.0;
 constexpr double kAccMaxError = 7000.0;
+constexpr double kP00 = 1e-6;
 constexpr double kP11 = 1e10;
 }  // namespace
 
@@ -26,7 +27,8 @@ void TimestampExtrapolator::Reset(Timestamp start_time) {
   unwrapper_.Reset();
   w_[0] = 90.0;
   w_[1] = 0.0;
-  p_[0][0] = 1.0;
+  // 晶振频率先验方差相对于网络抖动量测方差极小，防止突发到达帧导致 90kHz 斜率突变失真。
+  p_[0][0] = kP00;
   p_[1][1] = kP11;
   p_[0][1] = 0.0;
   p_[1][0] = 0.0;
@@ -42,14 +44,24 @@ void TimestampExtrapolator::Update(Timestamp now, uint32_t ts90khz) {
     prev_ = now;
   }
 
-  const TimeDelta offset = now - start_;
-  const double t_ms = offset.ms_double();
-
-  const int64_t unwrapped_ts90khz = unwrapper_.Unwrap(ts90khz);
+  int64_t unwrapped_ts90khz = unwrapper_.Unwrap(ts90khz);
+  // 若检测到超过 1 秒回退或 10 秒前跳的 RTP 时间戳不连续（如对端切换视频源或重启编码器），立即重锚定外推器防冻结。
+  if (prev_unwrapped_timestamp_.has_value()) {
+    const int64_t ts_Jump = unwrapped_ts90khz - *prev_unwrapped_timestamp_;
+    if (ts_Jump < -90'000LL || ts_Jump > 900'000LL) {
+      Reset(now);
+      unwrapped_ts90khz = unwrapper_.Unwrap(ts90khz);
+    }
+  }
   if (!first_unwrapped_timestamp_.has_value()) {
-    w_[1] = -w_[0] * t_ms;
+    start_ = now;
+    prev_ = now;
+    w_[1] = 0.0;
     first_unwrapped_timestamp_ = unwrapped_ts90khz;
   }
+
+  const TimeDelta offset = now - start_;
+  const double t_ms = offset.ms_double();
 
   const double residual = (static_cast<double>(unwrapped_ts90khz) -
                            static_cast<double>(*first_unwrapped_timestamp_)) -
@@ -72,7 +84,7 @@ void TimestampExtrapolator::Update(Timestamp now, uint32_t ts90khz) {
   k_gain[0] /= t_pt;
   k_gain[1] /= t_pt;
 
-  w_[0] += k_gain[0] * residual;
+  w_[0] = std::clamp(w_[0] + k_gain[0] * residual, 85.0, 95.0);
   w_[1] += k_gain[1] * residual;
 
   const double p00 =

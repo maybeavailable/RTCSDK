@@ -433,13 +433,16 @@ class LocFramePackager {
 
 class MoqBweAdapter {
  public:
-  MoqBweAdapter(DataRate min_bitrate, DataRate max_bitrate);
+  MoqBweAdapter(DataRate min_bitrate,
+                DataRate max_bitrate,
+                DataRate start_bitrate = DataRate::Zero());
 
   TargetTransferRate ConvertSnapshot(const QuicCongestionSnapshot& snap) const;
 
  private:
   DataRate min_bitrate_;
   DataRate max_bitrate_;
+  DataRate start_bitrate_;
   mutable std::mutex mu_;
   mutable DataRate app_limited_probe_rate_ = DataRate::Zero();
   mutable Timestamp last_probe_step_ = Timestamp::MinusInfinity();
@@ -472,6 +475,7 @@ class MoqRelayBackend final : public ISessionBackend,
   void StopSession() override;
   int SendEncodedFrame(EncodedVideoFrame frame) override;
   void SetLayerActive(SpatialLayer layer, bool active) override;
+  void ReportDecodeTime(TimeDelta decode_time) override;
   int SubscribeRemoteTrack(const std::string& track_id,
                            SpatialLayer preferred_layer) override;
   int SwitchSubscribedLayer(const std::string& track_id,
@@ -559,8 +563,8 @@ class MoqRelayBackend final : public ISessionBackend,
     MoqtTrackNamespace remote_namespace;
     SpatialLayer preferred_layer = SpatialLayer::kHigh;
     SpatialLayer active_subscribed_layer = SpatialLayer::kHigh;
-    uint64_t low_req_stream_id = 0;
-    uint64_t high_req_stream_id = 0;
+    std::optional<uint64_t> low_req_stream_id;
+    std::optional<uint64_t> high_req_stream_id;
     std::optional<uint64_t> low_track_alias;
     std::optional<uint64_t> high_track_alias;
     uint64_t largest_group_seen = 0;
@@ -574,8 +578,15 @@ class MoqRelayBackend final : public ISessionBackend,
     FrameBuffer3 frame_buffer;
     VCMJitterEstimator jitter_estimator;
     VCMTiming vcm_timing;
+    RtpTimestampUnwrapper jitter_ts_unwrapper;
+    std::optional<int64_t> prev_jitter_unwrapped_ts;
     std::optional<Timestamp> prev_recv_time;
     std::optional<DataSize> prev_frame_size;
+    bool first_frame_rendered = false;
+    Timestamp last_emitted_render_time = Timestamp::MinusInfinity();
+    Timestamp next_playout_wakeup = Timestamp::PlusInfinity();
+    uint64_t active_playout_timer_token = 0;
+    Timestamp last_kf_req_sent = Timestamp::MinusInfinity();
 
     SubscribedTrackContext(Timestamp now, bool zero_delay)
         : frame_buffer(256), vcm_timing(now, zero_delay) {}
@@ -678,6 +689,7 @@ class MoqRelayBackend final : public ISessionBackend,
 
   std::map<std::string, std::unique_ptr<SubscribedTrackContext>> subscriptions_;
   std::map<uint64_t, std::string> alias_to_track_id_;
+  uint64_t next_playout_timer_token_ = 0;
 
   // MoQ 数据轨道通道状态表与句柄校验集。
   int next_dc_id_ = 0;

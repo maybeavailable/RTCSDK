@@ -91,6 +91,7 @@ WebRtcP2pBackend::WebRtcP2pBackend(Clock* clock,
       work_safety_(PendingTaskSafetyFlag::CreateDetached()),
       net_safety_(PendingTaskSafetyFlag::CreateDetached()) {
   EnsureLibsrtpInitialized();
+  worker_ext_map_.dependency_descriptor_id = 0;
   local_cert_ = DtlsCertificate::GenerateEcdsaP256();
 
   const uint32_t init_ssrc = GenerateNonZeroSsrc();
@@ -202,6 +203,9 @@ bool WebRtcP2pBackend::EnsureTransportInitializedOnSigQueue() {
   const VideoCodec init_codec = negotiated_codec_;
   const std::string init_mid = negotiated_mid_;
   const RtpHeaderExtensionMap init_ext = negotiated_ext_map_;
+  RtpHeaderExtensionMap worker_init_ext = init_ext;
+  // 在收到远端 SDP 明确协商确认前，暂不在出向媒体包附带自定义紧凑帧依赖扩展，保证 WebSocket 信令模式下与标准浏览器互通。
+  worker_init_ext.dependency_descriptor_id = 0;
   const bool init_rtx = negotiated_has_rtx_;
   const bool init_fec = negotiated_has_flexfec_ && config_.enable_flexfec;
   const uint8_t init_fec_pt = negotiated_flexfec_pt_;
@@ -214,18 +218,19 @@ bool WebRtcP2pBackend::EnsureTransportInitializedOnSigQueue() {
     pacer_ext_map_ = init_ext;
     pacer_mid_ = init_mid;
   }
+  dtls_srtp_->SetRtpHeaderExtensionMap(init_ext);
 
   queues_->worker()->PostTask(SafeTask(
       work_safety_.flag(),
-      [this, init_codec, init_mid, init_ext, init_rtx, init_fec, init_fec_pt,
-       init_fec_rw, init_cname]() {
+      [this, init_codec, init_mid, worker_init_ext, init_rtx, init_fec,
+       init_fec_pt, init_fec_rw, init_cname]() {
         RTC_DCHECK_RUN_ON(&work_checker_);
         worker_codec_ = init_codec;
         worker_codec_negotiated_ = false;
         worker_has_video_ = true;
         worker_can_send_video_ = true;
         worker_mid_ = init_mid;
-        worker_ext_map_ = init_ext;
+        worker_ext_map_ = worker_init_ext;
         worker_has_rtx_ = init_rtx;
         worker_has_flexfec_ = init_fec;
         worker_flexfec_pt_ = init_fec_pt;
@@ -407,6 +412,11 @@ void WebRtcP2pBackend::StopSession() {
     outbound_.media_pkts_sent = 0;
     outbound_.media_octets_sent = 0;
     outbound_.last_rtp_timestamp = 0;
+    outbound_.next_dep_frame_num = 0;
+    outbound_.last_dep_base_frame_num.reset();
+    for (auto& tl_fnum : outbound_.last_dep_tl_frame_num) {
+      tl_fnum.reset();
+    }
     outbound_.local_cname = "rtc";
     if (config_.enable_flexfec) {
       outbound_.flexfec =
@@ -423,6 +433,7 @@ void WebRtcP2pBackend::StopSession() {
     worker_can_send_video_ = true;
     worker_mid_ = "0";
     worker_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
+    worker_ext_map_.dependency_descriptor_id = 0;
     worker_has_rtx_ = true;
     worker_has_flexfec_ = config_.enable_flexfec;
     worker_flexfec_pt_ = 118;
@@ -900,7 +911,9 @@ int WebRtcP2pBackend::CreateLocalOffer(std::string* out_sdp) {
         pacer_ext_map_ = negotiated_ext_map_;
       }
       const VideoCodec offer_codec = negotiated_codec_;
-      const RtpHeaderExtensionMap offer_ext = negotiated_ext_map_;
+      RtpHeaderExtensionMap offer_ext = negotiated_ext_map_;
+      // 在收到对端 Answer 明确确认前，worker 暂不附带自定义紧凑帧依赖扩展，杜绝预入队报文流向标准浏览器。
+      offer_ext.dependency_descriptor_id = 0;
       queues_->worker()->PostTask(
           SafeTask(work_safety_.flag(), [this, offer_codec, offer_ext]() {
             RTC_DCHECK_RUN_ON(&work_checker_);
@@ -1108,7 +1121,8 @@ void WebRtcP2pBackend::OnSignalingMessage(const std::string& json_text) {
     const std::string track_to_unpub =
         negotiated_remote_track_id_.empty() ? (peer + "_video0")
                                             : negotiated_remote_track_id_;
-    media_ready_.store(false, std::memory_order_release);
+    const bool was_ready =
+        media_ready_.exchange(false, std::memory_order_acq_rel);
     has_paired_remote_peer_ = false;
     remote_peer_id_ = "remote_peer";
     negotiated_remote_track_id_.clear();
@@ -1118,7 +1132,33 @@ void WebRtcP2pBackend::OnSignalingMessage(const std::string& json_text) {
     offer_sent_ = false;
     ++local_sdp_session_version_;
 
-    // 对端退房时完整重置 ICE/DTLS/SCTP/媒体重组状态，防止陈旧偶联与缓冲区泄漏阻塞新进房节点。
+    // 恢复本端默认 SDP 协商能力模板，防止上一位退房对端的裁剪参数（如关闭扩展、单向流或 H.264 降级）污染后续新进房节点。
+    negotiated_mid_ = "0";
+    negotiated_data_mid_ = "1";
+    negotiated_has_video_ = true;
+    negotiated_has_datachannel_ = config_.enable_datachannel;
+    remote_sctp_port_ = 5000;
+    negotiated_m_order_.clear();
+    negotiated_rejected_m_.clear();
+    negotiated_codec_ = static_cast<VideoCodec>(config_.publish_codec);
+    negotiated_h264_profile_level_id_ = "42e01f";
+    negotiated_dtls_role_ = DtlsRole::kClient;
+    negotiated_video_pt_.store(96, std::memory_order_relaxed);
+    negotiated_rtx_pt_.store(97, std::memory_order_relaxed);
+    pacer_has_rtx_.store(true, std::memory_order_release);
+    negotiated_flexfec_pt_ = 118;
+    negotiated_has_rtx_ = true;
+    negotiated_has_flexfec_ = config_.enable_flexfec;
+    negotiated_flexfec_subtype_ = "flexfec";
+    negotiated_flexfec_rw_us_ = 10'000'000;
+    negotiated_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
+    {
+      std::lock_guard<std::mutex> lk(pacer_ext_mu_);
+      pacer_ext_map_ = negotiated_ext_map_;
+      pacer_mid_ = "0";
+    }
+
+    // 对端退房时完整重置 ICE/DTLS/SCTP/拥塞控制/媒体重组状态，防止陈旧偶联、REMB 上限与序列号回绕污染新进房节点。
     if (paced_sender_) {
       paced_sender_->Clear();
     }
@@ -1130,29 +1170,86 @@ void WebRtcP2pBackend::OnSignalingMessage(const std::string& json_text) {
       ice_->RestartIce(fresh_ice);
     }
     if (dtls_srtp_) {
+      dtls_srtp_->SetRtpHeaderExtensionMap(negotiated_ext_map_);
       dtls_srtp_->SetDtlsRoleAndRemoteFingerprint(DtlsRole::kClient, "");
     }
-    queues_->worker()->PostTask(SafeTask(work_safety_.flag(), [this]() {
-      RTC_DCHECK_RUN_ON(&work_checker_);
-      sctp_dc_.Shutdown();
-      demuxer_.RemoveSink(this);
-      inbound_.reset();
-      outbound_.history.Clear();
-      rx_twcc_records_.clear();
-      next_expected_twcc_seq_.reset();
-      pending_rr_wire_.clear();
-      twcc_rtt_samples_.clear();
-      has_received_twcc_ = false;
-      twcc_adapter_ = TransportFeedbackAdapter();
-      ApplyNetworkControlUpdate(
-          p2p_cc_->OnNetworkAvailability(clock_->CurrentTime(), false));
-      {
-        std::lock_guard<std::mutex> lock(dc_handles_mu_);
-        valid_dc_ids_.clear();
-      }
-    }));
+    queues_->worker()->PostTask(
+        SafeTask(work_safety_.flag(), [this, departed_peer = peer]() {
+          RTC_DCHECK_RUN_ON(&work_checker_);
+          demuxer_.RemoveSink(this);
+          inbound_.reset();
+          worker_remote_peer_id_ = departed_peer;
+          sctp_dc_.Shutdown(/*notify_closed=*/true);
+          worker_remote_peer_id_ = "remote_peer";
+          {
+            std::lock_guard<std::mutex> lock(dc_handles_mu_);
+            valid_dc_ids_.clear();
+          }
+
+          worker_dtls_role_ = DtlsRole::kClient;
+          worker_has_datachannel_ = false;
+          worker_remote_sctp_port_ = 5000;
+          worker_codec_ = static_cast<VideoCodec>(config_.publish_codec);
+          worker_codec_negotiated_ = false;
+          worker_has_video_ = true;
+          worker_can_send_video_ = true;
+          worker_mid_ = "0";
+          worker_ext_map_ = RtpHeaderExtensionMap::BrowserDefault();
+          worker_ext_map_.dependency_descriptor_id = 0;
+          worker_has_rtx_ = true;
+          worker_has_flexfec_ = config_.enable_flexfec;
+          worker_flexfec_pt_ = 118;
+          worker_flexfec_rw_us_ = 10'000'000;
+
+          outbound_.history.Clear();
+          outbound_.next_rtp_seq = 1000;
+          outbound_.last_media_seq.store(999, std::memory_order_relaxed);
+          outbound_.next_rtx_seq.store(20000, std::memory_order_relaxed);
+          outbound_.media_pkts_sent = 0;
+          outbound_.media_octets_sent = 0;
+          outbound_.last_rtp_timestamp = 0;
+          outbound_.next_dep_frame_num = 0;
+          outbound_.last_dep_base_frame_num.reset();
+          for (auto& tl_fnum : outbound_.last_dep_tl_frame_num) {
+            tl_fnum.reset();
+          }
+          const uint32_t m_ssrc =
+              outbound_.media_ssrc.load(std::memory_order_relaxed);
+          const uint32_t f_ssrc =
+              outbound_.flexfec_ssrc.load(std::memory_order_relaxed);
+          if (config_.enable_flexfec && f_ssrc != 0) {
+            outbound_.flexfec =
+                std::make_unique<FlexfecSender>(118, f_ssrc, m_ssrc, "0");
+            outbound_.flexfec_mid = "0";
+          } else {
+            outbound_.flexfec.reset();
+            outbound_.flexfec_mid.clear();
+          }
+
+          next_twcc_seq_.store(1, std::memory_order_relaxed);
+          twcc_fb_pkt_count_ = 0;
+          rx_twcc_records_.clear();
+          next_expected_twcc_seq_.reset();
+          pending_rr_wire_.clear();
+          twcc_rtt_samples_.clear();
+          last_fir_seq_by_ssrc_.clear();
+          last_idr_forced_at_ = Timestamp::MinusInfinity();
+          has_received_twcc_ = false;
+          last_twcc_sent_ = Timestamp::MinusInfinity();
+          last_sr_rr_sent_ = Timestamp::MinusInfinity();
+          awaiting_congestion_idr_ = false;
+          congestion_idr_requested_at_ = Timestamp::MinusInfinity();
+          twcc_adapter_ = TransportFeedbackAdapter();
+          fec_controller_ = FecControllerDefault();
+          p2p_cc_ = MakeP2pNetworkController(config_, active_p2p_cc_algo_);
+          ApplyNetworkControlUpdate(
+              p2p_cc_->OnProcessInterval(clock_->CurrentTime()));
+        }));
     if (observer_ != nullptr) {
       observer_->OnBackendRemoteTrackUnpublished(peer, track_to_unpub);
+      if (was_ready) {
+        observer_->OnBackendConnectionState(RTC_CONN_STATE_DISCONNECTED, 0);
+      }
     }
   }
 }
@@ -1409,6 +1506,72 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
             negotiated_video_pt_.load(std::memory_order_relaxed);
         const uint32_t m_ssrc =
             outbound_.media_ssrc.load(std::memory_order_relaxed);
+
+        // 若 SDP 已协商紧凑帧依赖扩展，按 SVC 时域层维护参考链（T0 仅参考上一 T0 帧，支持无线弱网无损跳过丢失的 discardable 帧）。
+        std::optional<CompactDependencyExtension> frame_dep_hdr;
+        if (worker_ext_map_.dependency_descriptor_id != 0) {
+          const uint16_t fnum = outbound_.next_dep_frame_num;
+          const uint8_t tid = detected_kf
+                                  ? 0u
+                                  : static_cast<uint8_t>(f.dep.temporal_id & 0x03u);
+          const bool disc = detected_kf ? false : f.dep.discardable;
+          CompactDependencyExtension d;
+          d.is_keyframe = detected_kf;
+          d.discardable = disc;
+          d.spatial_id = 0;
+          d.temporal_id = tid;
+          d.frame_number = fnum;
+          d.num_fdiffs = 0;
+
+          if (detected_kf) {
+            ++outbound_.next_dep_frame_num;
+            outbound_.last_dep_base_frame_num = fnum;
+            outbound_.last_dep_tl_frame_num[0] = fnum;
+            for (size_t t = 1; t < 4; ++t) {
+              outbound_.last_dep_tl_frame_num[t].reset();
+            }
+          } else {
+            std::optional<uint16_t> ref_fnum;
+            if (tid == 0) {
+              ref_fnum = outbound_.last_dep_base_frame_num;
+            } else {
+              for (int t = static_cast<int>(tid); t >= 0; --t) {
+                if (outbound_.last_dep_tl_frame_num[t].has_value()) {
+                  ref_fnum = outbound_.last_dep_tl_frame_num[t];
+                  break;
+                }
+              }
+              if (!ref_fnum.has_value()) {
+                ref_fnum = outbound_.last_dep_base_frame_num;
+              }
+            }
+            const uint16_t diff =
+                ref_fnum.has_value() ? static_cast<uint16_t>(fnum - *ref_fnum) : 0u;
+            if (diff == 0 || diff > 255) {
+              // P 帧超出 8 位参考帧跨度（如连续丢弃 >255 帧）或尚无前置参考关键帧，请求新 IDR 并丢弃该帧（不消耗 RTP 序列号）。
+              if (observer_ != nullptr) {
+                observer_->OnBackendForceKeyFrame(SpatialLayer::kHigh);
+              }
+              return;
+            }
+            ++outbound_.next_dep_frame_num;
+            d.num_fdiffs = 1;
+            d.fdiffs[0] = static_cast<uint8_t>(diff);
+            if (!disc) {
+              if (tid == 0) {
+                outbound_.last_dep_base_frame_num = fnum;
+                outbound_.last_dep_tl_frame_num[0] = fnum;
+                for (size_t t = 1; t < 4; ++t) {
+                  outbound_.last_dep_tl_frame_num[t].reset();
+                }
+              } else {
+                outbound_.last_dep_tl_frame_num[tid] = fnum;
+              }
+            }
+          }
+          frame_dep_hdr = d;
+        }
+
         for (size_t i = 0; i < payloads.size(); ++i) {
           auto pkt = std::make_unique<RtpPacket>();
           pkt->set_extension_map(worker_ext_map_);
@@ -1427,6 +1590,15 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
               worker_ext_map_.playout_delay_id != 0) {
             pkt->set_playout_delay(PlayoutDelayLimits{0, 0});
           }
+          if (frame_dep_hdr.has_value()) {
+            CompactDependencyExtension pkt_dep = *frame_dep_hdr;
+            pkt_dep.is_first_in_frame = payloads[i].is_first_in_frame;
+            pkt_dep.is_last_in_frame = payloads[i].is_last_in_frame;
+            if (!payloads[i].is_first_in_frame) {
+              pkt_dep.num_fdiffs = 0;
+            }
+            pkt->set_dependency_descriptor(pkt_dep);
+          }
 
           *pkt->mutable_payload() = std::move(payloads[i].bytes);
           batch.emplace_back(detected_kf ? RtpPacketMediaType::kVideoKeyFrame
@@ -1437,6 +1609,16 @@ int WebRtcP2pBackend::SendEncodedFrame(EncodedVideoFrame frame) {
         paced_sender_->EnqueuePackets(std::move(batch));
       }));
   return RTC_OK;
+}
+
+void WebRtcP2pBackend::ReportDecodeTime(TimeDelta decode_time) {
+  queues_->worker()->PostTask(
+      SafeTask(work_safety_.flag(), [this, decode_time]() {
+        RTC_DCHECK_RUN_ON(&work_checker_);
+        if (inbound_) {
+          inbound_->vcm_timing.StopDecodeTimer(decode_time);
+        }
+      }));
 }
 
 void WebRtcP2pBackend::SendPacedPacket(std::unique_ptr<RtpPacket> packet,
@@ -1646,6 +1828,15 @@ void WebRtcP2pBackend::OnRtpPacket(const RtpPacket& packet,
     if (inbound_->media_ssrc != 0 && packet.ssrc() == inbound_->media_ssrc) {
       const int64_t wire_uw =
           inbound_->wire_seq_unwrapper.Unwrap(packet.sequence_number());
+      if (!inbound_->base_wire_unwrapped_seq.has_value()) {
+        inbound_->base_wire_unwrapped_seq = wire_uw;
+        inbound_->prev_rr_max_seq = wire_uw - 1;
+      } else if (wire_uw < *inbound_->base_wire_unwrapped_seq) {
+        if (inbound_->prev_rr_pkts == 0) {
+          inbound_->prev_rr_max_seq = wire_uw - 1;
+        }
+        inbound_->base_wire_unwrapped_seq = wire_uw;
+      }
       if (!inbound_->max_wire_unwrapped_seq.has_value() ||
           wire_uw > *inbound_->max_wire_unwrapped_seq) {
         inbound_->max_wire_unwrapped_seq = wire_uw;
@@ -1672,11 +1863,36 @@ void WebRtcP2pBackend::OnRtpPacket(const RtpPacket& packet,
   if (packet.ssrc() == inbound_->media_ssrc) {
     const int64_t wire_uw =
         inbound_->wire_seq_unwrapper.Unwrap(packet.sequence_number());
+    if (!inbound_->base_wire_unwrapped_seq.has_value()) {
+      inbound_->base_wire_unwrapped_seq = wire_uw;
+      inbound_->prev_rr_max_seq = wire_uw - 1;
+    } else if (wire_uw < *inbound_->base_wire_unwrapped_seq) {
+      if (inbound_->prev_rr_pkts == 0) {
+        inbound_->prev_rr_max_seq = wire_uw - 1;
+      }
+      inbound_->base_wire_unwrapped_seq = wire_uw;
+    }
     if (!inbound_->max_wire_unwrapped_seq.has_value() ||
         wire_uw > *inbound_->max_wire_unwrapped_seq) {
       inbound_->max_wire_unwrapped_seq = wire_uw;
     }
     ++inbound_->wire_media_packets_received;
+
+    // RFC 3550 §6.4.1 / 附录 A.8：以 90kHz 时钟单位递推包间到达抖动 J = J + (|D| - J) / 16。
+    const int64_t rx_ticks90k =
+        (receive_time.us() / 1000) * 90 + ((receive_time.us() % 1000) * 90) / 1000;
+    if (inbound_->prev_wire_rx_ticks90k.has_value() &&
+        inbound_->prev_wire_rtp_ts.has_value()) {
+      const int64_t rx_diff = rx_ticks90k - *inbound_->prev_wire_rx_ticks90k;
+      const int64_t ts_diff = static_cast<int32_t>(
+          packet.timestamp() - *inbound_->prev_wire_rtp_ts);
+      const double d_abs = std::fabs(static_cast<double>(rx_diff - ts_diff));
+      inbound_->rfc3550_jitter_ticks +=
+          (d_abs - inbound_->rfc3550_jitter_ticks) / 16.0;
+    }
+    inbound_->prev_wire_rx_ticks90k = rx_ticks90k;
+    inbound_->prev_wire_rtp_ts = packet.timestamp();
+
     if (inbound_->flexfec_rx) {
       (void)inbound_->flexfec_rx->OnRtpPacket(packet);
     }
@@ -1770,20 +1986,112 @@ void WebRtcP2pBackend::DrainDecodableFramesOnWorker() {
     return;
   }
   while (inbound_) {
-    auto dec = inbound_->frame_buffer.ExtractNextDecodableFrame();
+    const auto next_rtp_ts = inbound_->frame_buffer.NextDecodableRtpTimestamp();
+    if (!next_rtp_ts.has_value()) {
+      break;
+    }
+
+    const Timestamp now = clock_->CurrentTime();
+    Timestamp render_time = inbound_->vcm_timing.RenderTime(*next_rtp_ts, now);
+    TimeDelta wait_time = TimeDelta::Zero();
+    if (!inbound_->first_frame_rendered) {
+      // 首帧快速出屏优化（对齐 libwebrtc VCMTiming）：流首帧零等待立即送解。
+      render_time = now;
+    } else {
+      wait_time = inbound_->vcm_timing.MaxWaitingTime(render_time, now);
+      // 若 RTP 时间戳出现大幅前向跳变（如发送端暂停后恢复推流），重置外推器防阻塞。
+      const TimeDelta max_reasonable_wait = std::max(
+          TimeDelta::Millis(500),
+          inbound_->vcm_timing.TargetVideoDelay() + TimeDelta::Millis(250));
+      if (wait_time > max_reasonable_wait) {
+        inbound_->vcm_timing.Reset(now);
+        inbound_->vcm_timing.IncomingTimestamp(*next_rtp_ts, now);
+        render_time = inbound_->vcm_timing.RenderTime(*next_rtp_ts, now);
+        wait_time = TimeDelta::Zero();
+      }
+      // 缓冲积压超阈值保护：防止超实时突发推流压满 FrameBuffer3。
+      if (inbound_->frame_buffer.Size() > 16) {
+        wait_time = TimeDelta::Zero();
+      }
+    }
+
+    if (wait_time > TimeDelta::Micros(500)) {
+      const Timestamp wakeup = now + wait_time;
+      if (!inbound_->next_playout_wakeup.IsFinite() ||
+          wakeup + TimeDelta::Micros(500) < inbound_->next_playout_wakeup) {
+        inbound_->next_playout_wakeup = wakeup;
+        const uint64_t token = ++next_playout_timer_token_;
+        inbound_->active_playout_timer_token = token;
+        queues_->worker()->PostDelayedTask(
+            SafeTask(work_safety_.flag(),
+                     [this, token]() {
+                       if (!inbound_ ||
+                           inbound_->active_playout_timer_token != token) {
+                         return;
+                       }
+                       inbound_->next_playout_wakeup = Timestamp::PlusInfinity();
+                       inbound_->active_playout_timer_token = 0;
+                       DrainDecodableFramesOnWorker();
+                     }),
+            wait_time);
+      }
+      break;
+    }
+
+    inbound_->next_playout_wakeup = Timestamp::PlusInfinity();
+    inbound_->active_playout_timer_token = 0;
+
+    const bool had_prior_decoded = inbound_->first_frame_rendered;
+    const bool fast_forwarded =
+        (inbound_->frame_buffer.Size() > 16 &&
+         inbound_->frame_buffer.HasContinuousKeyframe());
+    std::optional<AssembledRtpFrame> dec =
+        fast_forwarded ? inbound_->frame_buffer.FastForwardToLatestKeyframe()
+                       : inbound_->frame_buffer.ExtractNextDecodableFrame();
     if (!dec.has_value()) {
       break;
     }
+    if (fast_forwarded && inbound_->first_frame_rendered) {
+      render_time = inbound_->vcm_timing.RenderTime(dec->rtp_timestamp, now);
+    }
+    inbound_->first_frame_rendered = true;
+
+    Timestamp effective_render = std::max(now, render_time);
+    if (!inbound_->vcm_timing.IsZeroPlayoutDelay() &&
+        inbound_->last_emitted_render_time.IsFinite() &&
+        effective_render < inbound_->last_emitted_render_time) {
+      effective_render = inbound_->last_emitted_render_time;
+    }
+    inbound_->last_emitted_render_time = effective_render;
+
     if (dec->dep.is_keyframe) {
       // 当全新可解码关键帧就绪后，清理包含该关键帧末包序列号在内的旧 NACK 与分片槽位，防止滞后误触发 PLI。
+      inbound_->nack_module.ClearUpTo(
+          static_cast<uint16_t>(dec->last_seq_num + 1));
+      inbound_->packet_buffer.ClearTo(dec->last_seq_num);
+    } else if (had_prior_decoded && dec->dependency_ext.has_value() &&
+               dec->dep.temporal_id == 0 && !dec->dep.discardable) {
+      // 非可丢弃基础层（T0）成功组装并推进后，其前序跳过的增强层丢包及当前帧槽位均已完成使命，推进首包游标并清理旧 NACK 避免误触发 PLI。
       inbound_->nack_module.ClearUpTo(
           static_cast<uint16_t>(dec->last_seq_num + 1));
       inbound_->packet_buffer.ClearTo(dec->last_seq_num);
     }
 
     // 通过 90kHz RTP 时间戳展开计算严格单调不减的采集时间，避免乱序重传恢复导致乱序 received_time 倒退。
-    const int64_t unwrapped_ts =
+    int64_t unwrapped_ts =
         inbound_->rtp_ts_unwrapper.Unwrap(dec->rtp_timestamp);
+    if (inbound_->prev_emitted_unwrapped_rtp_ts.has_value()) {
+      const int64_t ts_jump =
+          unwrapped_ts - *inbound_->prev_emitted_unwrapped_rtp_ts;
+      if (ts_jump < -90'000LL || ts_jump > 900'000LL) {
+        inbound_->rtp_ts_unwrapper.Reset();
+        unwrapped_ts = inbound_->rtp_ts_unwrapper.Unwrap(dec->rtp_timestamp);
+        inbound_->base_unwrapped_rtp_ts = unwrapped_ts;
+        inbound_->base_capture_time =
+            Timestamp::Micros(inbound_->last_emitted_capture_us + 33'333);
+      }
+    }
+    inbound_->prev_emitted_unwrapped_rtp_ts = unwrapped_ts;
     if (!inbound_->base_unwrapped_rtp_ts.has_value()) {
       inbound_->base_unwrapped_rtp_ts = unwrapped_ts;
       inbound_->base_capture_time =
@@ -1806,6 +2114,7 @@ void WebRtcP2pBackend::DrainDecodableFramesOnWorker() {
       EncodedVideoFrame out;
       out.data = std::move(dec->annexb_bitstream);
       out.capture_time = Timestamp::Micros(cap_us);
+      out.render_time = effective_render;
       out.rtp_timestamp = dec->rtp_timestamp;
       out.codec = dec->codec;
       out.layer = SpatialLayer::kHigh;
@@ -1856,14 +2165,42 @@ void WebRtcP2pBackend::HandleMediaRtpPacketOnWorker(const RtpPacket& media_pkt,
       TimeDelta::Micros(cached_ice_rtt_us_.load(std::memory_order_relaxed));
   for (auto& raw_f : assembled) {
     const DataSize fsize = DataSize::Bytes(raw_f.annexb_bitstream.size());
-    if (inbound_->prev_frame_arrival.has_value() &&
-        inbound_->prev_frame_size.has_value()) {
-      inbound_->jitter_estimator.UpdateEstimate(
-          receive_time - *inbound_->prev_frame_arrival,
-          fsize - *inbound_->prev_frame_size, fsize, false);
+    // 计算标准帧间到达延迟变化 d(i) = (t_rx(i) - t_rx(i-1)) - (T_rtp(i) - T_rtp(i-1)) / 90kHz。
+    int64_t unwrapped_j_ts =
+        inbound_->jitter_ts_unwrapper.Unwrap(raw_f.rtp_timestamp);
+    if (inbound_->prev_jitter_unwrapped_ts.has_value()) {
+      const int64_t j_jump =
+          unwrapped_j_ts - *inbound_->prev_jitter_unwrapped_ts;
+      if (j_jump < -90'000LL || j_jump > 900'000LL) {
+        inbound_->jitter_ts_unwrapper.Reset();
+        unwrapped_j_ts =
+            inbound_->jitter_ts_unwrapper.Unwrap(raw_f.rtp_timestamp);
+        inbound_->prev_jitter_unwrapped_ts.reset();
+      }
     }
-    inbound_->prev_frame_arrival = receive_time;
-    inbound_->prev_frame_size = fsize;
+    if (!inbound_->prev_jitter_unwrapped_ts.has_value()) {
+      inbound_->prev_jitter_unwrapped_ts = unwrapped_j_ts;
+      inbound_->prev_frame_arrival = receive_time;
+      inbound_->prev_frame_size = fsize;
+    } else if (unwrapped_j_ts > *inbound_->prev_jitter_unwrapped_ts &&
+               inbound_->prev_frame_arrival.has_value() &&
+               inbound_->prev_frame_size.has_value()) {
+      const int64_t dt_ticks =
+          unwrapped_j_ts - *inbound_->prev_jitter_unwrapped_ts;
+      const int64_t rtp_delta_us =
+          (dt_ticks / 90) * 1000 + ((dt_ticks % 90) * 1000) / 90;
+      const TimeDelta delay_delta =
+          (receive_time - *inbound_->prev_frame_arrival) -
+          TimeDelta::Micros(rtp_delta_us);
+      inbound_->jitter_estimator.UpdateEstimate(
+          delay_delta, fsize - *inbound_->prev_frame_size, fsize, false);
+      inbound_->prev_jitter_unwrapped_ts = unwrapped_j_ts;
+      inbound_->prev_frame_arrival = receive_time;
+      inbound_->prev_frame_size = fsize;
+    }
+    if (is_recovered) {
+      inbound_->jitter_estimator.FrameNacked();
+    }
     if (raw_f.playout_delay.has_value()) {
       inbound_->vcm_timing.SetPlayoutDelay(*raw_f.playout_delay);
     }
@@ -1980,6 +2317,21 @@ void WebRtcP2pBackend::OnDecryptedRtcpPacket(
           }
           for (const auto& rr : parsed.receiver_reports) {
             apply_report_blocks(rr.report_blocks);
+          }
+        }
+
+        // 处理对端回传的 draft-alvestrand-rmcat-remb 最大接收码率通告（PSFB FMT=15）。
+        for (const auto& remb : parsed.rembs) {
+          const bool applies_to_us =
+              remb.ssrcs.empty() ||
+              std::find(remb.ssrcs.begin(), remb.ssrcs.end(), local_m_ssrc) !=
+                  remb.ssrcs.end();
+          if (applies_to_us && remb.bitrate_bps > 0) {
+            constexpr uint64_t kMaxSafeBps = 1'000'000'000ULL;
+            const int64_t capped_bps =
+                static_cast<int64_t>(std::min(remb.bitrate_bps, kMaxSafeBps));
+            ApplyNetworkControlUpdate(p2p_cc_->OnRemoteBitrateReport(
+                receive_time, DataRate::BitsPerSec(capped_bps)));
           }
         }
 
@@ -2122,6 +2474,9 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
     const uint32_t local_m_ssrc =
         outbound_.media_ssrc.load(std::memory_order_relaxed);
     if (inbound_) {
+      DrainDecodableFramesOnWorker();
+    }
+    if (inbound_) {
       inbound_->nack_module.UpdateRtt(effective_rtt);
       bool need_kf = false;
       auto nacks = inbound_->nack_module.ProcessNacks(now, &need_kf);
@@ -2170,7 +2525,8 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
           inbound_->max_wire_unwrapped_seq.has_value()) {
         const int64_t cur_max = *inbound_->max_wire_unwrapped_seq;
         const uint64_t cur_pkts = inbound_->wire_media_packets_received;
-        if (inbound_->prev_rr_max_seq >= 0 &&
+        uint8_t interval_fraction_lost = 0;
+        if (inbound_->prev_rr_max_seq >= -1 &&
             cur_max > inbound_->prev_rr_max_seq) {
           const int64_t expected_interval = cur_max - inbound_->prev_rr_max_seq;
           const int64_t rx_interval =
@@ -2182,27 +2538,41 @@ void WebRtcP2pBackend::OnWorkerPeriodicTick() {
                   static_cast<float>(expected_interval),
               0.0f, 1.0f);
           inbound_->latest_downlink_loss = downlink_loss;
-
-          RtcpReportBlock rb;
-          rb.source_ssrc = inbound_->media_ssrc;
-          rb.fraction_lost =
-              static_cast<uint8_t>(std::lround(downlink_loss * 255.0f));
-          rb.extended_high_seq_num = static_cast<uint32_t>(cur_max & 0xFFFFFFFF);
-          if (inbound_->last_remote_sr_compact_ntp != 0 &&
-              inbound_->last_remote_sr_rx_time.IsFinite() &&
-              now >= inbound_->last_remote_sr_rx_time) {
-            rb.last_sr = inbound_->last_remote_sr_compact_ntp;
-            const int64_t dlsr_us =
-                (now - inbound_->last_remote_sr_rx_time).us();
-            rb.delay_since_last_sr = static_cast<uint32_t>(
-                std::min<uint64_t>(0xFFFFFFFFULL,
-                                   (static_cast<uint64_t>(dlsr_us) * 65536ULL) /
-                                       1'000'000ULL));
-          }
-          rblocks.push_back(rb);
+          interval_fraction_lost = static_cast<uint8_t>(std::clamp<int64_t>(
+              (lost_interval * 256) / expected_interval, 0, 255));
         } else {
-          downlink_loss = inbound_->latest_downlink_loss;
+          // RFC 3550 附录 A.3：当前报告区间无新期望包时 fraction_lost 必须置 0，避免对端重复触发丢包降码。
+          downlink_loss = 0.0f;
+          inbound_->latest_downlink_loss = 0.0f;
+          interval_fraction_lost = 0;
         }
+
+        const int64_t base_seq =
+            inbound_->base_wire_unwrapped_seq.value_or(cur_max);
+        const int64_t expected_total = std::max<int64_t>(1, cur_max - base_seq + 1);
+        const int64_t cum_lost = std::clamp<int64_t>(
+            expected_total - static_cast<int64_t>(cur_pkts), -0x800000,
+            0x7FFFFF);
+
+        RtcpReportBlock rb;
+        rb.source_ssrc = inbound_->media_ssrc;
+        rb.fraction_lost = interval_fraction_lost;
+        rb.cumulative_lost = static_cast<int32_t>(cum_lost);
+        rb.extended_high_seq_num = static_cast<uint32_t>(cur_max & 0xFFFFFFFF);
+        rb.jitter = static_cast<uint32_t>(std::min<double>(
+            4294967295.0, std::max(0.0, std::round(inbound_->rfc3550_jitter_ticks))));
+        if (inbound_->last_remote_sr_compact_ntp != 0 &&
+            inbound_->last_remote_sr_rx_time.IsFinite() &&
+            now >= inbound_->last_remote_sr_rx_time) {
+          rb.last_sr = inbound_->last_remote_sr_compact_ntp;
+          const int64_t dlsr_us =
+              (now - inbound_->last_remote_sr_rx_time).us();
+          rb.delay_since_last_sr = static_cast<uint32_t>(
+              std::min<uint64_t>(0xFFFFFFFFULL,
+                                 (static_cast<uint64_t>(dlsr_us) * 65536ULL) /
+                                     1'000'000ULL));
+        }
+        rblocks.push_back(rb);
         inbound_->prev_rr_max_seq = cur_max;
         inbound_->prev_rr_pkts = cur_pkts;
       }

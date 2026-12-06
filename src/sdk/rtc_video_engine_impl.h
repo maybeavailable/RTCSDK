@@ -30,6 +30,7 @@ class RtcVideoEngineImpl final : public RtcVideoEngine,
                const std::string& local_peer_id) override;
   int LeaveRoom() override;
   int PushVideoFrame(const rtc_encoded_frame_t& frame) override;
+  int ReportDecodeTime(uint32_t decode_time_us) override;
   int SubscribeTrack(const std::string& remote_track_id,
                      rtc_stream_layer_e preferred_layer) override;
   int SwitchSubscribedLayer(const std::string& remote_track_id,

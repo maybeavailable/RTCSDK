@@ -44,6 +44,7 @@ struct EncodedVideoFrame {
   VideoCodec codec = VideoCodec::kH264;
   SpatialLayer layer = SpatialLayer::kHigh;
   FrameDependencyMetadata dep;
+  Timestamp render_time = Timestamp::MinusInfinity();
 };
 
 struct LayerAllocation {

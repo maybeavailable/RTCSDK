@@ -144,6 +144,7 @@ class ISessionBackend {
 
   virtual int SendEncodedFrame(EncodedVideoFrame frame) = 0;
   virtual void SetLayerActive(SpatialLayer /*layer*/, bool /*active*/) {}
+  virtual void ReportDecodeTime(TimeDelta /*decode_time*/) {}
 
   virtual int SubscribeRemoteTrack(const std::string& track_id,
                                    SpatialLayer preferred_layer) = 0;

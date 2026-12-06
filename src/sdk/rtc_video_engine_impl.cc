@@ -135,21 +135,28 @@ int RtcVideoEngineImpl::JoinRoom(const std::string& room_id,
 }
 
 int RtcVideoEngineImpl::LeaveRoom() {
-  std::lock_guard<std::mutex> lock(lifecycle_mu_);
-  const bool was_joined = joined_.exchange(false, std::memory_order_acq_rel);
-  const bool was_direct =
-      direct_sdp_active_.exchange(false, std::memory_order_acq_rel);
-  if (!was_joined && !was_direct) {
-    return RTC_OK;
-  }
-  RTC_LOG(kInfo) << "Leaving session";
-  if (backend_) {
-    backend_->StopSession();
-  }
   {
-    std::lock_guard<std::mutex> bwe_lock(bwe_alloc_mu_);
-    has_last_allocation_ = false;
-    last_allocation_ = VideoBitrateAllocation{};
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
+    const bool was_joined = joined_.exchange(false, std::memory_order_acq_rel);
+    const bool was_direct =
+        direct_sdp_active_.exchange(false, std::memory_order_acq_rel);
+    if (!was_joined && !was_direct) {
+      return RTC_OK;
+    }
+    RTC_LOG(kInfo) << "Leaving session";
+    if (backend_) {
+      backend_->StopSession();
+    }
+    // 立即使旧会话排入 callback 队列但尚未执行的事件失效，防止残留回调泄漏至下一轮 JoinRoom 会话。
+    cb_safety_.Reset(PendingTaskSafetyFlag::CreateDetached());
+    {
+      std::lock_guard<std::mutex> bwe_lock(bwe_alloc_mu_);
+      has_last_allocation_ = false;
+      last_allocation_ = VideoBitrateAllocation{};
+    }
+  }
+  if (!queues_->callback()->IsCurrent()) {
+    queues_->callback()->Invoke([]() {});
   }
   return RTC_OK;
 }
@@ -193,6 +200,16 @@ int RtcVideoEngineImpl::PushVideoFrame(const rtc_encoded_frame_t& frame) {
   internal.dep.discardable = frame.is_keyframe ? false : frame.discardable;
 
   return backend_->SendEncodedFrame(std::move(internal));
+}
+
+int RtcVideoEngineImpl::ReportDecodeTime(uint32_t decode_time_us) {
+  if (!backend_) {
+    return RTC_ERR_NOT_INITIALIZED;
+  }
+  const int64_t clamped_us =
+      std::clamp<int64_t>(static_cast<int64_t>(decode_time_us), 0, 50'000);
+  backend_->ReportDecodeTime(TimeDelta::Micros(clamped_us));
+  return RTC_OK;
 }
 
 int RtcVideoEngineImpl::SubscribeTrack(const std::string& remote_track_id,
@@ -449,12 +466,16 @@ void RtcVideoEngineImpl::OnBackendDecodableFrame(const std::string& peer_id,
         c_frame.data = f.data.data();
         c_frame.size = f.data.size();
         c_frame.capture_ts_us = static_cast<uint64_t>(
-            f.capture_time.IsFinite() ? f.capture_time.us() : 0);
+            f.capture_time.IsFinite() ? std::max<int64_t>(0, f.capture_time.us())
+                                      : 0);
         c_frame.is_keyframe = f.dep.is_keyframe;
         c_frame.layer = (f.layer == SpatialLayer::kLow) ? RTC_STREAM_LAYER_LOW
                                                         : RTC_STREAM_LAYER_HIGH;
         c_frame.temporal_id = f.dep.temporal_id;
         c_frame.discardable = f.dep.discardable;
+        c_frame.render_ts_us = static_cast<uint64_t>(
+            f.render_time.IsFinite() ? std::max<int64_t>(0, f.render_time.us())
+                                     : 0);
         obs->OnRemoteEncodedFrame(peer_id, track_id, c_frame);
       }));
 }

@@ -1606,14 +1606,34 @@ std::optional<EncodedVideoFrame> LocFramePackager::UnpackObject(
 
 // ======================= MoqBweAdapter 带宽估计适配器 =======================
 
-MoqBweAdapter::MoqBweAdapter(DataRate min_bitrate, DataRate max_bitrate)
-    : min_bitrate_(min_bitrate), max_bitrate_(max_bitrate) {}
+MoqBweAdapter::MoqBweAdapter(DataRate min_bitrate,
+                             DataRate max_bitrate,
+                             DataRate start_bitrate)
+    : min_bitrate_(min_bitrate),
+      max_bitrate_(max_bitrate),
+      start_bitrate_(start_bitrate) {}
 
 TargetTransferRate MoqBweAdapter::ConvertSnapshot(
     const QuicCongestionSnapshot& snap) const {
   std::lock_guard<std::mutex> lock(mu_);
   const TimeDelta rtt = std::max(TimeDelta::Millis(2), snap.smoothed_rtt);
   const DataRate cwnd_rate = snap.cwnd / rtt;
+  // 冷启动首轮 RTT 尚未取得真实送达率采样前，锚定 EngineConfig::start_bitrate_bps 作为初始编码目标。
+  if (start_bitrate_ > DataRate::Zero() &&
+      snap.delivery_rate == DataRate::Zero() && snap.packets_sent < 12 &&
+      snap.packets_lost == 0) {
+    const DataRate init_target =
+        std::clamp(start_bitrate_, min_bitrate_, max_bitrate_);
+    TargetTransferRate init_msg;
+    init_msg.at_time = snap.timestamp;
+    init_msg.target_rate = init_target;
+    init_msg.stable_target_rate = init_target * 0.92;
+    init_msg.rtt = rtt;
+    init_msg.loss_rate_ratio = 0.0;
+    init_msg.network_estimate.update_time = snap.timestamp;
+    init_msg.network_estimate.link_capacity = init_target;
+    return init_msg;
+  }
   // 优先采用当前可插拔 QUIC 拥塞控制模块的带宽估计值（如 BBRv1/BBRv2 的瓶颈带宽滤波器），
   // 并以 1.0 倍 cwnd/RTT 作为上限，避免流缓冲区膨胀。
   DataRate target = (snap.cc_bandwidth_estimate > DataRate::Zero())
@@ -1797,7 +1817,8 @@ MoqRelayBackend::MoqRelayBackend(Clock* clock,
                                : BuildDefaultMoqTransportEngine(
                                      clock, queues, config, parsed_url_)),
       bwe_adapter_(DataRate::BitsPerSec(config.min_bitrate_bps),
-                   DataRate::BitsPerSec(config.max_bitrate_bps)),
+                   DataRate::BitsPerSec(config.max_bitrate_bps),
+                   DataRate::BitsPerSec(config.start_bitrate_bps)),
       work_checker_(queues->worker()),
       safety_(PendingTaskSafetyFlag::CreateDetached()) {
   if (quic_engine_) {
@@ -2133,6 +2154,15 @@ void MoqRelayBackend::OnQuicDisconnected(int error_code) {
       dch.ordered_stream_id.reset();
       dch.ordered_prev_obj_id.reset();
     }
+    for (auto& [tid, sub_ctx] : subscriptions_) {
+      (void)tid;
+      if (sub_ctx) {
+        sub_ctx->low_req_stream_id.reset();
+        sub_ctx->high_req_stream_id.reset();
+        sub_ctx->low_track_alias.reset();
+        sub_ctx->high_track_alias.reset();
+      }
+    }
 
     if (!session_started_) {
       return;
@@ -2424,13 +2454,28 @@ int MoqRelayBackend::SendEncodedFrame(EncodedVideoFrame frame) {
   return RTC_OK;
 }
 
+void MoqRelayBackend::ReportDecodeTime(TimeDelta decode_time) {
+  queues_->worker()->PostTask(SafeTask(safety_.flag(), [this, decode_time]() {
+    RTC_DCHECK_RUN_ON(&work_checker_);
+    for (auto& [_, sub] : subscriptions_) {
+      if (sub) {
+        sub->vcm_timing.StopDecodeTimer(decode_time);
+      }
+    }
+  }));
+}
+
 void MoqRelayBackend::SendSubscribePairForTrack(SubscribedTrackContext* ctx) {
   if (ctx == nullptr || !connected_ || !quic_engine_) {
     return;
   }
   // 使用 draft-17 标准 SUBSCRIBE + FORWARD(0/1) 双空间层双向请求流订阅，支持零间隙 GOP 对齐层切换。
-  auto open_layer_sub = [&](SpatialLayer layer, OutboundRequestKind kind) {
+  auto open_layer_sub = [&](SpatialLayer layer,
+                            OutboundRequestKind kind) -> std::optional<uint64_t> {
     const uint64_t sid = quic_engine_->OpenBidirectionalStream();
+    if (sid == std::numeric_limits<uint64_t>::max()) {
+      return std::nullopt;
+    }
     MoqControlMessage sub;
     sub.type = MoqControlMessageType::kSubscribe;
     sub.request_id = AllocateClientRequestId();
@@ -2473,11 +2518,14 @@ int MoqRelayBackend::SubscribeRemoteTrack(const std::string& track_id,
         if (old_it != subscriptions_.end()) {
           SubscribedTrackContext* old_ctx = old_it->second.get();
           if (connected_ && quic_engine_) {
-            for (uint64_t sid :
+            for (const auto& opt_sid :
                  {old_ctx->low_req_stream_id, old_ctx->high_req_stream_id}) {
-              quic_engine_->StopSending(sid, 0);
-              quic_engine_->ResetStream(sid, 0);
-              outbound_requests_.erase(sid);
+              if (!opt_sid.has_value()) {
+                continue;
+              }
+              quic_engine_->StopSending(*opt_sid, 0);
+              quic_engine_->ResetStream(*opt_sid, 0);
+              outbound_requests_.erase(*opt_sid);
             }
           }
           if (old_ctx->low_track_alias.has_value()) {
@@ -2545,28 +2593,32 @@ int MoqRelayBackend::SwitchSubscribedLayer(const std::string& track_id,
                 : 0;
 
         // 在目标空间层的 SUBSCRIBE 双向流上发送 REQUEST_UPDATE(FORWARD=1, NEW_GROUP_REQUEST)，
-        // 并在旧空间层的双向流上发送 REQUEST_UPDATE(FORWARD=0)。
-        MoqControlMessage activate_upd;
-        activate_upd.type = MoqControlMessageType::kRequestUpdate;
-        activate_upd.request_id = AllocateClientRequestId();
-        activate_upd.parameters.forward = 1;
-        activate_upd.parameters.new_group_request = next_grp_req;
-
-        MoqControlMessage pause_upd;
-        pause_upd.type = MoqControlMessageType::kRequestUpdate;
-        pause_upd.request_id = AllocateClientRequestId();
-        pause_upd.parameters.forward = 0;
-
-        const uint64_t active_sid = (preferred_layer == SpatialLayer::kHigh)
-                                        ? ctx->high_req_stream_id
-                                        : ctx->low_req_stream_id;
-        const uint64_t paused_sid = (preferred_layer == SpatialLayer::kHigh)
-                                        ? ctx->low_req_stream_id
-                                        : ctx->high_req_stream_id;
-        quic_engine_->WriteStream(active_sid, activate_upd.Encode(),
-                                  /*fin=*/false);
-        quic_engine_->WriteStream(paused_sid, pause_upd.Encode(),
-                                  /*fin=*/false);
+        // 并在旧空间层的双向流上发送 REQUEST_UPDATE(FORWARD=0)；仅对仍存活的请求流分配 Request ID。
+        const auto active_sid = (preferred_layer == SpatialLayer::kHigh)
+                                    ? ctx->high_req_stream_id
+                                    : ctx->low_req_stream_id;
+        const auto paused_sid = (preferred_layer == SpatialLayer::kHigh)
+                                    ? ctx->low_req_stream_id
+                                    : ctx->high_req_stream_id;
+        if (active_sid.has_value() &&
+            outbound_requests_.find(*active_sid) != outbound_requests_.end()) {
+          MoqControlMessage activate_upd;
+          activate_upd.type = MoqControlMessageType::kRequestUpdate;
+          activate_upd.request_id = AllocateClientRequestId();
+          activate_upd.parameters.forward = 1;
+          activate_upd.parameters.new_group_request = next_grp_req;
+          quic_engine_->WriteStream(*active_sid, activate_upd.Encode(),
+                                    /*fin=*/false);
+        }
+        if (paused_sid.has_value() &&
+            outbound_requests_.find(*paused_sid) != outbound_requests_.end()) {
+          MoqControlMessage pause_upd;
+          pause_upd.type = MoqControlMessageType::kRequestUpdate;
+          pause_upd.request_id = AllocateClientRequestId();
+          pause_upd.parameters.forward = 0;
+          quic_engine_->WriteStream(*paused_sid, pause_upd.Encode(),
+                                    /*fin=*/false);
+        }
 
         RTC_LOG(kInfo) << "MOQT draft-17 sent REQUEST_UPDATE layer switch on "
                        << canonical_id << " -> "
@@ -2587,10 +2639,14 @@ int MoqRelayBackend::UnsubscribeRemoteTrack(const std::string& track_id) {
     SubscribedTrackContext* ctx = it->second.get();
     if (connected_ && quic_engine_) {
       // draft-17 第 5.1 节：订阅端通过发送 STOP_SENDING / RESET_STREAM 终止双向请求流以取消订阅。
-      for (uint64_t sid : {ctx->low_req_stream_id, ctx->high_req_stream_id}) {
-        quic_engine_->StopSending(sid, 0);
-        quic_engine_->ResetStream(sid, 0);
-        outbound_requests_.erase(sid);
+      for (const auto& opt_sid :
+           {ctx->low_req_stream_id, ctx->high_req_stream_id}) {
+        if (!opt_sid.has_value()) {
+          continue;
+        }
+        quic_engine_->StopSending(*opt_sid, 0);
+        quic_engine_->ResetStream(*opt_sid, 0);
+        outbound_requests_.erase(*opt_sid);
       }
     }
     if (ctx->low_track_alias.has_value()) {
@@ -2615,17 +2671,22 @@ int MoqRelayBackend::RequestRemoteKeyFrame(const std::string& track_id) {
       return;
     }
     SubscribedTrackContext* ctx = it->second.get();
-    const uint64_t active_sid = (ctx->preferred_layer == SpatialLayer::kLow)
-                                    ? ctx->low_req_stream_id
-                                    : ctx->high_req_stream_id;
+    const auto active_sid = (ctx->preferred_layer == SpatialLayer::kLow)
+                                ? ctx->low_req_stream_id
+                                : ctx->high_req_stream_id;
+    if (!active_sid.has_value() ||
+        outbound_requests_.find(*active_sid) == outbound_requests_.end()) {
+      return;
+    }
     // draft-17 第 9.3.11 节：在订阅双向流上发送携带 NEW_GROUP_REQUEST 参数的 REQUEST_UPDATE 请求新关键帧组。
+    ctx->last_kf_req_sent = clock_->CurrentTime();
     MoqControlMessage upd;
     upd.type = MoqControlMessageType::kRequestUpdate;
     upd.request_id = AllocateClientRequestId();
     upd.parameters.new_group_request =
         ctx->has_received_group ? (ctx->largest_group_seen + 1) : 0;
     ++keyframe_requests_sent_;
-    quic_engine_->WriteStream(active_sid, upd.Encode(), /*fin=*/false);
+    quic_engine_->WriteStream(*active_sid, upd.Encode(), /*fin=*/false);
   }));
   return RTC_OK;
 }
@@ -3884,6 +3945,17 @@ void MoqRelayBackend::HandleInboundUnidirectionalData(
           frame->dep.frame_id <= *sub_ctx->last_inserted_frame_id;
       if (spatial_switched || frame_id_reset || history_backward) {
         sub_ctx->frame_buffer.Clear();
+        sub_ctx->next_playout_wakeup = Timestamp::PlusInfinity();
+        sub_ctx->active_playout_timer_token = 0;
+      }
+      if (frame_id_reset || history_backward) {
+        sub_ctx->vcm_timing.Reset(now);
+        sub_ctx->jitter_estimator.Reset();
+        sub_ctx->jitter_ts_unwrapper.Reset();
+        sub_ctx->prev_jitter_unwrapped_ts.reset();
+        sub_ctx->prev_recv_time.reset();
+        sub_ctx->prev_frame_size.reset();
+        sub_ctx->first_frame_rendered = false;
       }
       if (spatial_switched) {
         const size_t prev_sidx = 1 - sidx;
@@ -3910,19 +3982,45 @@ void MoqRelayBackend::HandleInboundUnidirectionalData(
     sub_ctx->last_inserted_frame_id = frame->dep.frame_id;
 
     const DataSize fsize = DataSize::Bytes(frame->data.size());
-    if (sub_ctx->prev_recv_time.has_value() &&
-        sub_ctx->prev_frame_size.has_value()) {
-      sub_ctx->jitter_estimator.UpdateEstimate(
-          now - *sub_ctx->prev_recv_time, fsize - *sub_ctx->prev_frame_size,
-          fsize, false);
+    int64_t unwrapped_j_ts =
+        sub_ctx->jitter_ts_unwrapper.Unwrap(frame->rtp_timestamp);
+    if (sub_ctx->prev_jitter_unwrapped_ts.has_value()) {
+      const int64_t j_jump =
+          unwrapped_j_ts - *sub_ctx->prev_jitter_unwrapped_ts;
+      if (j_jump < -90'000LL || j_jump > 900'000LL) {
+        sub_ctx->jitter_ts_unwrapper.Reset();
+        unwrapped_j_ts =
+            sub_ctx->jitter_ts_unwrapper.Unwrap(frame->rtp_timestamp);
+        sub_ctx->prev_jitter_unwrapped_ts.reset();
+      }
     }
-    sub_ctx->prev_recv_time = now;
-    sub_ctx->prev_frame_size = fsize;
+    if (!sub_ctx->prev_jitter_unwrapped_ts.has_value()) {
+      sub_ctx->prev_jitter_unwrapped_ts = unwrapped_j_ts;
+      sub_ctx->prev_recv_time = now;
+      sub_ctx->prev_frame_size = fsize;
+    } else if (unwrapped_j_ts > *sub_ctx->prev_jitter_unwrapped_ts &&
+               sub_ctx->prev_recv_time.has_value() &&
+               sub_ctx->prev_frame_size.has_value()) {
+      const int64_t dt_ticks =
+          unwrapped_j_ts - *sub_ctx->prev_jitter_unwrapped_ts;
+      const int64_t rtp_delta_us =
+          (dt_ticks / 90) * 1000 + ((dt_ticks % 90) * 1000) / 90;
+      const TimeDelta delay_delta =
+          (now - *sub_ctx->prev_recv_time) - TimeDelta::Micros(rtp_delta_us);
+      sub_ctx->jitter_estimator.UpdateEstimate(
+          delay_delta, fsize - *sub_ctx->prev_frame_size, fsize, false);
+      sub_ctx->prev_jitter_unwrapped_ts = unwrapped_j_ts;
+      sub_ctx->prev_recv_time = now;
+      sub_ctx->prev_frame_size = fsize;
+    }
+    sub_ctx->vcm_timing.SetJitterDelay(
+        sub_ctx->jitter_estimator.GetJitterEstimate(0.0, TimeDelta::Zero()));
     sub_ctx->vcm_timing.IncomingTimestamp(frame->rtp_timestamp, now);
 
     AssembledRtpFrame rtp_frame;
     rtp_frame.rtp_timestamp = frame->rtp_timestamp;
     rtp_frame.received_time = now;
+    rtp_frame.sender_capture_time = frame->capture_time;
     rtp_frame.codec = frame->codec;
     rtp_frame.is_keyframe = frame->dep.is_keyframe;
     rtp_frame.dep = frame->dep;
@@ -3979,14 +4077,96 @@ void MoqRelayBackend::DrainDecodableFrames(SubscribedTrackContext* sub) {
     if (sit == subscriptions_.end()) {
       break;
     }
-    auto dec = sit->second->frame_buffer.ExtractNextDecodableFrame();
+    SubscribedTrackContext* cur = sit->second.get();
+    const auto next_rtp_ts = cur->frame_buffer.NextDecodableRtpTimestamp();
+    if (!next_rtp_ts.has_value()) {
+      break;
+    }
+
+    const Timestamp now = clock_->CurrentTime();
+    Timestamp render_time = cur->vcm_timing.RenderTime(*next_rtp_ts, now);
+    TimeDelta wait_time = TimeDelta::Zero();
+    if (!cur->first_frame_rendered) {
+      // 首帧零等待立即送解，兼顾低首帧出屏耗时（TTFF）与后续平滑播放。
+      render_time = now;
+    } else {
+      wait_time = cur->vcm_timing.MaxWaitingTime(render_time, now);
+      const TimeDelta max_reasonable_wait = std::max(
+          TimeDelta::Millis(500),
+          cur->vcm_timing.TargetVideoDelay() + TimeDelta::Millis(250));
+      if (wait_time > max_reasonable_wait) {
+        cur->vcm_timing.Reset(now);
+        cur->vcm_timing.IncomingTimestamp(*next_rtp_ts, now);
+        render_time = cur->vcm_timing.RenderTime(*next_rtp_ts, now);
+        wait_time = TimeDelta::Zero();
+      }
+      if (cur->frame_buffer.Size() > 16) {
+        wait_time = TimeDelta::Zero();
+      }
+    }
+
+    if (wait_time > TimeDelta::Micros(500)) {
+      const Timestamp wakeup = now + wait_time;
+      if (!cur->next_playout_wakeup.IsFinite() ||
+          wakeup + TimeDelta::Micros(500) < cur->next_playout_wakeup) {
+        cur->next_playout_wakeup = wakeup;
+        const uint64_t token = ++next_playout_timer_token_;
+        cur->active_playout_timer_token = token;
+        queues_->worker()->PostDelayedTask(
+            SafeTask(safety_.flag(),
+                     [this, track_id, token]() {
+                       RTC_DCHECK_RUN_ON(&work_checker_);
+                       if (!connected_) {
+                         return;
+                       }
+                       const auto it = subscriptions_.find(track_id);
+                       if (it == subscriptions_.end() ||
+                           it->second->active_playout_timer_token != token) {
+                         return;
+                       }
+                       it->second->next_playout_wakeup =
+                           Timestamp::PlusInfinity();
+                       it->second->active_playout_timer_token = 0;
+                       DrainDecodableFrames(it->second.get());
+                     }),
+            wait_time);
+      }
+      break;
+    }
+
+    cur->next_playout_wakeup = Timestamp::PlusInfinity();
+    cur->active_playout_timer_token = 0;
+
+    const bool fast_forwarded =
+        (cur->frame_buffer.Size() > 16 &&
+         cur->frame_buffer.HasContinuousKeyframe());
+    std::optional<AssembledRtpFrame> dec =
+        fast_forwarded ? cur->frame_buffer.FastForwardToLatestKeyframe()
+                       : cur->frame_buffer.ExtractNextDecodableFrame();
     if (!dec.has_value()) {
       break;
     }
+    if (fast_forwarded && cur->first_frame_rendered) {
+      render_time = cur->vcm_timing.RenderTime(dec->rtp_timestamp, now);
+    }
+    cur->first_frame_rendered = true;
+
+    Timestamp effective_render = std::max(now, render_time);
+    if (!cur->vcm_timing.IsZeroPlayoutDelay() &&
+        cur->last_emitted_render_time.IsFinite() &&
+        effective_render < cur->last_emitted_render_time) {
+      effective_render = cur->last_emitted_render_time;
+    }
+    cur->last_emitted_render_time = effective_render;
+
     ++frames_decoded_;
     EncodedVideoFrame out;
     out.data = std::move(dec->annexb_bitstream);
-    out.capture_time = dec->received_time;
+    out.capture_time =
+        (dec->sender_capture_time.IsFinite() && dec->sender_capture_time.us() > 0)
+            ? dec->sender_capture_time
+            : dec->received_time;
+    out.render_time = effective_render;
     out.rtp_timestamp = dec->rtp_timestamp;
     out.codec = dec->codec;
     out.layer = static_cast<SpatialLayer>(dec->dep.spatial_id);
@@ -4015,9 +4195,28 @@ void MoqRelayBackend::OnPeriodicMaintenanceTick() {
       }
       ttl_data_streams_.erase(ttl_data_streams_.begin());
     }
-    for (auto& [track_id, sub] : subscriptions_) {
-      if (sub->frame_buffer.IsCorruptedOrStalled(now, TimeDelta::Millis(250))) {
-        RequestRemoteKeyFrame(track_id);
+    std::vector<std::string> sub_ids;
+    sub_ids.reserve(subscriptions_.size());
+    for (const auto& [track_id, _] : subscriptions_) {
+      sub_ids.push_back(track_id);
+    }
+    for (const auto& track_id : sub_ids) {
+      const auto it = subscriptions_.find(track_id);
+      if (it == subscriptions_.end()) {
+        continue;
+      }
+      DrainDecodableFrames(it->second.get());
+      const auto it2 = subscriptions_.find(track_id);
+      if (it2 != subscriptions_.end() &&
+          it2->second->frame_buffer.IsCorruptedOrStalled(
+              now, TimeDelta::Millis(250))) {
+        const TimeDelta kf_cooldown =
+            std::max(TimeDelta::Millis(200), snap.smoothed_rtt);
+        if (!it2->second->last_kf_req_sent.IsFinite() ||
+            (now - it2->second->last_kf_req_sent) >= kf_cooldown) {
+          it2->second->last_kf_req_sent = now;
+          RequestRemoteKeyFrame(track_id);
+        }
       }
     }
 

@@ -30,6 +30,7 @@ struct AssembledRtpFrame {
   uint16_t last_seq_num = 0;
   uint32_t rtp_timestamp = 0;
   Timestamp received_time = Timestamp::MinusInfinity();
+  Timestamp sender_capture_time = Timestamp::MinusInfinity();
   VideoCodec codec = VideoCodec::kH264;
   bool is_keyframe = false;
   std::optional<PlayoutDelayLimits> playout_delay;
@@ -189,7 +190,11 @@ class VCMJitterEstimator {
                       DataSize frame_size_delta,
                       DataSize current_frame_size,
                       bool incomplete_frame = false);
-  void FrameNacked() { nack_count_ = std::min(nack_count_ + 1, 5); }
+  void FrameNacked() {
+    nack_count_ = std::min(nack_count_ + 1, 5);
+    consecutive_clean_frames_ = 0;
+  }
+  int nack_count() const { return nack_count_; }
   TimeDelta GetJitterEstimate(double rtt_multiplier, TimeDelta rtt) const;
 
  private:
@@ -202,6 +207,7 @@ class VCMJitterEstimator {
   double avg_noise_ms_ = 0.0;
   double var_noise_ms2_ = 4.0;
   uint32_t startup_count_ = 0;
+  uint32_t consecutive_clean_frames_ = 0;
   int nack_count_ = 0;
 };
 
@@ -212,11 +218,16 @@ class VCMTiming {
   void Reset(Timestamp now);
   void SetJitterDelay(TimeDelta jitter_delay);
   void SetPlayoutDelay(PlayoutDelayLimits limits);
+  void StopDecodeTimer(TimeDelta decode_time);
   void IncomingTimestamp(uint32_t rtp_timestamp, Timestamp now);
 
   Timestamp RenderTime(uint32_t frame_timestamp, Timestamp now) const;
   TimeDelta MaxWaitingTime(Timestamp render_time, Timestamp now) const;
   TimeDelta TargetVideoDelay() const;
+  TimeDelta EstimatedDecodeTime() const { return estimated_decode_time_; }
+  bool IsZeroPlayoutDelay() const {
+    return zero_playout_delay_ || max_playout_delay_.IsZero();
+  }
 
  private:
   TimestampExtrapolator ts_extrapolator_;
@@ -225,6 +236,7 @@ class VCMTiming {
   TimeDelta min_playout_delay_ = TimeDelta::Zero();
   TimeDelta max_playout_delay_ = TimeDelta::Millis(1000);
   TimeDelta estimated_decode_time_ = TimeDelta::Millis(5);
+  std::deque<int64_t> decode_samples_us_;
 };
 
 class FrameBuffer3 {
@@ -237,6 +249,7 @@ class FrameBuffer3 {
   void InsertFrame(AssembledRtpFrame frame);
 
   std::optional<AssembledRtpFrame> ExtractNextDecodableFrame();
+  std::optional<AssembledRtpFrame> FastForwardToLatestKeyframe();
   std::optional<uint32_t> NextDecodableRtpTimestamp() const;
   bool HasContinuousKeyframe() const;
   bool IsCorruptedOrStalled(Timestamp now, TimeDelta max_wait) const;

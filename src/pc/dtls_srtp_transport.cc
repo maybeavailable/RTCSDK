@@ -1111,6 +1111,11 @@ std::string PureVideoSdpDescription::Serialize() const {
       sdp << "a=extmap:" << static_cast<int>(m.ext_map.playout_delay_id)
           << " http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n";
     }
+    if (m.ext_map.dependency_descriptor_id != 0) {
+      sdp << "a=extmap:"
+          << static_cast<int>(m.ext_map.dependency_descriptor_id)
+          << " urn:rtc-sdk:rtp-hdrext:compact-frame-dependency-01\r\n";
+    }
 
     if (m.direction_send && m.direction_recv) {
       sdp << "a=sendrecv\r\n";
@@ -1203,8 +1208,8 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     std::string proto = "UDP/TLS/RTP/SAVPF";
     std::string first_fmt = "96";
     std::vector<uint8_t> h264_pts;
-    std::optional<uint8_t> preferred_h264_cb_pt;
-    std::optional<uint8_t> preferred_h264_pm1_pt;
+    std::vector<uint8_t> h264_cb_pts;
+    std::vector<uint8_t> h264_pm1_pts;
     std::map<uint8_t, std::string> pt_to_profile_level_id;
     std::vector<uint8_t> h265_pts;
     std::map<uint8_t, uint8_t> apt_to_rtx_pt;
@@ -1276,14 +1281,47 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       uri = uri.substr(0, trailing_sp);
     }
 
+    const uint8_t eid = static_cast<uint8_t>(ext_id);
+    auto clear_conflicting_id = [eid](RtpHeaderExtensionMap* m) {
+      if (m->transport_sequence_number_id == eid) {
+        m->transport_sequence_number_id = 0;
+      }
+      if (m->absolute_send_time_id == eid) {
+        m->absolute_send_time_id = 0;
+      }
+      if (m->mid_id == eid) {
+        m->mid_id = 0;
+      }
+      if (m->rid_id == eid) {
+        m->rid_id = 0;
+      }
+      if (m->repaired_rid_id == eid) {
+        m->repaired_rid_id = 0;
+      }
+      if (m->playout_delay_id == eid) {
+        m->playout_delay_id = 0;
+      }
+      if (m->dependency_descriptor_id == eid) {
+        m->dependency_descriptor_id = 0;
+      }
+    };
+
     if (uri.find("transport-wide-cc-extensions-01") != std::string_view::npos) {
-      target_map->transport_sequence_number_id = static_cast<uint8_t>(ext_id);
+      clear_conflicting_id(target_map);
+      target_map->transport_sequence_number_id = eid;
     } else if (uri.find("abs-send-time") != std::string_view::npos) {
-      target_map->absolute_send_time_id = static_cast<uint8_t>(ext_id);
+      clear_conflicting_id(target_map);
+      target_map->absolute_send_time_id = eid;
     } else if (uri == "urn:ietf:params:rtp-hdrext:sdes:mid") {
-      target_map->mid_id = static_cast<uint8_t>(ext_id);
+      clear_conflicting_id(target_map);
+      target_map->mid_id = eid;
     } else if (uri.find("playout-delay") != std::string_view::npos) {
-      target_map->playout_delay_id = static_cast<uint8_t>(ext_id);
+      clear_conflicting_id(target_map);
+      target_map->playout_delay_id = eid;
+    } else if (uri.find("compact-frame-dependency-01") !=
+               std::string_view::npos) {
+      clear_conflicting_id(target_map);
+      target_map->dependency_descriptor_id = eid;
     }
     return true;
   };
@@ -1337,6 +1375,11 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       scratches.emplace_back();
       cur_m = &out.video_m_sections.back();
       cur_scratch = &scratches.back();
+      if (saw_session_extmap) {
+        // RFC 8285 第 5 节：媒体段默认继承会话级 a=extmap 映射，并允许媒体级同名或同 ID 属性覆写。
+        cur_scratch->parsed_ext_map = session_ext_map;
+        cur_scratch->saw_extmap = true;
+      }
       if (!proto_tok.empty()) {
         cur_scratch->proto = proto_tok;
       }
@@ -1616,17 +1659,14 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
           }
           const bool has_pm1 =
               lower_params.find("packetization-mode=1") != std::string::npos;
-          if (has_pm1 &&
-              !cur_scratch->preferred_h264_pm1_pt.has_value()) {
-            cur_scratch->preferred_h264_pm1_pt = static_cast<uint8_t>(pt);
-          }
-          if (has_pm1 &&
-              (lower_params.find("42e0") != std::string::npos ||
-               lower_params.find("4200") != std::string::npos ||
-               lower_params.find("4280") != std::string::npos ||
-               lower_params.find("42c0") != std::string::npos) &&
-              !cur_scratch->preferred_h264_cb_pt.has_value()) {
-            cur_scratch->preferred_h264_cb_pt = static_cast<uint8_t>(pt);
+          if (has_pm1) {
+            cur_scratch->h264_pm1_pts.push_back(static_cast<uint8_t>(pt));
+            if (lower_params.find("42e0") != std::string::npos ||
+                lower_params.find("4200") != std::string::npos ||
+                lower_params.find("4280") != std::string::npos ||
+                lower_params.find("42c0") != std::string::npos) {
+              cur_scratch->h264_cb_pts.push_back(static_cast<uint8_t>(pt));
+            }
           }
         }
       } else if (line.rfind("a=ssrc-group:FID ", 0) == 0) {
@@ -1704,7 +1744,7 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       m.ext_map = session_ext_map;
     } else {
       // RFC 8285 第 6 节：对端未提供任何 a=extmap 时禁止在 Answer 中单方面注入未协商的头部扩展。
-      m.ext_map = RtpHeaderExtensionMap{};
+      m.ext_map = RtpHeaderExtensionMap::Empty();
     }
 
     if (preferred_codec == VideoCodec::kH265 && !sc.h265_pts.empty()) {
@@ -1712,17 +1752,24 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       m.video_pt = sc.h265_pts.front();
     } else if (!sc.h264_pts.empty()) {
       m.codec = VideoCodec::kH264;
-      if (sc.preferred_h264_cb_pt.has_value() &&
-          std::find(sc.h264_pts.begin(), sc.h264_pts.end(),
-                    *sc.preferred_h264_cb_pt) != sc.h264_pts.end()) {
-        m.video_pt = *sc.preferred_h264_cb_pt;
-      } else if (sc.preferred_h264_pm1_pt.has_value() &&
-                 std::find(sc.h264_pts.begin(), sc.h264_pts.end(),
-                           *sc.preferred_h264_pm1_pt) != sc.h264_pts.end()) {
-        m.video_pt = *sc.preferred_h264_pm1_pt;
-      } else {
-        m.video_pt = sc.h264_pts.front();
+      std::optional<uint8_t> chosen_h264_pt;
+      for (uint8_t cand_pt : sc.h264_cb_pts) {
+        if (std::find(sc.h264_pts.begin(), sc.h264_pts.end(), cand_pt) !=
+            sc.h264_pts.end()) {
+          chosen_h264_pt = cand_pt;
+          break;
+        }
       }
+      if (!chosen_h264_pt.has_value()) {
+        for (uint8_t cand_pt : sc.h264_pm1_pts) {
+          if (std::find(sc.h264_pts.begin(), sc.h264_pts.end(), cand_pt) !=
+              sc.h264_pts.end()) {
+            chosen_h264_pt = cand_pt;
+            break;
+          }
+        }
+      }
+      m.video_pt = chosen_h264_pt.value_or(sc.h264_pts.front());
       const auto plid_it = sc.pt_to_profile_level_id.find(m.video_pt);
       if (plid_it != sc.pt_to_profile_level_id.end()) {
         m.h264_profile_level_id = plid_it->second;

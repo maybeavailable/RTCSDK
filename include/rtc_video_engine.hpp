@@ -189,6 +189,9 @@ class RTC_SDK_API RtcVideoEngine {
 
   virtual int PushVideoFrame(const rtc_encoded_frame_t& frame) = 0;
 
+  // 向接收端时序控制器上报最近一帧的实际解码耗时（微秒），用于动态修正 P95 解码缓冲余量。
+  virtual int ReportDecodeTime(uint32_t decode_time_us) = 0;
+
   // MoQ 多路流拉取控制接口（在 WebRTC P2P 模式下，单对端视频流会在
   // SDP/ICE/DTLS 协商完成后自动传输）。
   virtual int SubscribeTrack(const std::string& remote_track_id,

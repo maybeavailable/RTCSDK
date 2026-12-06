@@ -2524,7 +2524,11 @@ TEST(DefectRegressionTest, SecondPassDeepAuditRegressions) {
   EXPECT_EQ(parsed_sdp->rejected_m_sections[0].kind, "audio");
   parsed_sdp->session_type = "answer";
   parsed_sdp->dtls_setup = "active";
+  EXPECT_EQ(parsed_sdp->video_m_sections[0].ext_map.transport_sequence_number_id,
+            0);
+  EXPECT_EQ(parsed_sdp->video_m_sections[0].ext_map.dependency_descriptor_id, 0);
   const std::string answer_sdp = parsed_sdp->Serialize();
+  EXPECT_EQ(answer_sdp.find("a=extmap:"), std::string::npos);
   EXPECT_NE(answer_sdp.find("m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n"),
             std::string::npos);
   EXPECT_LT(answer_sdp.find("m=audio 0"), answer_sdp.find("m=video 9"));
@@ -2783,6 +2787,320 @@ TEST(DefectRegressionTest, FullCodebaseAuditFixesRegressions) {
     }
     EXPECT_GE(last_rate.target_rate.kbps(), 1100);
   }
+}
+
+// 31. 验证 VCMJitterEstimator 帧间延迟抖动估计与 VCMTiming 零延迟直通 vs 平滑缓冲等待调度。
+TEST(VideoCodingTest, VcmJitterAndPlayoutTimingZeroVsSmoothBuffer) {
+  // (A) 零抖动链路 vs ±25ms 抖动链路 + NACK 重传 RTT 扩展余量验证
+  VCMJitterEstimator clean_est;
+  VCMJitterEstimator noisy_est;
+  const DataSize fsize = DataSize::Bytes(1500);
+  for (int i = 0; i < 40; ++i) {
+    clean_est.UpdateEstimate(TimeDelta::Zero(), DataSize::Zero(), fsize, false);
+    const TimeDelta jitter_sample =
+        (i % 2 == 0) ? TimeDelta::Millis(25) : TimeDelta::Millis(-25);
+    noisy_est.UpdateEstimate(jitter_sample, DataSize::Zero(), fsize, false);
+  }
+  const TimeDelta rtt = TimeDelta::Millis(40);
+  const TimeDelta clean_delay = clean_est.GetJitterEstimate(1.0, rtt);
+  const TimeDelta noisy_delay = noisy_est.GetJitterEstimate(1.0, rtt);
+  EXPECT_LE(clean_delay.ms(), 12);
+  EXPECT_GE(noisy_delay.ms(), 35);
+  EXPECT_GT((noisy_delay - clean_delay).ms(), 20);
+
+  noisy_est.FrameNacked();
+  noisy_est.FrameNacked();
+  noisy_est.FrameNacked();
+  EXPECT_EQ(noisy_est.nack_count(), 3);
+  const TimeDelta nack_delay = noisy_est.GetJitterEstimate(1.0, rtt);
+  EXPECT_GE((nack_delay - noisy_delay).ms(), 39);
+
+  // 连续输入 90 帧无重传正常帧后，nack_count_ 必须逐步衰减清零并卸除额外 RTT 延迟
+  for (int i = 0; i < 90; ++i) {
+    noisy_est.UpdateEstimate(TimeDelta::Zero(), DataSize::Zero(), fsize, false);
+  }
+  EXPECT_EQ(noisy_est.nack_count(), 0);
+  EXPECT_LT(noisy_est.GetJitterEstimate(1.0, rtt), nack_delay - TimeDelta::Millis(25));
+
+  // 验证 VCMTiming::StopDecodeTimer P95 滑动窗口动态修正预计解码耗时
+  VCMTiming dec_timing(Timestamp::Millis(1000), /*zero_playout_delay=*/false);
+  dec_timing.SetJitterDelay(TimeDelta::Millis(20));
+  EXPECT_EQ(dec_timing.EstimatedDecodeTime(), TimeDelta::Millis(5));
+  for (int i = 0; i < 20; ++i) {
+    dec_timing.StopDecodeTimer(TimeDelta::Millis(i == 19 ? 28 : 14));
+  }
+  EXPECT_EQ(dec_timing.EstimatedDecodeTime(), TimeDelta::Millis(14));
+  EXPECT_EQ(dec_timing.TargetVideoDelay(), TimeDelta::Millis(34));
+
+  // 验证 FrameBuffer3::HasContinuousKeyframe 与 FastForwardToLatestKeyframe 积压快进
+  {
+    FrameBuffer3 fb(64);
+    for (int i = 1; i <= 5; ++i) {
+      AssembledRtpFrame f;
+      f.rtp_timestamp = static_cast<uint32_t>(i * 3000);
+      f.received_time = Timestamp::Millis(100 + i * 10);
+      f.is_keyframe = (i == 1 || i == 4);
+      f.dep.frame_id = i;
+      f.dep.is_keyframe = f.is_keyframe;
+      f.dep.num_references = f.is_keyframe ? 0 : 1;
+      f.dep.references[0] = i - 1;
+      fb.InsertFrame(std::move(f));
+    }
+    EXPECT_TRUE(fb.HasContinuousKeyframe());
+    const auto jumped = fb.FastForwardToLatestKeyframe();
+    ASSERT_TRUE(jumped.has_value());
+    EXPECT_EQ(jumped->dep.frame_id, 4);
+    // 快进至 IDR(4) 后，依赖 4 的 P 帧(5) 必须立即可解
+    const auto next_p = fb.ExtractNextDecodableFrame();
+    ASSERT_TRUE(next_p.has_value());
+    EXPECT_EQ(next_p->dep.frame_id, 5);
+  }
+
+  // 验证 RTCP REMB 编解码及 GoogCC / SCReAM 远端码率上限联动，以及 MoQ start_bitrate 冷启动锚定
+  {
+    RtcpRemb remb_tx;
+    remb_tx.sender_ssrc = 0x11223344u;
+    remb_tx.bitrate_bps = 420'000ULL;
+    remb_tx.ssrcs = {0xAABBCCDDu};
+    const auto remb_wire = remb_tx.Build();
+    const auto parsed_rtcp = ParseCompoundRtcp(remb_wire);
+    ASSERT_EQ(parsed_rtcp.rembs.size(), 1u);
+    EXPECT_EQ(parsed_rtcp.rembs[0].sender_ssrc, 0x11223344u);
+    EXPECT_EQ(parsed_rtcp.rembs[0].ssrcs, std::vector<uint32_t>{0xAABBCCDDu});
+    EXPECT_NEAR(static_cast<double>(parsed_rtcp.rembs[0].bitrate_bps), 420'000.0,
+                2000.0);
+
+    const Timestamp t_cc = Timestamp::Millis(5000);
+    GoogCcConfig g_cfg;
+    g_cfg.start_bitrate = DataRate::KilobitsPerSec(1500);
+    GoogCcNetworkController goog_cc(g_cfg);
+    (void)goog_cc.OnNetworkAvailability(t_cc, true);
+    EXPECT_EQ(goog_cc.TargetRate().kbps(), 1500);
+    (void)goog_cc.OnRemoteBitrateReport(t_cc, DataRate::KilobitsPerSec(420));
+    EXPECT_LE(goog_cc.TargetRate().kbps(), 420);
+
+    ScreamConfig s_cfg;
+    s_cfg.start_bitrate = DataRate::KilobitsPerSec(1500);
+    ScreamNetworkController scream_cc(s_cfg);
+    (void)scream_cc.OnNetworkAvailability(t_cc, true);
+    EXPECT_EQ(scream_cc.TargetRate().kbps(), 1500);
+    // 验证从已受 REMB 限速的 GoogCC 热迁移至 SCReAM 时完整继承 receiver_limit 上限
+    const P2pCcMigrationState mig = goog_cc.ExportMigrationState();
+    EXPECT_EQ(mig.receiver_limit.kbps(), 420);
+    (void)scream_cc.ImportMigrationState(mig, t_cc);
+    EXPECT_LE(scream_cc.TargetRate().kbps(), 420);
+    (void)scream_cc.OnRemoteBitrateReport(t_cc, DataRate::KilobitsPerSec(360));
+    EXPECT_LE(scream_cc.TargetRate().kbps(), 360);
+
+    MoqBweAdapter moq_bwe(DataRate::KilobitsPerSec(150),
+                          DataRate::KilobitsPerSec(6000),
+                          DataRate::KilobitsPerSec(1250));
+    QuicCongestionSnapshot cold_snap;
+    cold_snap.timestamp = t_cc;
+    cold_snap.packets_sent = 0;
+    cold_snap.delivery_rate = DataRate::Zero();
+    EXPECT_EQ(moq_bwe.ConvertSnapshot(cold_snap).target_rate.kbps(), 1250);
+  }
+
+  // (B) 稳态流突发到达下 zero_playout_delay=true（0ms 等待）与 false（平滑排空）对比
+  const Timestamp t0 = Timestamp::Millis(10'000);
+  VCMTiming zero_timing(t0, /*zero_playout_delay=*/true);
+  VCMTiming smooth_timing(t0, /*zero_playout_delay=*/false);
+  smooth_timing.SetJitterDelay(TimeDelta::Millis(25));
+  EXPECT_EQ(zero_timing.TargetVideoDelay(), TimeDelta::Zero());
+  EXPECT_EQ(smooth_timing.TargetVideoDelay(), TimeDelta::Millis(30));
+
+  // 先输入 8 帧平稳 30fps（每帧 33ms / 3000 ticks）建立 90kHz 时钟映射基准
+  for (int i = 0; i < 8; ++i) {
+    const Timestamp rx = t0 + TimeDelta::Millis(i * 33);
+    const uint32_t rtp_ts = static_cast<uint32_t>(90'000u + i * 3000u);
+    zero_timing.IncomingTimestamp(rtp_ts, rx);
+    smooth_timing.IncomingTimestamp(rtp_ts, rx);
+  }
+
+  // 第 8、9、10 帧（RTP 间隔各 33.33ms）在 2ms 内突发扎堆到达
+  const Timestamp burst_rx0 = t0 + TimeDelta::Millis(8 * 33);
+  const Timestamp burst_rx1 = burst_rx0 + TimeDelta::Millis(1);
+  const Timestamp burst_rx2 = burst_rx0 + TimeDelta::Millis(2);
+  const uint32_t ts8 = 90'000u + 8u * 3000u;
+  const uint32_t ts9 = 90'000u + 9u * 3000u;
+  const uint32_t ts10 = 90'000u + 10u * 3000u;
+
+  zero_timing.IncomingTimestamp(ts8, burst_rx0);
+  zero_timing.IncomingTimestamp(ts9, burst_rx1);
+  zero_timing.IncomingTimestamp(ts10, burst_rx2);
+
+  smooth_timing.IncomingTimestamp(ts8, burst_rx0);
+  smooth_timing.IncomingTimestamp(ts9, burst_rx1);
+  smooth_timing.IncomingTimestamp(ts10, burst_rx2);
+
+  // 零延迟模式下所有突发帧立即放行（等待严格为 0）
+  const Timestamp zr9 = zero_timing.RenderTime(ts9, burst_rx1);
+  const Timestamp zr10 = zero_timing.RenderTime(ts10, burst_rx2);
+  EXPECT_EQ(zr9, burst_rx1);
+  EXPECT_EQ(zr10, burst_rx2);
+  EXPECT_EQ(zero_timing.MaxWaitingTime(zr9, burst_rx1), TimeDelta::Zero());
+  EXPECT_EQ(zero_timing.MaxWaitingTime(zr10, burst_rx2), TimeDelta::Zero());
+
+  // 平滑模式下提前到达的突发帧按 33ms 采集节拍拉开预计播放时间并产生正向等待时间
+  const Timestamp sr8 = smooth_timing.RenderTime(ts8, burst_rx0);
+  const Timestamp sr9 = smooth_timing.RenderTime(ts9, burst_rx1);
+  const Timestamp sr10 = smooth_timing.RenderTime(ts10, burst_rx2);
+  EXPECT_GE((sr9 - sr8).ms(), 25);
+  EXPECT_GE((sr10 - sr9).ms(), 25);
+  EXPECT_GT(smooth_timing.MaxWaitingTime(sr9, burst_rx1), TimeDelta::Millis(35));
+  EXPECT_GT(smooth_timing.MaxWaitingTime(sr10, burst_rx2),
+            TimeDelta::Millis(60));
+
+  // 验证发送端重启导致 RTP 时间戳大幅回跳（例如回退 30 秒）时外推器自动重锚定而不冻结
+  const Timestamp restart_rx0 = burst_rx2 + TimeDelta::Millis(40);
+  const Timestamp restart_rx1 = restart_rx0 + TimeDelta::Millis(5);
+  const uint32_t restart_ts0 = 3000u;
+  const uint32_t restart_ts1 = 6000u;
+  smooth_timing.IncomingTimestamp(restart_ts0, restart_rx0);
+  smooth_timing.IncomingTimestamp(restart_ts1, restart_rx1);
+  const Timestamp rr1 = smooth_timing.RenderTime(restart_ts1, restart_rx1);
+  EXPECT_GT(smooth_timing.MaxWaitingTime(rr1, restart_rx1),
+            TimeDelta::Millis(15));
+}
+
+// 39. 验证 SDP 会话/媒体级 extmap 继承覆写、乱序 fmtp/rtpmap 解析、T0 跳帧 ClearTo 与 SCTP 关闭通知
+TEST(VideoCodingTest, SdpExtmapInheritanceFmtpOrderAndSvcT0ClearTo) {
+  // (A) 会话级 a=extmap 继承 + 媒体级同 ID 覆写 + a=fmtp 先于 a=rtpmap 乱序声明
+  const char* kSdp =
+      "v=0\r\n"
+      "o=- 12345 2 IN IP4 127.0.0.1\r\n"
+      "s=-\r\n"
+      "t=0 0\r\n"
+      "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+      "a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\n"
+      "c=IN IP4 0.0.0.0\r\n"
+      "a=ice-ufrag:ufrag1\r\n"
+      "a=ice-pwd:012345678901234567890123\r\n"
+      "a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n"
+      "a=setup:actpass\r\n"
+      "a=mid:0\r\n"
+      "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
+      "a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n"
+      "a=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\n"
+      "a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n"
+      "a=rtpmap:96 VP8/90000\r\n"
+      "a=rtpmap:102 H264/90000\r\n";
+
+  const auto parsed = PureVideoSdpDescription::Parse(kSdp, VideoCodec::kH264);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->video_m_sections.size(), 1u);
+  const auto& vm = parsed->video_m_sections.front();
+  EXPECT_EQ(vm.codec, VideoCodec::kH264);
+  EXPECT_EQ(vm.video_pt, 102u);
+  EXPECT_EQ(vm.ext_map.transport_sequence_number_id, 3u);
+  EXPECT_EQ(vm.ext_map.mid_id, 4u);
+  EXPECT_EQ(vm.ext_map.playout_delay_id, 2u);
+  EXPECT_EQ(vm.ext_map.absolute_send_time_id, 0u);
+
+  // (B) SVC T0 跨越丢失的 discardable T1 包后调用 ClearTo(last_seq_num) 淘汰迟到旧包并顺畅推进后续帧
+  RtpHeaderExtensionMap ext = RtpHeaderExtensionMap::BrowserDefault();
+  PacketBuffer pbuf(VideoCodec::kH264, 64);
+  NackModule2 nack;
+  RtpFrameReferenceFinder ref_finder;
+  FrameBuffer3 fbuf(64);
+  const Timestamp now = Timestamp::Millis(5000);
+
+  auto make_h264_pkt = [&](uint16_t seq, uint32_t ts, bool is_idr,
+                           uint16_t fnum, uint8_t tid, bool disc,
+                           uint8_t fdiff) {
+    RtpPacket pkt;
+    pkt.set_extension_map(ext);
+    pkt.set_payload_type(96);
+    pkt.set_ssrc(0x11223344u);
+    pkt.set_sequence_number(seq);
+    pkt.set_timestamp(ts);
+    pkt.set_marker(true);
+    const uint8_t nal_hdr = is_idr ? 0x65u : 0x41u;
+    const uint8_t raw_nal[4] = {nal_hdr, 0x88, 0x99, 0xAA};
+    pkt.SetPayload(MakeArrayView(raw_nal, sizeof(raw_nal)));
+    CompactDependencyExtension d;
+    d.is_first_in_frame = true;
+    d.is_last_in_frame = true;
+    d.is_keyframe = is_idr;
+    d.discardable = disc;
+    d.temporal_id = tid;
+    d.frame_number = fnum;
+    d.num_fdiffs = is_idr ? 0 : 1;
+    d.fdiffs[0] = fdiff;
+    pkt.set_dependency_descriptor(d);
+    return pkt;
+  };
+
+  bool kf = false;
+  // 帧 0（IDR, seq=1000）到达并解码
+  const RtpPacket p0 = make_h264_pkt(1000, 90'000, true, 10, 0, false, 0);
+  EXPECT_TRUE(nack.OnReceivedPacket(1000, true, false, now, &kf).empty());
+  for (auto& af : pbuf.InsertPacket(p0, now)) {
+    for (auto& rf : ref_finder.ManageFrame(std::move(af))) {
+      fbuf.InsertFrame(std::move(rf));
+    }
+  }
+  ASSERT_TRUE(fbuf.ExtractNextDecodableFrame().has_value());
+
+  // 帧 1（T1 discardable, seq=1001）网络丢失；帧 2（T0, seq=1002, fdiff=2 -> 帧 0）到达
+  const RtpPacket p2 = make_h264_pkt(1002, 96'000, false, 12, 0, false, 2);
+  const auto nacks_on_gap =
+      nack.OnReceivedPacket(1002, false, false, now + TimeDelta::Millis(66), &kf);
+  EXPECT_EQ(nacks_on_gap.size(), 1u);
+  for (auto& af : pbuf.InsertPacket(p2, now + TimeDelta::Millis(66))) {
+    for (auto& rf : ref_finder.ManageFrame(std::move(af))) {
+      fbuf.InsertFrame(std::move(rf));
+    }
+  }
+  auto dec2 = fbuf.ExtractNextDecodableFrame();
+  ASSERT_TRUE(dec2.has_value());
+  EXPECT_EQ(dec2->last_seq_num, 1002u);
+
+  // 对齐 DrainDecodableFramesOnWorker：推进至 dec2->last_seq_num
+  nack.ClearUpTo(static_cast<uint16_t>(dec2->last_seq_num + 1));
+  pbuf.ClearTo(dec2->last_seq_num);
+  EXPECT_TRUE(nack.ProcessNacks(now + TimeDelta::Millis(200), &kf).empty());
+  EXPECT_FALSE(kf);
+
+  // 迟到重传的旧 T1 包（seq=1001）必须被已推进游标的 PacketBuffer 拒绝，且后续帧 3（seq=1003）正常出帧
+  const RtpPacket late_p1 = make_h264_pkt(1001, 93'000, false, 11, 1, true, 1);
+  EXPECT_TRUE(pbuf.InsertPacket(late_p1, now + TimeDelta::Millis(80)).empty());
+
+  const RtpPacket p3 = make_h264_pkt(1003, 99'000, false, 13, 0, false, 1);
+  EXPECT_EQ(pbuf.InsertPacket(p3, now + TimeDelta::Millis(99)).size(), 1u);
+
+  // (C) SctpDataChannelManager::Shutdown(notify_closed) 状态通知控制校验
+  struct DummySctpObs final : public SctpDataChannelObserver {
+    bool SendSctpPacketOverDtls(ArrayView<const uint8_t>) override {
+      return true;
+    }
+    void OnSctpDataChannelState(int cid,
+                                const std::string& label,
+                                rtc_data_channel_state_e st) override {
+      if (st == RTC_DATA_CHANNEL_CLOSED) {
+        closed_events.emplace_back(cid, label);
+      }
+    }
+    void OnSctpDataChannelMessage(int, bool, std::vector<uint8_t>) override {}
+    std::vector<std::pair<int, std::string>> closed_events;
+  } sctp_obs;
+
+  SctpDataChannelManager sctp(Clock::GetRealTimeClock(), &sctp_obs);
+  DataChannelConfig dcfg;
+  dcfg.label = "ctrl_chan";
+  const int cid1 = sctp.CreateDataChannel(dcfg);
+  ASSERT_GE(cid1, 0);
+  sctp.Shutdown(/*notify_closed=*/true);
+  ASSERT_EQ(sctp_obs.closed_events.size(), 1u);
+  EXPECT_EQ(sctp_obs.closed_events[0].first, cid1);
+  EXPECT_EQ(sctp_obs.closed_events[0].second, "ctrl_chan");
+
+  const int cid2 = sctp.CreateDataChannel(dcfg);
+  ASSERT_GE(cid2, 0);
+  sctp.Shutdown(/*notify_closed=*/false);
+  EXPECT_EQ(sctp_obs.closed_events.size(), 1u);
 }
 
 }  // namespace

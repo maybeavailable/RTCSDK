@@ -121,6 +121,17 @@ class RtcpFir {
   static std::optional<RtcpFir> Parse(ArrayView<const uint8_t> payload);
 };
 
+// draft-alvestrand-rmcat-remb：RTCP PSFB（PT=206, FMT=15）接收端最大估计码率反馈报文。
+class RtcpRemb {
+ public:
+  uint32_t sender_ssrc = 0;
+  uint64_t bitrate_bps = 0;
+  std::vector<uint32_t> ssrcs;
+
+  std::vector<uint8_t> Build() const;
+  static std::optional<RtcpRemb> Parse(ArrayView<const uint8_t> payload);
+};
+
 class RtcpTransportFeedback {
  public:
   struct ReceivedPacket {
@@ -168,6 +179,7 @@ struct ParsedCompoundRtcp {
   std::vector<RtcpNack> nacks;
   std::vector<RtcpPli> plis;
   std::vector<RtcpFir> firs;
+  std::vector<RtcpRemb> rembs;
   std::vector<RtcpTransportFeedback> transport_feedbacks;
 };
 
