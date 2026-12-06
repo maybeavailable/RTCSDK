@@ -1557,11 +1557,20 @@ void ScreamQuicCongestionController::OnCongestionEvent(
   const int64_t sample_rtt =
       (rtt.latest_rtt_us > 0) ? rtt.latest_rtt_us : rtt.smoothed_rtt_us;
   if (sample_rtt > 0) {
+    constexpr int64_t kScreamBaseRttWindowUs = 60'000'000;
     const bool expired =
         (base_min_rtt_us_ > 0) &&
-        (now_us > base_min_rtt_stamp_us_ + kRtpropExpiryUs);
-    if (base_min_rtt_us_ == 0 || sample_rtt <= base_min_rtt_us_ || expired) {
+        (now_us > base_min_rtt_stamp_us_ + kScreamBaseRttWindowUs);
+    if (base_min_rtt_us_ == 0 || sample_rtt <= base_min_rtt_us_) {
       base_min_rtt_us_ = sample_rtt;
+      base_min_rtt_stamp_us_ = now_us;
+    } else if (expired) {
+      // 60 秒窗口到期时：空载期正常替换，持续排队期限制上移幅度不超过 15ms 以防吞没驻留队列。
+      if (qdelay_us_ <= base_qdelay_target_us_ / 3) {
+        base_min_rtt_us_ = sample_rtt;
+      } else {
+        base_min_rtt_us_ = std::min(sample_rtt, base_min_rtt_us_ + 15'000);
+      }
       base_min_rtt_stamp_us_ = now_us;
     }
     rtt_samples_.push_back(TimedVal{now_us, sample_rtt});

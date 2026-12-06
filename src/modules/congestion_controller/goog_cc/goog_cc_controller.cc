@@ -862,6 +862,31 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   return {};
 }
 
+void ProbeController::NotifyProbeResult(DataRate probe_rate, bool saturated) {
+  if (probe_rate <= DataRate::Zero()) {
+    return;
+  }
+  if (!saturated &&
+      (last_saturated_probe_rate_ <= DataRate::Zero() ||
+       probe_rate > last_saturated_probe_rate_ * 1.12)) {
+    // 探测未饱和且显著突破前次瓶颈上限，说明物理容量已恢复，立即清零退避计数加速连环探测。
+    consecutive_saturated_probes_ = 0;
+    last_saturated_probe_rate_ = DataRate::Zero();
+    return;
+  }
+  if (saturated) {
+    if (last_saturated_probe_rate_ > DataRate::Zero() &&
+        std::abs((probe_rate - last_saturated_probe_rate_).bps()) <=
+            last_saturated_probe_rate_.bps() * 18 / 100) {
+      consecutive_saturated_probes_ =
+          std::min(consecutive_saturated_probes_ + 1, 4);
+    } else {
+      consecutive_saturated_probes_ = 1;
+    }
+    last_saturated_probe_rate_ = probe_rate;
+  }
+}
+
 std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
   // 对齐上游 WebRTC kMaxWaitingTimeForProbingResult (1s)：防止探测包丢失或过载抑制导致状态永久卡在等待态。
   if (state_ == State::kWaitingForProbingResult &&
@@ -880,17 +905,43 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
       return InitiateProbing(at_time, {probe_rate}, true);
     }
   }
-  // 拥塞降码率后的周期性恢复探测：当估计码率显著低于最大允许码率时，每 1.2 秒发起一次短促 2.0x 探测簇，
-  // 以便在物理瓶颈带宽恢复后迅速探测到新增容量；若链路仍饱和则由 ProbeBitrateEstimator 自动截断。
+  // 拥塞降码率后的自适应退避恢复探测：
+  //   - 初次探测采用 1.2s / 1.85x 快速验证链路是否已恢复；
+  //   - 若连续探测均卡在同一饱和容量上限，则自动退避间隔（1.2s -> 1.7s -> 2.2s -> 2.6s）
+  //     并收敛探测幅度至温和微探（1.30x / 10ms / 4包），彻底消除窄带稳态下每 1.2s 一次的人为过载锯齿；
+  //   - 一旦微探未饱和（物理带宽打开），NotifyProbeResult 立即清零退避并链式触发 2.0x 快速拉起。
   if (state_ == State::kProbingComplete &&
       estimated_bitrate_ > DataRate::Zero() &&
-      estimated_bitrate_ < max_bitrate_ * 0.75 &&
-      (time_last_probing_initiated_.IsMinusInfinity() ||
-        (at_time - time_last_probing_initiated_) >= TimeDelta::Millis(1200))) {
-    const DataRate probe_rate =
-        std::min(max_bitrate_, estimated_bitrate_ * 2.0);
-    if (probe_rate > estimated_bitrate_ * 1.15) {
-      return InitiateProbing(at_time, {probe_rate}, true);
+      estimated_bitrate_ < max_bitrate_ * 0.75) {
+    int64_t interval_ms = 1200;
+    double probe_gain = 1.85;
+    TimeDelta probe_dur = TimeDelta::Millis(15);
+    int probe_cnt = 5;
+    if (consecutive_saturated_probes_ == 1) {
+      interval_ms = 1700;
+      probe_gain = 1.38;
+      probe_dur = TimeDelta::Millis(10);
+      probe_cnt = 4;
+    } else if (consecutive_saturated_probes_ == 2) {
+      interval_ms = 2200;
+      probe_gain = 1.30;
+      probe_dur = TimeDelta::Millis(10);
+      probe_cnt = 4;
+    } else if (consecutive_saturated_probes_ >= 3) {
+      interval_ms = 2600;
+      probe_gain = 1.26;
+      probe_dur = TimeDelta::Millis(10);
+      probe_cnt = 4;
+    }
+    if (time_last_probing_initiated_.IsMinusInfinity() ||
+        (at_time - time_last_probing_initiated_) >=
+            TimeDelta::Millis(interval_ms)) {
+      const DataRate probe_rate =
+          std::min(max_bitrate_, estimated_bitrate_ * probe_gain);
+      if (probe_rate > estimated_bitrate_ * 1.15) {
+        return InitiateProbing(at_time, {probe_rate}, true, probe_dur,
+                               probe_cnt);
+      }
     }
   }
   return {};
@@ -899,7 +950,9 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
 std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     Timestamp now,
     std::vector<DataRate> bitrates_to_probe,
-    bool probe_further) {
+    bool probe_further,
+    TimeDelta cluster_duration,
+    int probe_count) {
   std::vector<ProbeClusterConfig> pending;
   for (DataRate rate : bitrates_to_probe) {
     rate = std::min(rate, max_bitrate_);
@@ -910,8 +963,8 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     ProbeClusterConfig cfg;
     cfg.at_time = now;
     cfg.target_data_rate = rate;
-    cfg.target_duration = TimeDelta::Millis(15);
-    cfg.target_probe_count = 5;
+    cfg.target_duration = cluster_duration;
+    cfg.target_probe_count = probe_count;
     cfg.id = next_probe_cluster_id_++;
     pending.push_back(cfg);
   }
@@ -1267,25 +1320,28 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   }
 
   if (probe_bitrate.has_value()) {
+    const bool probe_sat = probe_bitrate_estimator_.last_probe_saturated();
     if (state != BandwidthUsage::kBwOverusing) {
+      probe_controller_.NotifyProbeResult(*probe_bitrate, probe_sat);
       last_probe_result_time_ = report.feedback_time;
       delay_based_bwe_.SetEstimate(*probe_bitrate, report.feedback_time);
-      if (probe_bitrate_estimator_.last_probe_saturated()) {
+      if (probe_sat) {
         delay_based_bwe_.SetCapacityEstimate(*probe_bitrate * (1.0 / 0.95));
       }
       bandwidth_estimation_.ApplyProbeBitrate(
           report.feedback_time, delay_based_bwe_.LatestEstimate());
       const bool stop_further_probing =
           (bandwidth_estimation_.target_rate() < *probe_bitrate) ||
-          probe_bitrate_estimator_.last_probe_saturated() ||
-          (*probe_bitrate < bandwidth_estimation_.target_rate());
+          probe_sat || (*probe_bitrate < bandwidth_estimation_.target_rate());
       auto probes = probe_controller_.SetEstimatedBitrate(
           bandwidth_estimation_.target_rate(), stop_further_probing,
           report.feedback_time);
       update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
                                           probes.begin(), probes.end());
     } else {
-      // 探测簇期间处于过载状态，立即结束本轮探测等待，以便后续周期性恢复探测正常触发。
+      // 探测簇期间处于过载状态，记为饱和探测并结束本轮等待。
+      probe_controller_.NotifyProbeResult(bandwidth_estimation_.target_rate(),
+                                          /*saturated=*/true);
       probe_controller_.SetEstimatedBitrate(bandwidth_estimation_.target_rate(),
                                             /*bwe_limited_due_to_packet_loss=*/true,
                                             report.feedback_time);

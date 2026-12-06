@@ -10,8 +10,8 @@ namespace rtc {
 
 namespace {
 
-constexpr int64_t kBaseDelayWindowSec = 10;
-constexpr size_t kMaxHistoryBuckets = 12;
+constexpr int64_t kBaseDelayWindowSec = 60;
+constexpr size_t kMaxHistoryBuckets = 64;
 constexpr size_t kMaxTimedSamples = 96;
 constexpr size_t kMaxTrendSamples = 20;
 
@@ -80,8 +80,29 @@ void ScreamNetworkController::UpdateBaseOwd(Timestamp now,
   for (const auto& b : base_owd_bins_) {
     win_min = std::min(win_min, b.min_val_us);
   }
-  base_owd_us_ = win_min;
-  has_base_owd_ = true;
+
+  if (!has_base_owd_ || sample_owd_us <= base_owd_us_) {
+    base_owd_us_ = sample_owd_us;
+    last_base_owd_sec_ = sec;
+    has_base_owd_ = true;
+    return;
+  }
+
+  // RFC 8298 §4.1.1.2~4.1.1.3 工业级防基线漂移保护：
+  //   - 空载或低排队期正常跟随 60 秒滑窗最小值（兼容路由切换与晶振正向温漂）；
+  //   - 持续满载排队期限制每秒上移不超过 250us（覆盖 ±250ppm 石英晶振温漂，同时彻底杜绝长时驻留队列被误吸收进 base_owd）。
+  const bool actively_queued =
+      (qdelay_us_ > base_qdelay_target_us_ / 3) ||
+      (rtp_queue_delay_ > TimeDelta::Millis(10));
+  if (!actively_queued) {
+    base_owd_us_ = win_min;
+    last_base_owd_sec_ = sec;
+  } else if (win_min > base_owd_us_ && sec > last_base_owd_sec_) {
+    const int64_t elapsed_sec = std::min<int64_t>(10, sec - last_base_owd_sec_);
+    const int64_t max_drift_step_us = elapsed_sec * 250;
+    base_owd_us_ = std::min(win_min, base_owd_us_ + max_drift_step_us);
+    last_base_owd_sec_ = sec;
+  }
 }
 
 void ScreamNetworkController::UpdateMinRtt(Timestamp now,
@@ -301,7 +322,8 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
     UpdateMinRtt(now, now - latest_send_time);
   }
 
-  // 采用批次最小单向排队时延滤除视频帧多包序列化突发以及 Wi-Fi A-MPDU / 5G HARQ 空口聚合抖动。
+  // 采用批次最小单向排队时延：精确剥离单帧多包序列化突发与 Wi-Fi A-MPDU / 5G HARQ 空口聚合抖动，
+  // 仅当发送速率真正超过瓶颈容量导致跨帧驻留队列形成时，batch_min_qdelay_us 才会持续抬升。
   if (batch_min_qdelay_us != INT64_MAX) {
     const double alpha = (batch_min_qdelay_us < qdelay_us_) ? 0.35 : 0.25;
     qdelay_us_ = static_cast<int64_t>(
@@ -313,11 +335,12 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
   const TimeDelta cooldown_rtt =
       std::max(TimeDelta::Millis(25), smoothed_rtt_);
 
-  // 1. 丢包响应：区分无线射频底噪随机误码（队列近空且低比例单包丢失）与真实拥塞溢出。
+  // 1. 丢包响应：区分无线射频底噪随机误码（队列近空且单包或低比例丢失）与真实拥塞溢出。
   if (lost_count > 0 &&
       (!last_loss_event_time_.IsFinite() ||
        (now - last_loss_event_time_) >= cooldown_rtt)) {
-    if (qdelay_us_ < effective_qdelay_target_us_ / 4 && batch_loss <= 0.08) {
+    if (qdelay_us_ < effective_qdelay_target_us_ * 3 / 10 &&
+        (lost_count == 1 || batch_loss <= 0.10)) {
       cwnd_bytes_ = std::max(min_cwnd_bytes_,
                              static_cast<int64_t>(cwnd_bytes_ * 0.95));
     } else {
@@ -388,9 +411,21 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
       const int64_t max_inflight = std::max(
           {report.prior_in_flight.bytes(), report.data_in_flight.bytes(),
            MaxRecentInFlightBytes(now)});
-      // 30fps 离散视频帧在 RTT <= 40ms 时单帧在途量约为 0.4~0.5 个窗口，按 RFC 8298 放宽在途门限为 38% 防止视距爬升受阻。
-      const bool can_grow =
+      // 30fps 离散视频帧在 RTT <= 40ms 时单帧在途量约为 0.4~0.5 个窗口，按 RFC 8298 放宽在途门限为 38% 防止视距爬升受阻；
+      // 同时当排队已显现（qdelay >= 25% 目标）且已知实测吞吐时，限制 cwnd 虚涨超过 1.32 倍实测 BDP。
+      bool can_grow =
           (max_inflight + 2 * mss_bytes_ >= cwnd_bytes_ * 38 / 100);
+      if (can_grow && acked_bitrate.has_value() &&
+          qdelay_us_ >= effective_qdelay_target_us_ * 38 / 100) {
+        const TimeDelta base_rtt = std::max(TimeDelta::Millis(8), min_rtt_);
+        const int64_t acked_bdp_ceil =
+            ((*acked_bitrate * 1.35) *
+             (base_rtt + TimeDelta::Micros(effective_qdelay_target_us_)))
+                .bytes();
+        if (cwnd_bytes_ >= std::max(min_cwnd_bytes_ * 2, acked_bdp_ceil)) {
+          can_grow = false;
+        }
+      }
       if (can_grow) {
         double scl_i = 1.0;
         if (cwnd_last_max_bytes_ > min_cwnd_bytes_) {
@@ -462,21 +497,29 @@ void ScreamNetworkController::RecomputeTargetMediaRate(
           0.65 * static_cast<double>(ceiling.bps())));
     }
   } else {
-    const double fec_headroom =
-        (qdelay_us_ >= effective_qdelay_target_us_ * 4 / 10) ? 0.90 : 0.96;
+    const double norm_q = std::clamp(
+        static_cast<double>(qdelay_us_) /
+            static_cast<double>(std::max<int64_t>(5'000, effective_qdelay_target_us_)),
+        0.0, 1.0);
+    const double fec_headroom = (norm_q >= 0.35) ? 0.90 : 0.95;
     DataRate desired = cwnd_rate * fec_headroom;
-    if (acked_bitrate.has_value() &&
-        qdelay_us_ >= effective_qdelay_target_us_ * 6 / 10) {
-      desired = std::min(desired, *acked_bitrate * 0.98);
-    }
-    const int64_t peak_acked = PeakRecentAckedBps(now);
-    if (peak_acked > 0) {
-      const DataRate app_idle_cap = std::max(
-          config_.start_bitrate,
-          DataRate::BitsPerSec(
-              static_cast<int64_t>(static_cast<double>(peak_acked) * 1.65 +
-                                   250'000.0)));
-      desired = std::min(desired, app_idle_cap);
+    // RFC 8298 §4.2 实测确认吞吐（rate_ack）闭环限幅：
+    //   - 当排队显著形成（norm_q >= 0.38）说明已触及物理瓶颈，按排队深度将目标码率平滑锚定在 acked_bitrate 的 1.18x~0.95x，消除过载超调；
+    //   - 当队列较低（norm_q < 0.38，如视距爬升或空口微抖动期），放行 1.65x + 280kbps 快速爬升裕量。
+    if (acked_bitrate.has_value() && norm_q >= 0.38) {
+      const double ack_headroom =
+          1.18 - 0.23 * ((norm_q - 0.38) / 0.62);
+      desired = std::min(desired, *acked_bitrate * ack_headroom);
+    } else {
+      const int64_t peak_acked = PeakRecentAckedBps(now);
+      if (peak_acked > 0) {
+        const DataRate app_idle_cap = std::max(
+            config_.start_bitrate,
+            DataRate::BitsPerSec(
+                static_cast<int64_t>(static_cast<double>(peak_acked) * 1.65 +
+                                     280'000.0)));
+        desired = std::min(desired, app_idle_cap);
+      }
     }
     target_rate_ = DataRate::BitsPerSec(static_cast<int64_t>(
         0.40 * static_cast<double>(target_rate_.bps()) +

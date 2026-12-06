@@ -284,6 +284,7 @@ class ProbeController {
       bool bwe_limited_due_to_packet_loss,
       Timestamp at_time);
   std::vector<ProbeClusterConfig> RequestProbe(Timestamp at_time);
+  void NotifyProbeResult(DataRate probe_rate, bool saturated);
   void set_alr_start_time(std::optional<Timestamp> alr_start_time);
   void set_alr_ended_time(Timestamp at_time) { alr_end_time_ = at_time; }
   std::vector<ProbeClusterConfig> Process(Timestamp at_time);
@@ -298,13 +299,17 @@ class ProbeController {
   std::vector<ProbeClusterConfig> InitiateProbing(
       Timestamp now,
       std::vector<DataRate> bitrates_to_probe,
-      bool probe_further);
+      bool probe_further,
+      TimeDelta cluster_duration = TimeDelta::Millis(15),
+      int probe_count = 5);
 
   State state_ = State::kInit;
   DataRate start_bitrate_ = DataRate::Zero();
   DataRate max_bitrate_ = DataRate::Infinity();
   DataRate estimated_bitrate_ = DataRate::Zero();
   DataRate min_bitrate_to_probe_further_ = DataRate::Infinity();
+  DataRate last_saturated_probe_rate_ = DataRate::Zero();
+  int consecutive_saturated_probes_ = 0;
   Timestamp time_last_probing_initiated_ = Timestamp::MinusInfinity();
   std::optional<Timestamp> alr_start_time_;
   std::optional<Timestamp> alr_end_time_;

@@ -106,6 +106,7 @@ class ScreamNetworkController final : public INetworkController {
   int64_t base_qdelay_target_us_ = 40'000;
   int64_t effective_qdelay_target_us_ = 40'000;
   int64_t base_owd_us_ = 0;
+  int64_t last_base_owd_sec_ = 0;
   bool has_base_owd_ = false;
   int64_t qdelay_us_ = 0;
   double qdelay_trend_ = 0.0;
