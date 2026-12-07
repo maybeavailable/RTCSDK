@@ -1,10 +1,7 @@
 #ifndef SRC_RTC_BASE_JSON_UTILS_H_
 #define SRC_RTC_BASE_JSON_UTILS_H_
 
-// 零异常、轻量级的 RFC 8259 扁平 JSON 对象序列化与解析器。
-// 替代信令消息中基于异常的 Boost.PropertyTree，以严格遵循
-// Google C++ 编程规范（禁用 C++ 异常）。
-
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -20,8 +17,7 @@ class JsonObject {
   void SetString(std::string_view key, std::string_view value);
   void SetUint32(std::string_view key, uint32_t value);
 
-  std::string GetString(std::string_view key,
-                        std::string_view default_value = "") const;
+  std::string GetString(std::string_view key, std::string_view default_value = "") const;
   uint32_t GetUint32(std::string_view key, uint32_t default_value = 0) const;
 
   std::string Serialize() const;
@@ -32,16 +28,23 @@ class JsonObject {
     std::string raw_value;
     bool is_string = true;
   };
-
   std::map<std::string, FieldValue, std::less<>> fields_;
 };
 
-// 基于 C++17 std::from_chars 封装的零异常整数解析器。
 bool ParseUint16(std::string_view text, uint16_t* out_value);
 bool ParseUint32(std::string_view text, uint32_t* out_value);
-
-// RFC 3629 / RFC 8259 严格 UTF-8 字节序列合法性校验（拒绝孤立续字节、过长编码、代理对及 > U+10FFFF）。
 bool IsValidUtf8(std::string_view text);
+
+// Shared zero-exception string/hex/authority utilities used across SDK layers.
+std::string_view TrimAscii(std::string_view s);
+bool EqualsIgnoreCase(std::string_view a, std::string_view b);
+bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix);
+std::string FormatHexBytes(const uint8_t* data, size_t len, bool upper = true, char sep = '\0');
+std::string NormalizeFingerprintUpper(std::string_view s);
+bool ParseAuthorityHostPort(std::string_view authority,
+                            uint16_t default_port,
+                            std::string* out_host,
+                            uint16_t* out_port);
 
 }  // namespace rtc
 

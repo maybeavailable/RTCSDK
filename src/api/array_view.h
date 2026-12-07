@@ -1,9 +1,6 @@
 #ifndef SRC_API_ARRAY_VIEW_H_
 #define SRC_API_ARRAY_VIEW_H_
 
-// 参照 libwebrtc/api/array_view.h 设计（C++17 零拷贝非拥有型连续内存视图）。
-// 遵循 Google C++ 代码风格规范，用于替代裸 `(const T*, size_t)` 参数对。
-
 #include <array>
 #include <cstddef>
 #include <type_traits>
@@ -21,63 +18,52 @@ class ArrayView {
   constexpr ArrayView(T* data, size_t size) noexcept
       : data_(size == 0 ? nullptr : data), size_(size) {}
 
-  template <typename U,
-            size_t N,
+  template <typename U, size_t N,
             std::enable_if_t<std::is_convertible_v<U (*)[], T (*)[]>, int> = 0>
-  constexpr ArrayView(U (&arr)[N]) noexcept  // NOLINT(runtime/explicit)
-      : data_(arr), size_(N) {}
+  constexpr ArrayView(U (&arr)[N]) noexcept : data_(arr), size_(N) {}
 
-  template <typename U,
-            size_t N,
+  template <typename U, size_t N,
             std::enable_if_t<std::is_convertible_v<U*, T*>, int> = 0>
-  constexpr ArrayView(std::array<U, N>& arr) noexcept  // NOLINT(runtime/explicit)
+  constexpr ArrayView(std::array<U, N>& arr) noexcept
       : data_(N == 0 ? nullptr : arr.data()), size_(N) {}
 
-  template <typename U,
-            size_t N,
+  template <typename U, size_t N,
             std::enable_if_t<std::is_convertible_v<const U*, T*>, int> = 0>
-  constexpr ArrayView(
-      const std::array<U, N>& arr) noexcept  // NOLINT(runtime/explicit)
+  constexpr ArrayView(const std::array<U, N>& arr) noexcept
       : data_(N == 0 ? nullptr : arr.data()), size_(N) {}
 
-  template <typename U,
-            std::enable_if_t<std::is_same_v<const U, T>, int> = 0>
-  constexpr ArrayView(const ArrayView<U>& mutable_view) noexcept
-      : data_(mutable_view.data()), size_(mutable_view.size()) {}
+  template <typename U, std::enable_if_t<std::is_same_v<const U, T>, int> = 0>
+  constexpr ArrayView(const ArrayView<U>& v) noexcept
+      : data_(v.data()), size_(v.size()) {}
 
-  template <typename U,
-            typename Alloc,
+  template <typename U, typename Alloc,
             std::enable_if_t<std::is_convertible_v<U*, T*>, int> = 0>
-  ArrayView(std::vector<U, Alloc>& vec) noexcept  // NOLINT(runtime/explicit)
-      : data_(vec.empty() ? nullptr : vec.data()), size_(vec.size()) {}
+  ArrayView(std::vector<U, Alloc>& v) noexcept
+      : data_(v.empty() ? nullptr : v.data()), size_(v.size()) {}
 
-  template <typename U,
-            typename Alloc,
+  template <typename U, typename Alloc,
             std::enable_if_t<std::is_convertible_v<const U*, T*>, int> = 0>
-  ArrayView(const std::vector<U, Alloc>& vec) noexcept  // NOLINT(runtime/explicit)
-      : data_(vec.empty() ? nullptr : vec.data()), size_(vec.size()) {}
+  ArrayView(const std::vector<U, Alloc>& v) noexcept
+      : data_(v.empty() ? nullptr : v.data()), size_(v.size()) {}
 
   constexpr T* data() const noexcept { return data_; }
   constexpr size_t size() const noexcept { return size_; }
   constexpr bool empty() const noexcept { return size_ == 0; }
-
   constexpr T& operator[](size_t idx) const noexcept { return data_[idx]; }
   constexpr T* begin() const noexcept { return data_; }
   constexpr T* end() const noexcept { return data_ + size_; }
 
   constexpr ArrayView<T> subview(size_t offset, size_t count) const noexcept {
     if (offset >= size_) {
-      return ArrayView<T>();
+      return {};
     }
     const size_t avail = size_ - offset;
     return ArrayView<T>(data_ + offset, count < avail ? count : avail);
   }
 
   constexpr ArrayView<T> subview(size_t offset) const noexcept {
-    if (offset >= size_) {
-      return ArrayView<T>();
-    }
-    return ArrayView<T>(data_ + offset, size_ - offset);
+    return offset >= size_ ? ArrayView<T>()
+                           : ArrayView<T>(data_ + offset, size_ - offset);
   }
 
  private:

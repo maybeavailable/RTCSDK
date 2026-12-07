@@ -1,558 +1,248 @@
 #include "modules/rtp_rtcp/rtp_video_packetizer.h"
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 
 #include "modules/rtp_rtcp/byte_io.h"
-#include "rtc_base/logging.h"
 
 namespace rtc {
-
 namespace {
-constexpr uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-
-// H.264 NALU 类型定义（RFC 6184）
-constexpr uint8_t kH264NaluIdr = 5;
-constexpr uint8_t kH264NaluSps = 7;
-constexpr uint8_t kH264NaluPps = 8;
-constexpr uint8_t kH264StapA = 24;
-constexpr uint8_t kH264FuA = 28;
-
-// H.265 NALU 类型定义（RFC 7798）
-constexpr uint8_t kH265BlaWLp = 16;
-constexpr uint8_t kH265BlaWRadl = 17;
-constexpr uint8_t kH265BlaNLp = 18;
-constexpr uint8_t kH265IdrWRadl = 19;
-constexpr uint8_t kH265IdrNLp = 20;
-constexpr uint8_t kH265Cra = 21;
-constexpr uint8_t kH265Vps = 32;
-constexpr uint8_t kH265Sps = 33;
-constexpr uint8_t kH265Pps = 34;
-constexpr uint8_t kH265Ap = 48;
-constexpr uint8_t kH265Fu = 49;
-
-constexpr bool IsH265IrapSlice(uint8_t type) {
-  return type >= kH265BlaWLp && type <= kH265Cra;
+constexpr uint8_t kStartCode[4] = {0, 0, 0, 1};
+constexpr uint8_t kH264Idr = 5, kH264Sps = 7, kH264Pps = 8, kH264StapA = 24, kH264FuA = 28;
+constexpr uint8_t kH265Vps = 32, kH265Sps = 33, kH265Pps = 34, kH265Ap = 48, kH265Fu = 49;
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2"))) bool ScanStartCodeAvx2(const uint8_t* d, size_t sz, size_t* k) {
+  const __m256i one = _mm256_set1_epi8(0x01);
+  for (; *k + 32 <= sz; *k += 32) {
+    uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d + *k)), one)));
+    for (; m != 0; m &= m - 1) {
+      const size_t idx = *k + static_cast<size_t>(__builtin_ctz(m));
+      if (d[idx - 1] == 0 && d[idx - 2] == 0) {
+        *k = idx;
+        return true;
+      }
+    }
+  }
+  return false;
 }
-
-void AppendAnnexBNalu(ArrayView<const uint8_t> nalu,
-                      std::vector<uint8_t>* dst) {
-  dst->insert(dst->end(), kAnnexBStartCode, kAnnexBStartCode + 4);
-  dst->insert(dst->end(), nalu.begin(), nalu.end());
+#endif
+size_t FindStartCode(const uint8_t* d, size_t sz, size_t pos, size_t* sc_len) {
+  if (pos + 3 > sz) {
+    return sz;
+  }
+  size_t k = pos + 2;
+  bool hit = false;
+#if defined(__x86_64__) || defined(_M_X64)
+  static const bool kHasAvx2 = __builtin_cpu_supports("avx2");
+  hit = kHasAvx2 && ScanStartCodeAvx2(d, sz, &k);
+#endif
+  for (; !hit && k < sz; ++k) {
+    const void* p = std::memchr(d + k, 0x01, sz - k);
+    if (p == nullptr) {
+      return sz;
+    }
+    k = static_cast<size_t>(static_cast<const uint8_t*>(p) - d);
+    if (d[k - 1] == 0 && d[k - 2] == 0) {
+      break;
+    }
+  }
+  *sc_len = (k < sz && k >= pos + 3 && d[k - 3] == 0) ? 4 : 3;
+  return k < sz ? (k + 1 - *sc_len) : sz;
 }
 }  // namespace
 
-std::vector<ArrayView<const uint8_t>> ParseAnnexBNalus(
-    ArrayView<const uint8_t> bitstream) {
+std::vector<ArrayView<const uint8_t>> ParseAnnexBNalus(ArrayView<const uint8_t> bitstream) {
+  const uint8_t* d = bitstream.data();
+  const size_t sz = bitstream.size();
+  if (d == nullptr || sz < 4) {
+    return {};
+  }
+  size_t sc_len = 0, sc_pos = FindStartCode(d, sz, 0, &sc_len);
+  if (sc_pos == sz) {
+    return {{d, sz}};
+  }
   std::vector<ArrayView<const uint8_t>> nalus;
-  const uint8_t* data = bitstream.data();
-  const size_t size = bitstream.size();
-  if (data == nullptr || size < 4) {
-    return nalus;
-  }
-
-  auto find_start_code = [data, size](size_t pos, size_t* sc_len) -> size_t {
-    while (pos + 3 <= size) {
-      if (data[pos] == 0x00 && data[pos + 1] == 0x00) {
-        if (data[pos + 2] == 0x01) {
-          *sc_len = 3;
-          return pos;
-        }
-        if (pos + 4 <= size && data[pos + 2] == 0x00 && data[pos + 3] == 0x01) {
-          *sc_len = 4;
-          return pos;
-        }
-      }
-      ++pos;
+  nalus.reserve(8);
+  for (size_t next_len = 0; sc_pos < sz; sc_len = next_len) {
+    const size_t start = sc_pos + sc_len, next_pos = FindStartCode(d, sz, start, &next_len);
+    if (next_pos > start) {
+      nalus.emplace_back(d + start, next_pos - start);
     }
-    return size;
-  };
-
-  size_t sc_len = 0;
-  size_t sc_pos = find_start_code(0, &sc_len);
-  if (sc_pos == size) {
-    nalus.emplace_back(data, size);
-    return nalus;
-  }
-
-  while (sc_pos < size) {
-    const size_t nalu_start = sc_pos + sc_len;
-    size_t next_sc_len = 0;
-    const size_t next_sc_pos = find_start_code(nalu_start, &next_sc_len);
-    if (next_sc_pos > nalu_start) {
-      nalus.emplace_back(data + nalu_start, next_sc_pos - nalu_start);
-    }
-    sc_pos = next_sc_pos;
-    sc_len = next_sc_len;
+    sc_pos = next_pos;
   }
   return nalus;
 }
-
-// ======================= H.264 RTP 打包与解包（RFC 6184） =======================
-
-H264Packetizer::H264Packetizer(size_t max_payload_len)
-    : max_payload_len_(std::max<size_t>(max_payload_len, 256)) {}
-
-std::vector<PacketizedPayload> H264Packetizer::PacketizeAnnexB(
-    ArrayView<const uint8_t> bitstream,
-    bool* out_is_keyframe) {
-  const auto raw_nalus = ParseAnnexBNalus(bitstream);
-  std::vector<ArrayView<const uint8_t>> effective_nalus;
-  effective_nalus.reserve(raw_nalus.size() + 2);
-
-  bool has_sps = false;
-  bool has_pps = false;
-  bool has_idr = false;
-
-  for (const auto& nalu : raw_nalus) {
-    if (nalu.empty()) {
-      continue;
-    }
-    const uint8_t type = nalu[0] & 0x1F;
-    if (type == kH264NaluSps) {
-      cached_sps_.assign(nalu.begin(), nalu.end());
-      has_sps = true;
-    } else if (type == kH264NaluPps) {
-      cached_pps_.assign(nalu.begin(), nalu.end());
-      has_pps = true;
-    } else if (type == kH264NaluIdr) {
-      has_idr = true;
+std::vector<PacketizedPayload> PacketizeAnnexBCached(
+    bool h265, ArrayView<const uint8_t> bs, size_t max_len, std::vector<uint8_t>* vps,
+    std::vector<uint8_t>* sps, std::vector<uint8_t>* pps, bool* out_kf) {
+  const auto raw = ParseAnnexBNalus(bs);
+  const size_t min_nal = h265 ? 2 : 1, agg_hdr = h265 ? 2 : 1, fu_hdr = h265 ? 3 : 2;
+  uint8_t ps_mask = h265 ? 0 : 1;
+  bool has_kf = false;
+  for (const auto& n : raw) {
+    const uint8_t t = n.size() < min_nal ? 255 : (h265 ? ((n[0] >> 1) & 0x3F) : (n[0] & 0x1F));
+    auto* dst = (h265 && t == kH265Vps) ? vps
+                : (t == (h265 ? kH265Sps : kH264Sps))
+                    ? sps
+                    : (t == (h265 ? kH265Pps : kH264Pps) ? pps : nullptr);
+    if (dst != nullptr) {
+      dst->assign(n.begin(), n.end());
+      ps_mask |= (dst == vps ? 1 : (dst == sps ? 2 : 4));
+    } else if (t != 255) {
+      has_kf |= h265 ? (t >= 16 && t <= 21) : (t == kH264Idr);
     }
   }
-
-  if (has_idr) {
-    if (!has_sps && !cached_sps_.empty()) {
-      effective_nalus.emplace_back(cached_sps_);
-    }
-    if (!has_pps && !cached_pps_.empty()) {
-      effective_nalus.emplace_back(cached_pps_);
+  std::vector<ArrayView<const uint8_t>> nalus;
+  nalus.reserve(raw.size() + 3);
+  for (auto [bit, buf] : {std::pair{1, vps}, {2, sps}, {4, pps}}) {
+    if (has_kf && (ps_mask & bit) == 0 && buf && !buf->empty()) {
+      nalus.emplace_back(*buf);
     }
   }
-  for (const auto& nalu : raw_nalus) {
-    if (!nalu.empty()) {
-      effective_nalus.push_back(nalu);
+  for (const auto& n : raw) {
+    if (n.size() >= min_nal) {
+      nalus.push_back(n);
     }
   }
-  if (out_is_keyframe != nullptr) {
-    *out_is_keyframe = has_idr;
+  if (out_kf != nullptr) {
+    *out_kf = has_kf;
   }
-
-  std::vector<PacketizedPayload> packets;
-  size_t i = 0;
-  while (i < effective_nalus.size()) {
-    const auto& cur = effective_nalus[i];
-    if (cur.size() <= max_payload_len_) {
-      size_t agg_count = 1;
-      size_t stap_bytes = 1 + 2 + cur.size();
-      uint8_t max_nri = cur[0] & 0x60;
-      while (i + agg_count < effective_nalus.size()) {
-        const auto& next = effective_nalus[i + agg_count];
-        if (stap_bytes + 2 + next.size() > max_payload_len_) {
-          break;
-        }
-        stap_bytes += 2 + next.size();
-        max_nri = std::max<uint8_t>(max_nri, next[0] & 0x60);
-        ++agg_count;
+  const auto lid_of = [](ArrayView<const uint8_t> x) {
+    return uint8_t(((x[0] & 1) << 5) | ((x[1] >> 3) & 0x1F));
+  };
+  std::vector<PacketizedPayload> pkts;
+  pkts.reserve(bs.size() / max_len + 4);
+  for (size_t i = 0; i < nalus.size();) {
+    const auto& cur = nalus[i];
+    if (cur.size() <= max_len) {
+      size_t agg = 1, total = agg_hdr + 2 + cur.size();
+      uint8_t nri = h265 ? 0 : (cur[0] & 0x60), lid = h265 ? lid_of(cur) : 0;
+      uint8_t tid = h265 ? (cur[1] & 0x07) : 0;
+      while (i + agg < nalus.size() && total + 2 + nalus[i + agg].size() <= max_len) {
+        const auto& nx = nalus[i + agg++];
+        total += 2 + nx.size();
+        lid = h265 ? std::min(lid, lid_of(nx)) : 0;
+        tid = h265 ? std::min<uint8_t>(tid, nx[1] & 0x07) : 0;
+        nri = h265 ? 0 : std::max<uint8_t>(nri, nx[0] & 0x60);
       }
-
-      if (agg_count > 1) {
-        PacketizedPayload pkt;
-        pkt.bytes.resize(stap_bytes);
-        pkt.bytes[0] = static_cast<uint8_t>(max_nri | kH264StapA);
-        size_t offset = 1;
-        for (size_t k = 0; k < agg_count; ++k) {
-          const auto& item = effective_nalus[i + k];
-          WriteBigEndian16(pkt.bytes.data() + offset,
-                           static_cast<uint16_t>(item.size()));
-          offset += 2;
-          std::memcpy(pkt.bytes.data() + offset, item.data(), item.size());
-          offset += item.size();
-        }
-        packets.push_back(std::move(pkt));
-        i += agg_count;
-      } else {
-        PacketizedPayload pkt;
-        pkt.bytes.assign(cur.begin(), cur.end());
-        packets.push_back(std::move(pkt));
-        ++i;
-      }
-    } else {
-      const uint8_t nalu_hdr = cur[0];
-      const uint8_t fu_indicator = (nalu_hdr & 0xE0) | kH264FuA;
-      const uint8_t nalu_type = nalu_hdr & 0x1F;
-
-      const uint8_t* payload_ptr = cur.data() + 1;
-      const size_t total_payload = cur.size() - 1;
-      const size_t max_frag_payload = max_payload_len_ - 2;
-      const size_t num_frags =
-          (total_payload + max_frag_payload - 1) / max_frag_payload;
-      const size_t base_frag_size = total_payload / num_frags;
-      size_t remainder = total_payload % num_frags;
-
-      size_t offset = 0;
-      for (size_t f = 0; f < num_frags; ++f) {
-        const size_t chunk = base_frag_size + (remainder > 0 ? 1 : 0);
-        if (remainder > 0) {
-          --remainder;
-        }
-
-        PacketizedPayload pkt;
-        pkt.bytes.resize(2 + chunk);
-        pkt.bytes[0] = fu_indicator;
-        uint8_t fu_hdr = nalu_type;
-        if (f == 0) {
-          fu_hdr |= 0x80;
-        }
-        if (f + 1 == num_frags) {
-          fu_hdr |= 0x40;
-        }
-        pkt.bytes[1] = fu_hdr;
-        std::memcpy(pkt.bytes.data() + 2, payload_ptr + offset, chunk);
-        packets.push_back(std::move(pkt));
-        offset += chunk;
-      }
-      ++i;
-    }
-  }
-
-  if (!packets.empty()) {
-    packets.front().is_first_in_frame = true;
-    packets.back().is_last_in_frame = true;
-  }
-  return packets;
-}
-
-std::optional<DepacketizedUnit> H264Depacketizer::ParsePayload(
-    ArrayView<const uint8_t> payload) {
-  if (payload.empty() || (payload[0] & 0x80u) != 0) {
-    return std::nullopt;
-  }
-  DepacketizedUnit out;
-  const uint8_t nal_type = payload[0] & 0x1F;
-
-  if (nal_type >= 1 && nal_type <= 23) {
-    out.is_first_in_frame = true;
-    out.nalu_type = nal_type;
-    out.has_sps = (nal_type == kH264NaluSps);
-    out.has_pps = (nal_type == kH264NaluPps);
-    out.is_keyframe = (nal_type == kH264NaluIdr);
-    AppendAnnexBNalu(payload, &out.annexb_bytes);
-    return out;
-  }
-  if (nal_type == kH264StapA) {
-    if (payload.size() <= 3) {
-      RTC_LOG(kWarning) << "Truncated H.264 STAP-A packet";
-      return std::nullopt;
-    }
-    out.is_first_in_frame = true;
-    out.nalu_type = kH264StapA;
-    size_t offset = 1;
-    while (offset + 2 <= payload.size()) {
-      const uint16_t nalu_len = ReadBigEndian16(payload.data() + offset);
-      offset += 2;
-      if (nalu_len == 0 || offset + nalu_len > payload.size()) {
-        RTC_LOG(kWarning) << "Malformed H.264 STAP-A NALU length=" << nalu_len;
-        return std::nullopt;
-      }
-      if ((payload[offset] & 0x80u) != 0) {
-        return std::nullopt;
-      }
-      const uint8_t inner_type = payload[offset] & 0x1F;
-      if (inner_type == 0 || inner_type >= 24) {
-        return std::nullopt;
-      }
-      if (inner_type == kH264NaluSps) {
-        out.has_sps = true;
-      } else if (inner_type == kH264NaluPps) {
-        out.has_pps = true;
-      } else if (inner_type == kH264NaluIdr) {
-        out.is_keyframe = true;
-      }
-      AppendAnnexBNalu(payload.subview(offset, nalu_len), &out.annexb_bytes);
-      offset += nalu_len;
-    }
-    if (offset != payload.size()) {
-      return std::nullopt;
-    }
-    return out;
-  }
-  if (nal_type == kH264FuA) {
-    if (payload.size() <= 2) {
-      return std::nullopt;
-    }
-    const bool start_bit = (payload[1] & 0x80) != 0;
-    const bool end_bit = (payload[1] & 0x40) != 0;
-    const uint8_t orig_type = payload[1] & 0x1F;
-    if ((start_bit && end_bit) || orig_type == 0 || orig_type >= 24) {
-      return std::nullopt;
-    }
-    out.is_fu = true;
-    out.is_fu_start = start_bit;
-    out.is_fu_end = end_bit;
-    out.nalu_type = orig_type;
-    out.has_sps = (orig_type == kH264NaluSps);
-    out.has_pps = (orig_type == kH264NaluPps);
-    const uint8_t reconstructed_hdr = (payload[0] & 0x60) | orig_type;
-
-    if (start_bit) {
-      out.is_first_in_frame = true;
-      out.is_keyframe = (orig_type == kH264NaluIdr);
-      out.annexb_bytes.insert(out.annexb_bytes.end(), kAnnexBStartCode,
-                              kAnnexBStartCode + 4);
-      out.annexb_bytes.push_back(reconstructed_hdr);
-    }
-    out.annexb_bytes.insert(out.annexb_bytes.end(), payload.data() + 2,
-                            payload.data() + payload.size());
-    return out;
-  }
-  return std::nullopt;
-}
-
-// ======================= H.265 RTP 打包与解包（RFC 7798） =======================
-
-H265Packetizer::H265Packetizer(size_t max_payload_len)
-    : max_payload_len_(std::max<size_t>(max_payload_len, 256)) {}
-
-std::vector<PacketizedPayload> H265Packetizer::PacketizeAnnexB(
-    ArrayView<const uint8_t> bitstream,
-    bool* out_is_keyframe) {
-  const auto raw_nalus = ParseAnnexBNalus(bitstream);
-  std::vector<ArrayView<const uint8_t>> effective_nalus;
-  effective_nalus.reserve(raw_nalus.size() + 3);
-
-  bool has_vps = false;
-  bool has_sps = false;
-  bool has_pps = false;
-  bool has_irap = false;
-
-  for (const auto& nalu : raw_nalus) {
-    if (nalu.size() < 2) {
-      continue;
-    }
-    const uint8_t type = (nalu[0] >> 1) & 0x3F;
-    if (type == kH265Vps) {
-      cached_vps_.assign(nalu.begin(), nalu.end());
-      has_vps = true;
-    } else if (type == kH265Sps) {
-      cached_sps_.assign(nalu.begin(), nalu.end());
-      has_sps = true;
-    } else if (type == kH265Pps) {
-      cached_pps_.assign(nalu.begin(), nalu.end());
-      has_pps = true;
-    } else if (IsH265IrapSlice(type)) {
-      has_irap = true;
-    }
-  }
-
-  if (has_irap) {
-    if (!has_vps && !cached_vps_.empty()) {
-      effective_nalus.emplace_back(cached_vps_);
-    }
-    if (!has_sps && !cached_sps_.empty()) {
-      effective_nalus.emplace_back(cached_sps_);
-    }
-    if (!has_pps && !cached_pps_.empty()) {
-      effective_nalus.emplace_back(cached_pps_);
-    }
-  }
-  for (const auto& nalu : raw_nalus) {
-    if (nalu.size() >= 2) {
-      effective_nalus.push_back(nalu);
-    }
-  }
-  if (out_is_keyframe != nullptr) {
-    *out_is_keyframe = has_irap;
-  }
-
-  std::vector<PacketizedPayload> packets;
-  size_t i = 0;
-  while (i < effective_nalus.size()) {
-    const auto& cur = effective_nalus[i];
-    if (cur.size() <= max_payload_len_) {
-      size_t agg_count = 1;
-      size_t ap_bytes = 2 + 2 + cur.size();
-      uint8_t min_layer_id =
-          static_cast<uint8_t>(((cur[0] & 0x01) << 5) | ((cur[1] >> 3) & 0x1F));
-      uint8_t min_tid = cur[1] & 0x07;
-
-      while (i + agg_count < effective_nalus.size()) {
-        const auto& next = effective_nalus[i + agg_count];
-        if (ap_bytes + 2 + next.size() > max_payload_len_) {
-          break;
-        }
-        ap_bytes += 2 + next.size();
-        const uint8_t lid = static_cast<uint8_t>(((next[0] & 0x01) << 5) |
-                                                 ((next[1] >> 3) & 0x1F));
-        const uint8_t tid = next[1] & 0x07;
-        min_layer_id = std::min(min_layer_id, lid);
-        min_tid = std::min(min_tid, tid);
-        ++agg_count;
-      }
-
-      if (agg_count > 1) {
-        PacketizedPayload pkt;
-        pkt.bytes.resize(ap_bytes);
+      PacketizedPayload pkt;
+      if (agg > 1) {
+        pkt.bytes.resize(total);
         pkt.bytes[0] =
-            static_cast<uint8_t>((kH265Ap << 1) | ((min_layer_id >> 5) & 0x01));
-        pkt.bytes[1] =
-            static_cast<uint8_t>(((min_layer_id & 0x1F) << 3) | (min_tid & 0x07));
-        size_t offset = 2;
-        for (size_t k = 0; k < agg_count; ++k) {
-          const auto& item = effective_nalus[i + k];
-          WriteBigEndian16(pkt.bytes.data() + offset,
-                           static_cast<uint16_t>(item.size()));
-          offset += 2;
-          std::memcpy(pkt.bytes.data() + offset, item.data(), item.size());
-          offset += item.size();
+            h265 ? uint8_t((kH265Ap << 1) | ((lid >> 5) & 1)) : uint8_t(nri | kH264StapA);
+        pkt.bytes[1] = h265 ? uint8_t(((lid & 0x1F) << 3) | tid) : pkt.bytes[1];
+        for (size_t k = 0, off = agg_hdr; k < agg; ++k) {
+          WriteBigEndian16(pkt.bytes.data() + off, static_cast<uint16_t>(nalus[i + k].size()));
+          std::memcpy(pkt.bytes.data() + off + 2, nalus[i + k].data(), nalus[i + k].size());
+          off += 2 + nalus[i + k].size();
         }
-        packets.push_back(std::move(pkt));
-        i += agg_count;
       } else {
-        PacketizedPayload pkt;
         pkt.bytes.assign(cur.begin(), cur.end());
-        packets.push_back(std::move(pkt));
-        ++i;
       }
+      pkts.push_back(std::move(pkt));
+      i += agg;
     } else {
-      const uint8_t orig_type = (cur[0] >> 1) & 0x3F;
-      const uint8_t hdr0 =
-          static_cast<uint8_t>((cur[0] & 0x81) | (kH265Fu << 1));
-      const uint8_t hdr1 = cur[1];
-
-      const uint8_t* payload_ptr = cur.data() + 2;
-      const size_t total_payload = cur.size() - 2;
-      const size_t max_frag_payload = max_payload_len_ - 3;
-      const size_t num_frags =
-          (total_payload + max_frag_payload - 1) / max_frag_payload;
-      const size_t base_frag_size = total_payload / num_frags;
-      size_t remainder = total_payload % num_frags;
-
-      size_t offset = 0;
-      for (size_t f = 0; f < num_frags; ++f) {
-        const size_t chunk = base_frag_size + (remainder > 0 ? 1 : 0);
-        if (remainder > 0) {
-          --remainder;
-        }
-
-        PacketizedPayload pkt;
-        pkt.bytes.resize(3 + chunk);
-        pkt.bytes[0] = hdr0;
-        pkt.bytes[1] = hdr1;
-        uint8_t fu_hdr = orig_type;
-        if (f == 0) {
-          fu_hdr |= 0x80;
-        }
-        if (f + 1 == num_frags) {
-          fu_hdr |= 0x40;
-        }
-        pkt.bytes[2] = fu_hdr;
-        std::memcpy(pkt.bytes.data() + 3, payload_ptr + offset, chunk);
-        packets.push_back(std::move(pkt));
-        offset += chunk;
+      const uint8_t orig = h265 ? ((cur[0] >> 1) & 0x3F) : (cur[0] & 0x1F);
+      const uint8_t h0 =
+          h265 ? uint8_t((cur[0] & 0x81) | (kH265Fu << 1)) : uint8_t((cur[0] & 0xE0) | kH264FuA);
+      const size_t body = cur.size() - min_nal, max_f = max_len - fu_hdr;
+      const size_t n_f = (body + max_f - 1) / max_f, base_sz = body / n_f;
+      for (size_t f = 0, rem = body % n_f, off = min_nal; f < n_f; ++f) {
+        const size_t chunk = base_sz + (rem > 0 ? 1 : 0);
+        rem -= (rem > 0 ? 1 : 0);
+        PacketizedPayload pkt{std::vector<uint8_t>(fu_hdr + chunk)};
+        const uint8_t fh = uint8_t(orig | (f == 0 ? 0x80 : 0) | (f + 1 == n_f ? 0x40 : 0));
+        pkt.bytes[0] = h0;
+        pkt.bytes[1] = h265 ? cur[1] : fh;
+        pkt.bytes[h265 ? 2 : 1] = fh;
+        std::memcpy(pkt.bytes.data() + fu_hdr, cur.data() + off, chunk);
+        pkts.push_back(std::move(pkt));
+        off += chunk;
       }
       ++i;
     }
   }
-
-  if (!packets.empty()) {
-    packets.front().is_first_in_frame = true;
-    packets.back().is_last_in_frame = true;
+  if (!pkts.empty()) {
+    pkts.front().is_first_in_frame = pkts.back().is_last_in_frame = true;
   }
-  return packets;
+  return pkts;
 }
-
-std::optional<DepacketizedUnit> H265Depacketizer::ParsePayload(
-    ArrayView<const uint8_t> payload) {
-  if (payload.size() < 2 || (payload[0] & 0x80u) != 0 ||
-      (payload[1] & 0x07u) == 0) {
-    return std::nullopt;
+bool DepacketizeToSlot(VideoCodec codec, ArrayView<const uint8_t> payload, DepacketizedUnit* out) {
+  std::vector<uint8_t> saved = std::move(out->annexb_bytes);
+  saved.clear();
+  *out = DepacketizedUnit{std::move(saved)};
+  const bool h265 = (codec == VideoCodec::kH265);
+  const size_t min_nal = h265 ? 2 : 1;
+  const uint8_t lim = h265 ? 48 : 24;
+  auto valid_hdr = [&](ArrayView<const uint8_t> b) {
+    return b.size() >= min_nal && (b[0] & 0x80u) == 0 && (!h265 || (b[1] & 0x07u) != 0);
+  };
+  if (!valid_hdr(payload)) {
+    return false;
   }
-  DepacketizedUnit out;
-  const uint8_t nal_type = (payload[0] >> 1) & 0x3F;
-
-  if (nal_type < 48) {
-    out.is_first_in_frame = true;
-    out.nalu_type = nal_type;
-    out.has_vps = (nal_type == kH265Vps);
-    out.has_sps = (nal_type == kH265Sps);
-    out.has_pps = (nal_type == kH265Pps);
-    out.is_keyframe = IsH265IrapSlice(nal_type);
-    AppendAnnexBNalu(payload, &out.annexb_bytes);
-    return out;
+  auto mark = [&](uint8_t t, bool kf) {
+    out->has_vps |= (h265 && t == kH265Vps);
+    out->has_sps |= (t == (h265 ? kH265Sps : kH264Sps));
+    out->has_pps |= (t == (h265 ? kH265Pps : kH264Pps));
+    out->is_keyframe |= (kf && (h265 ? (t >= 16 && t <= 21) : (t == kH264Idr)));
+  };
+  auto push_single = [&](ArrayView<const uint8_t> b) {
+    const uint8_t t = h265 ? ((b[0] >> 1) & 0x3F) : (b[0] & 0x1F);
+    if (!valid_hdr(b) || (!h265 && t == 0) || t >= lim) {
+      return false;
+    }
+    mark(t, true);
+    out->annexb_bytes.insert(out->annexb_bytes.end(), kStartCode, kStartCode + 4);
+    out->annexb_bytes.insert(out->annexb_bytes.end(), b.begin(), b.end());
+    return true;
+  };
+  const uint8_t nt = h265 ? ((payload[0] >> 1) & 0x3F) : (payload[0] & 0x1F);
+  out->nalu_type = nt;
+  if ((h265 || nt >= 1) && nt < lim) {
+    out->is_first_in_frame = true;
+    out->annexb_bytes.reserve(4 + payload.size());
+    return push_single(payload);
   }
-  if (nal_type == kH265Ap) {
-    if (payload.size() <= 4) {
-      RTC_LOG(kWarning) << "Truncated H.265 AP packet";
-      return std::nullopt;
+  if (nt == (h265 ? kH265Ap : kH264StapA) && payload.size() > min_nal + 2) {
+    out->is_first_in_frame = true;
+    out->annexb_bytes.reserve(payload.size() + 16);
+    size_t off = min_nal;
+    for (; off + 2 <= payload.size(); off += 2 + ReadBigEndian16(payload.data() + off)) {
+      const uint16_t len = ReadBigEndian16(payload.data() + off);
+      if (off + 2 + len > payload.size() || !push_single(payload.subview(off + 2, len))) {
+        return false;
+      }
     }
-    out.is_first_in_frame = true;
-    out.nalu_type = kH265Ap;
-    size_t offset = 2;
-    while (offset + 2 <= payload.size()) {
-      const uint16_t nalu_len = ReadBigEndian16(payload.data() + offset);
-      offset += 2;
-      if (nalu_len < 2 || offset + nalu_len > payload.size()) {
-        RTC_LOG(kWarning) << "Malformed H.265 AP NALU length=" << nalu_len;
-        return std::nullopt;
-      }
-      if ((payload[offset] & 0x80u) != 0 ||
-          (payload[offset + 1] & 0x07u) == 0) {
-        return std::nullopt;
-      }
-      const uint8_t inner_type = (payload[offset] >> 1) & 0x3F;
-      if (inner_type >= 48) {
-        return std::nullopt;
-      }
-      if (inner_type == kH265Vps) {
-        out.has_vps = true;
-      } else if (inner_type == kH265Sps) {
-        out.has_sps = true;
-      } else if (inner_type == kH265Pps) {
-        out.has_pps = true;
-      } else if (IsH265IrapSlice(inner_type)) {
-        out.is_keyframe = true;
-      }
-      AppendAnnexBNalu(payload.subview(offset, nalu_len), &out.annexb_bytes);
-      offset += nalu_len;
-    }
-    if (offset != payload.size()) {
-      return std::nullopt;
-    }
-    return out;
+    return off == payload.size();
   }
-  if (nal_type == kH265Fu) {
-    if (payload.size() <= 3) {
-      return std::nullopt;
+  if (nt == (h265 ? kH265Fu : kH264FuA) && payload.size() > min_nal + 1) {
+    const uint8_t fb = payload[min_nal], orig = fb & (h265 ? 0x3F : 0x1F);
+    const bool s_bit = (fb & 0x80) != 0, e_bit = (fb & 0x40) != 0;
+    if ((s_bit && e_bit) || (!h265 && orig == 0) || orig >= lim) {
+      return false;
     }
-    const bool start_bit = (payload[2] & 0x80) != 0;
-    const bool end_bit = (payload[2] & 0x40) != 0;
-    const uint8_t orig_type = payload[2] & 0x3F;
-    if ((start_bit && end_bit) || orig_type >= 48) {
-      return std::nullopt;
+    out->is_fu = true;
+    out->is_fu_start = out->is_first_in_frame = s_bit;
+    out->is_fu_end = e_bit;
+    out->nalu_type = orig;
+    mark(orig, s_bit);
+    out->annexb_bytes.reserve(payload.size() + 4);
+    if (s_bit) {
+      const uint8_t hdr[6] = {
+          0, 0, 0, 1,
+          h265 ? uint8_t((payload[0] & 1) | (orig << 1)) : uint8_t((payload[0] & 0x60) | orig),
+          static_cast<uint8_t>(h265 ? payload[1] : 0)};
+      out->annexb_bytes.insert(out->annexb_bytes.end(), hdr, hdr + (h265 ? 6 : 5));
     }
-    out.is_fu = true;
-    out.is_fu_start = start_bit;
-    out.is_fu_end = end_bit;
-    out.nalu_type = orig_type;
-    out.has_vps = (orig_type == kH265Vps);
-    out.has_sps = (orig_type == kH265Sps);
-    out.has_pps = (orig_type == kH265Pps);
-    if (start_bit) {
-      out.is_first_in_frame = true;
-      out.is_keyframe = IsH265IrapSlice(orig_type);
-      const uint8_t rec_hdr0 =
-          static_cast<uint8_t>((payload[0] & 0x01) | (orig_type << 1));
-      const uint8_t rec_hdr1 = payload[1];
-      out.annexb_bytes.insert(out.annexb_bytes.end(), kAnnexBStartCode,
-                              kAnnexBStartCode + 4);
-      out.annexb_bytes.push_back(rec_hdr0);
-      out.annexb_bytes.push_back(rec_hdr1);
-    }
-    out.annexb_bytes.insert(out.annexb_bytes.end(), payload.data() + 3,
-                            payload.data() + payload.size());
-    return out;
+    out->annexb_bytes.insert(out->annexb_bytes.end(), payload.data() + min_nal + 1,
+                             payload.data() + payload.size());
+    return true;
   }
-  return std::nullopt;
+  return false;
 }
-
 }  // namespace rtc

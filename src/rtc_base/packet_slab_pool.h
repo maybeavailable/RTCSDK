@@ -1,18 +1,13 @@
 #ifndef SRC_RTC_BASE_PACKET_SLAB_POOL_H_
 #define SRC_RTC_BASE_PACKET_SLAB_POOL_H_
 
-// 基于 Boost.Intrusive slist 的预分配定长 MTU Slab 内存池。
-// 防止嵌入式设备在 7x24 小时连续视频推流期间产生堆内存碎片。
-
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <vector>
-
-#include <boost/intrusive/slist.hpp>
 
 #include "api/array_view.h"
 
@@ -21,10 +16,11 @@ namespace rtc {
 constexpr size_t kMaxSlabPacketCapacity = 2048;
 constexpr size_t kDefaultSlabHeadroomBytes = 16;
 
-struct SlabPacketBuffer : public boost::intrusive::slist_base_hook<> {
+struct SlabPacketBuffer {
   std::array<uint8_t, kMaxSlabPacketCapacity> storage;
   size_t size = 0;
   size_t head_offset = kDefaultSlabHeadroomBytes;
+  uint32_t next_free_idx = UINT32_MAX;
 
   uint8_t* MutableData() { return storage.data() + head_offset; }
   const uint8_t* Data() const { return storage.data() + head_offset; }
@@ -52,17 +48,13 @@ class PacketSlabPool : public std::enable_shared_from_this<PacketSlabPool> {
   struct Deleter {
     std::shared_ptr<PacketSlabPool> pool;
     bool from_arena = true;
-
     void operator()(SlabPacketBuffer* buf) const noexcept;
   };
 
   using PacketPtr = std::unique_ptr<SlabPacketBuffer, Deleter>;
 
-  static std::shared_ptr<PacketSlabPool> Create(
-      size_t preallocated_slots = 2048);
-
+  static std::shared_ptr<PacketSlabPool> Create(size_t preallocated_slots = 2048);
   ~PacketSlabPool() = default;
-
   PacketSlabPool(const PacketSlabPool&) = delete;
   PacketSlabPool& operator=(const PacketSlabPool&) = delete;
 
@@ -74,10 +66,9 @@ class PacketSlabPool : public std::enable_shared_from_this<PacketSlabPool> {
   explicit PacketSlabPool(size_t preallocated_slots);
   void ReleaseToFreeList(SlabPacketBuffer* buf) noexcept;
 
-  mutable std::mutex mutex_;
+  mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
   std::vector<SlabPacketBuffer> arena_;
-  boost::intrusive::slist<SlabPacketBuffer, boost::intrusive::cache_last<false>>
-      free_list_;
+  uint32_t free_head_ = UINT32_MAX;
   size_t free_count_ = 0;
 };
 

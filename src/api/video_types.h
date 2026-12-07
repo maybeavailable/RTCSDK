@@ -14,18 +14,9 @@ namespace rtc {
 constexpr size_t kMaxFrameReferences = 5;
 constexpr uint32_t kVideoPayloadClockHz = 90'000;
 
-enum class VideoCodec {
-  kH264 = RTC_CODEC_H264,
-  kH265 = RTC_CODEC_H265,
-};
+enum class VideoCodec { kH264 = RTC_CODEC_H264, kH265 = RTC_CODEC_H265 };
+enum class SpatialLayer : uint8_t { kLow = RTC_STREAM_LAYER_LOW, kHigh = RTC_STREAM_LAYER_HIGH };
 
-enum class SpatialLayer : uint8_t {
-  kLow = RTC_STREAM_LAYER_LOW,
-  kHigh = RTC_STREAM_LAYER_HIGH,
-};
-
-// 对标 libwebrtc GenericFrameInfo / DependencyDescriptor 的紧凑帧依赖元数据，
-// 在 WebRTC RTP 与 MoQ 两种传输模式间采用完全一致的结构共享。
 struct FrameDependencyMetadata {
   int64_t frame_id = -1;
   uint16_t picture_id = 0;
@@ -54,23 +45,16 @@ struct LayerAllocation {
 };
 
 struct VideoBitrateAllocation {
-  LayerAllocation layers[2];  // 空间层码率分配：[0] 为 kLow 低清层，[1] 为 kHigh 高清层
-
+  LayerAllocation layers[2];
   uint32_t TotalBitrateBps() const {
-    uint32_t sum = 0;
-    for (const auto& layer_alloc : layers) {
-      if (layer_alloc.active) {
-        sum += layer_alloc.target_bitrate_bps;
-      }
-    }
-    return sum;
+    return (layers[0].active ? layers[0].target_bitrate_bps : 0u) +
+           (layers[1].active ? layers[1].target_bitrate_bps : 0u);
   }
 };
 
 constexpr uint32_t MicrosToRtp90kHzU64(uint64_t ts_us) {
   return static_cast<uint32_t>(
-      ((ts_us / 1000ULL) * 90ULL + ((ts_us % 1000ULL) * 90ULL) / 1000ULL) &
-      0xFFFFFFFFULL);
+      ((ts_us / 1000ULL) * 90ULL + ((ts_us % 1000ULL) * 90ULL) / 1000ULL) & 0xFFFFFFFFULL);
 }
 
 constexpr uint32_t MicrosToRtp90kHz(int64_t ts_us) {

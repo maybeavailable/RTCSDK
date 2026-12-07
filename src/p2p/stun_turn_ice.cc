@@ -3,10 +3,17 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#ifdef __linux__
+#include <sys/socket.h>
+#include <cerrno>
+#endif
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
-#include <sstream>
+#include <map>
+#include <mutex>
+#include <set>
 
 #include <boost/asio/ip/v6_only.hpp>
 #include <boost/crc.hpp>
@@ -15,2663 +22,1268 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
-#include "modules/rtp_rtcp/byte_io.h"
+#include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
 
 namespace rtc {
 
+namespace ip = boost::asio::ip;
+using boost::asio::buffer;
+using ip::udp;
+using ErrCode = boost::system::error_code;
+bool ConsumePrefix(std::string_view* sv, std::string_view prefix) {
+  return sv->substr(0, prefix.size()) == prefix && (sv->remove_prefix(prefix.size()), true);
+}
+std::string_view NextWsToken(std::string_view* sv) {
+  while (!sv->empty() && ((*sv)[0] == ' ' || (*sv)[0] == '\t'))
+    sv->remove_prefix(1);
+  const size_t end = sv->find_first_of(" \t");
+  const std::string_view tok = sv->substr(0, end);
+  return *sv = (end == std::string_view::npos) ? std::string_view{} : sv->substr(end), tok;
+}
+uint32_t RandNonZero32() {
+  uint32_t v = 0;
+  do {
+    RAND_bytes(reinterpret_cast<uint8_t*>(&v), 4);
+  } while (v == 0);
+  return v;
+}
+std::string RandomToken(size_t len) {
+  static constexpr char kA[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  std::string out(len, '0');
+  RAND_bytes(reinterpret_cast<uint8_t*>(out.data()), int(len));
+  for (char& c : out)
+    c = kA[uint8_t(c) % (sizeof(kA) - 1)];
+  return out;
+}
+void TuneUdpSocket(udp::socket& sock) {
+  ErrCode ec;
+  sock.set_option(boost::asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ec);
+  sock.set_option(boost::asio::socket_base::send_buffer_size(4 * 1024 * 1024), ec);
+  sock.non_blocking(true, ec);
+}
+
 namespace {
-constexpr uint32_t kStunFingerprintXor = 0x5354554Eu;
 
-void WriteUint64BE(uint8_t* dst, uint64_t val) {
-  WriteBigEndian32(dst, static_cast<uint32_t>(val >> 32));
-  WriteBigEndian32(dst + 4, static_cast<uint32_t>(val & 0xFFFFFFFFULL));
+namespace sa = stun_attr_type;
+using SM = StunMessageType;
+using IC = IceCandidateType;
+using IS = IceTransportState;
+using Ep = udp::endpoint;
+constexpr uint32_t kStunFpXor = 0x5354554Eu;
+constexpr TimeDelta kPermRefresh = TdSec(240), kChanRefresh = TdSec(480), kBindCd = TdMs(250);
+constexpr const char* kCandTags[] = {"host", "srflx", "prflx", "relay"};
+struct NullIceObs final : IceTransportObserver {
+  void OnLocalCandidateGathered(const IceCandidate&) override {}
+  void OnIceTransportStateChanged(IS) override {}
+  void OnIcePacketReceived(ArrayView<uint8_t>, Timestamp) override {}
+} g_null_ice_obs;
+constexpr auto AnyEp = [](bool v6, uint16_t port = 0) {
+  return v6 ? Ep{ip::address_v6::any(), port}
+            : Ep{ip::address_v4::any(), port};
+};
+bool ParseCandHdr(std::string_view line, IceCandidate* out, std::string_view* host, uint16_t* port,
+    std::string_view* rest) {
+  line = TrimAscii(line);
+  ConsumePrefix(&line, "a=");
+  ConsumePrefix(&line, "candidate:");
+  const auto fnd = NextWsToken(&line), cs = NextWsToken(&line), pr = NextWsToken(&line);
+  const auto ps = NextWsToken(&line), hs = NextWsToken(&line), pts = NextWsToken(&line);
+  const auto tk = NextWsToken(&line), tv = NextWsToken(&line);
+  int ti = -1;
+  for (int i = 0; i < 4; ++i)
+    ti = (tv == kCandTags[i]) ? i : ti;
+  if (fnd.empty() || hs.empty() || tk != "typ" || ti < 0 || !ParseUint32(cs, &out->component)
+      || out->component != 1 || !EqualsIgnoreCase(pr, "udp") || !ParseUint32(ps, &out->priority)
+      || !ParseUint16(pts, port) || *port == 0)
+    return false;
+  *out = {std::string(fnd), "udp", 1, out->priority, {}, {}, IC(ti)};
+  return *host = hs, *rest = line, true;
 }
-
-uint64_t ReadUint64BE(const uint8_t* src) {
-  return (static_cast<uint64_t>(ReadBigEndian32(src)) << 32) |
-         static_cast<uint64_t>(ReadBigEndian32(src + 4));
-}
-
-void AppendAttr(uint16_t type,
-                const uint8_t* val,
-                size_t len,
-                std::vector<uint8_t>* buf) {
-  const size_t padded = (len + 3) & ~size_t{3};
+void AppendAttr(uint16_t type, const void* val, size_t len, std::vector<uint8_t>* buf) {
   const size_t pos = buf->size();
-  buf->resize(pos + 4 + padded, 0);
-  WriteBigEndian16(buf->data() + pos, type);
-  WriteBigEndian16(buf->data() + pos + 2, static_cast<uint16_t>(len));
-  if (len > 0 && val != nullptr) {
-    std::memcpy(buf->data() + pos + 4, val, len);
-  }
+  buf->resize(pos + 4 + ((len + 3) & ~size_t{3}), 0);
+  Wr16(buf->data() + pos, type), Wr16(buf->data() + pos + 2, uint16_t(len));
+  (len > 0 && val) ? (void)std::memcpy(buf->data() + pos + 4, val, len) : void();
 }
-
-void AppendXorEndpointAttr(uint16_t attr_type,
-                           const boost::asio::ip::udp::endpoint& ep,
-                           const StunTransactionId& tx_id,
-                           std::vector<uint8_t>* buf) {
-  if (ep.address().is_v4()) {
-    uint8_t v[8]{};
-    v[0] = 0;
-    v[1] = 0x01;
-    const uint16_t xport =
-        ep.port() ^ static_cast<uint16_t>(kStunMagicCookie >> 16);
-    WriteBigEndian16(v + 2, xport);
-    const uint32_t xaddr = ep.address().to_v4().to_uint() ^ kStunMagicCookie;
-    WriteBigEndian32(v + 4, xaddr);
-    AppendAttr(attr_type, v, 8, buf);
-  } else if (ep.address().is_v6()) {
-    uint8_t v[20]{};
-    v[0] = 0;
-    v[1] = 0x02;
-    const uint16_t xport =
-        ep.port() ^ static_cast<uint16_t>(kStunMagicCookie >> 16);
-    WriteBigEndian16(v + 2, xport);
-    const auto bytes = ep.address().to_v6().to_bytes();
-    uint8_t xor_mask[16];
-    WriteBigEndian32(xor_mask, kStunMagicCookie);
-    std::memcpy(xor_mask + 4, tx_id.data(), 12);
-    for (size_t i = 0; i < 16; ++i) {
-      v[4 + i] = bytes[i] ^ xor_mask[i];
-    }
-    AppendAttr(attr_type, v, 20, buf);
-  }
+void AppendXorEp(uint16_t type, const std::optional<Ep>& ep, const StunTransactionId& tx,
+    std::vector<uint8_t>* buf) {
+  if (!ep || (!ep->address().is_v4() && !ep->address().is_v6()))
+    return;
+  const bool v6 = ep->address().is_v6();
+  uint8_t v[20]{0, uint8_t(v6 ? 0x02 : 0x01)}, mask[16];
+  Wr32(mask, kStunMagicCookie), std::memcpy(mask + 4, tx.data(), 12);
+  Wr16(v + 2, ep->port() ^ uint16_t(kStunMagicCookie >> 16));
+  v6 ? (void)std::memcpy(v + 4, ep->address().to_v6().to_bytes().data(), 16) : Wr32(v + 4,
+      ep->address().to_v4().to_uint());
+  for (size_t i = 0, n = v6 ? 16 : 4; i < n; ++i)
+    v[4 + i] ^= mask[i];
+  AppendAttr(type, v, v6 ? 20 : 8, buf);
 }
-
-std::optional<boost::asio::ip::udp::endpoint> ParseXorEndpointAttr(
-    const uint8_t* val,
-    size_t len,
-    const StunTransactionId& tx_id) {
-  if (len < 8) {
+std::optional<Ep> ParseXorEp(const uint8_t* val, size_t len, const StunTransactionId& tx) {
+  if (len < 8 || (val[1] != 0x01 && (val[1] != 0x02 || len < 20)))
     return std::nullopt;
-  }
-  const uint8_t family = val[1];
-  const uint16_t port =
-      ReadBigEndian16(val + 2) ^ static_cast<uint16_t>(kStunMagicCookie >> 16);
-  if (family == 0x01) {
-    const uint32_t ip = ReadBigEndian32(val + 4) ^ kStunMagicCookie;
-    return boost::asio::ip::udp::endpoint(boost::asio::ip::address_v4(ip),
-                                          port);
-  }
-  if (family == 0x02 && len >= 20) {
-    boost::asio::ip::address_v6::bytes_type b;
-    uint8_t xor_mask[16];
-    WriteBigEndian32(xor_mask, kStunMagicCookie);
-    std::memcpy(xor_mask + 4, tx_id.data(), 12);
-    for (size_t i = 0; i < 16; ++i) {
-      b[i] = val[4 + i] ^ xor_mask[i];
-    }
-    return boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6(b), port);
-  }
-  return std::nullopt;
+  const uint16_t port = Rd16(val + 2) ^ uint16_t(kStunMagicCookie >> 16);
+  if (val[1] == 0x01)
+    return Ep(ip::address_v4(Rd32(val + 4) ^ kStunMagicCookie), port);
+  uint8_t mask[16];
+  Wr32(mask, kStunMagicCookie), std::memcpy(mask + 4, tx.data(), 12);
+  ip::address_v6::bytes_type b;
+  for (size_t i = 0; i < 16; ++i)
+    b[i] = val[4 + i] ^ mask[i];
+  return Ep(ip::address_v6(b), port);
+}
+bool VerifyMiAt(ByteView pkt, size_t off, std::string_view key) {
+  if (key.empty() || off < 20 || off + 24 > pkt.size())
+    return false;
+  uint8_t sbuf[512], exp[20];
+  std::vector<uint8_t> hbuf;
+  uint8_t* pfx = off <= sizeof(sbuf) ? sbuf : (hbuf.resize(off), hbuf.data());
+  std::memcpy(pfx, pkt.data(), off);
+  Wr16(pfx + 2, uint16_t((off - 20) + 24));
+  unsigned int elen = 0;
+  HMAC(EVP_sha1(), key.data(), int(key.size()), pfx, off, exp, &elen);
+  return CRYPTO_memcmp(exp, pkt.data() + off + 4, 20) == 0;
 }
 
-const char* IceStateToString(IceTransportState state) {
-  switch (state) {
-    case IceTransportState::kNew:
-      return "kNew";
-    case IceTransportState::kChecking:
-      return "kChecking";
-    case IceTransportState::kConnected:
-      return "kConnected";
-    case IceTransportState::kCompleted:
-      return "kCompleted";
-    case IceTransportState::kDisconnected:
-      return "kDisconnected";
-    case IceTransportState::kFailed:
-      return "kFailed";
-  }
-  return "Unknown";
-}
 }  // namespace
 
-// ======================= StunMessage STUN 报文编解码 =======================
-
-StunMessage::StunMessage(StunMessageType type)
-    : type_(type), tx_id_(GenerateTransactionId()) {}
-
-bool StunMessage::IsStunPacket(ArrayView<const uint8_t> packet) {
-  if (packet.size() < 20) {
-    return false;
-  }
-  if ((packet[0] & 0xC0) != 0x00) {
-    return false;
-  }
-  return ReadBigEndian32(packet.data() + 4) == kStunMagicCookie;
+bool StunMessage::IsStunPacket(ByteView packet) {
+  return packet.size() >= 20 && (packet[0] & 0xC0u) == 0u && Rd32(packet.data()
+      + 4) == kStunMagicCookie;
 }
-
 StunTransactionId StunMessage::GenerateTransactionId() {
   StunTransactionId id{};
-  RAND_bytes(id.data(), static_cast<int>(id.size()));
-  return id;
+  return RAND_bytes(id.data(), int(id.size())), id;
 }
-
-std::string StunMessage::ComputeLongTermKey(std::string_view username,
-                                            std::string_view realm,
-                                            std::string_view password) {
-  std::string input;
-  input.reserve(username.size() + realm.size() + password.size() + 2);
-  input.append(username);
-  input.push_back(':');
-  input.append(realm);
-  input.push_back(':');
-  input.append(password);
-
-  unsigned char digest[EVP_MAX_MD_SIZE];
-  unsigned int digest_len = 0;
-  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-  EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
-  EVP_DigestUpdate(ctx, input.data(), input.size());
-  EVP_DigestFinal_ex(ctx, digest, &digest_len);
-  EVP_MD_CTX_free(ctx);
-  return std::string(reinterpret_cast<const char*>(digest), digest_len);
+std::string StunMessage::ComputeLongTermKey(std::string_view u, std::string_view r,
+    std::string_view p) {
+  const std::string in = std::string(u) + ":" + std::string(r) + ":" + std::string(p);
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  EVP_Digest(in.data(), in.size(), md, &len, EVP_md5(), nullptr);
+  return std::string(reinterpret_cast<const char*>(md), len);
 }
-
-std::vector<uint8_t> StunMessage::Serialize(std::string_view integrity_key,
-                                            bool add_fingerprint) const {
+std::vector<uint8_t> StunMessage::Serialize(std::string_view ikey, bool add_fp) const {
   std::vector<uint8_t> out(20, 0);
-  WriteBigEndian16(out.data(), static_cast<uint16_t>(type_));
-  WriteBigEndian32(out.data() + 4, kStunMagicCookie);
+  out.reserve(128);
+  Wr16(out.data(), uint16_t(type_)), Wr32(out.data() + 4, kStunMagicCookie);
   std::memcpy(out.data() + 8, tx_id_.data(), 12);
-
-  if (username_.has_value()) {
-    AppendAttr(stun_attr_type::kUsername,
-               reinterpret_cast<const uint8_t*>(username_->data()),
-               username_->size(), &out);
-  }
-  if (realm_.has_value()) {
-    AppendAttr(stun_attr_type::kRealm,
-               reinterpret_cast<const uint8_t*>(realm_->data()), realm_->size(),
-               &out);
-  }
-  if (nonce_.has_value()) {
-    AppendAttr(stun_attr_type::kNonce,
-               reinterpret_cast<const uint8_t*>(nonce_->data()), nonce_->size(),
-               &out);
-  }
-  if (priority_.has_value()) {
+  auto put_s = [&](uint16_t t, const std::optional<std::string>& s) {
+    s ? AppendAttr(t, s->data(), s->size(), &out) : void();
+  };
+  auto put_u32 = [&](uint16_t t, uint32_t v) {
     uint8_t b[4];
-    WriteBigEndian32(b, *priority_);
-    AppendAttr(stun_attr_type::kPriority, b, 4, &out);
-  }
-  if (use_candidate_) {
-    AppendAttr(stun_attr_type::kUseCandidate, nullptr, 0, &out);
-  }
-  if (ice_controlling_.has_value()) {
+    Wr32(b, v), AppendAttr(t, b, 4, &out);
+  };
+  auto put_64 = [&](uint16_t t, const std::optional<uint64_t>& v) {
     uint8_t b[8];
-    WriteUint64BE(b, *ice_controlling_);
-    AppendAttr(stun_attr_type::kIceControlling, b, 8, &out);
+    v ? (Wr64(b, *v), AppendAttr(t, b, 8, &out)) : void();
+  };
+  put_s(sa::kUsername, username_), put_s(sa::kRealm, realm_), put_s(sa::kNonce, nonce_);
+  priority_ ? put_u32(sa::kPriority, *priority_) : void();
+  use_cand_ ? AppendAttr(sa::kUseCandidate, nullptr, 0, &out) : void();
+  put_64(sa::kIceControlling, ice_ctrl_), put_64(sa::kIceControlled, ice_ctrld_);
+  ch_num_ ? put_u32(sa::kChannelNumber, uint32_t{*ch_num_} << 16) : void();
+  lifetime_ ? put_u32(sa::kLifetime, *lifetime_) : void();
+  req_tp_ ? put_u32(sa::kRequestedTransport, uint32_t{*req_tp_} << 24) : void();
+  put_s(sa::kSoftware, software_);
+  if (err_) {
+    std::vector<uint8_t> err(4 + rsn_.size(), 0);
+    err[2] = uint8_t(*err_ / 100), err[3] = uint8_t(*err_ % 100);
+    std::memcpy(err.data() + 4, rsn_.data(), rsn_.size());
+    AppendAttr(sa::kErrorCode, err.data(), err.size(), &out);
   }
-  if (ice_controlled_.has_value()) {
-    uint8_t b[8];
-    WriteUint64BE(b, *ice_controlled_);
-    AppendAttr(stun_attr_type::kIceControlled, b, 8, &out);
+  AppendXorEp(sa::kXorMappedAddress, xor_mapped_, tx_id_, &out);
+  AppendXorEp(sa::kXorRelayedAddress, xor_relayed_, tx_id_, &out);
+  for (const auto& xp : xor_peers_)
+    AppendXorEp(sa::kXorPeerAddress, xp, tx_id_, &out);
+  data_ ? AppendAttr(sa::kData, data_->data(), data_->size(), &out) : void();
+  if (!ikey.empty()) {
+    Wr16(out.data() + 2, uint16_t((out.size() - 20) + 24));
+    unsigned char hmac[20];
+    unsigned int hlen = 0;
+    HMAC(EVP_sha1(), ikey.data(), int(ikey.size()), out.data(), out.size(), hmac, &hlen);
+    AppendAttr(sa::kMessageIntegrity, hmac, 20, &out);
   }
-  if (channel_number_.has_value()) {
-    uint8_t b[4]{};
-    WriteBigEndian16(b, *channel_number_);
-    AppendAttr(stun_attr_type::kChannelNumber, b, 4, &out);
-  }
-  if (lifetime_.has_value()) {
-    uint8_t b[4]{};
-    WriteBigEndian32(b, *lifetime_);
-    AppendAttr(stun_attr_type::kLifetime, b, 4, &out);
-  }
-  if (requested_transport_.has_value()) {
-    uint8_t b[4]{*requested_transport_, 0, 0, 0};
-    AppendAttr(stun_attr_type::kRequestedTransport, b, 4, &out);
-  }
-  if (software_.has_value()) {
-    AppendAttr(stun_attr_type::kSoftware,
-               reinterpret_cast<const uint8_t*>(software_->data()),
-               software_->size(), &out);
-  }
-  if (error_code_.has_value()) {
-    std::vector<uint8_t> err_val(4 + error_reason_.size(), 0);
-    err_val[2] = static_cast<uint8_t>(*error_code_ / 100);
-    err_val[3] = static_cast<uint8_t>(*error_code_ % 100);
-    if (!error_reason_.empty()) {
-      std::memcpy(err_val.data() + 4, error_reason_.data(),
-                  error_reason_.size());
-    }
-    AppendAttr(stun_attr_type::kErrorCode, err_val.data(), err_val.size(),
-               &out);
-  }
-  if (xor_mapped_.has_value()) {
-    AppendXorEndpointAttr(stun_attr_type::kXorMappedAddress, *xor_mapped_,
-                          tx_id_, &out);
-  }
-  if (xor_relayed_.has_value()) {
-    AppendXorEndpointAttr(stun_attr_type::kXorRelayedAddress, *xor_relayed_,
-                          tx_id_, &out);
-  }
-  for (const auto& xp : xor_peers_) {
-    AppendXorEndpointAttr(stun_attr_type::kXorPeerAddress, xp, tx_id_, &out);
-  }
-  if (data_.has_value()) {
-    AppendAttr(stun_attr_type::kData, data_->data(), data_->size(), &out);
-  }
-
-  if (!integrity_key.empty()) {
-    const uint16_t len_with_mi = static_cast<uint16_t>((out.size() - 20) + 24);
-    WriteBigEndian16(out.data() + 2, len_with_mi);
-
-    unsigned char hmac_val[20];
-    unsigned int hmac_len = 0;
-    HMAC(EVP_sha1(), integrity_key.data(),
-         static_cast<int>(integrity_key.size()), out.data(), out.size(),
-         hmac_val, &hmac_len);
-    AppendAttr(stun_attr_type::kMessageIntegrity, hmac_val, 20, &out);
-  }
-
-  if (add_fingerprint) {
-    const uint16_t len_with_fp = static_cast<uint16_t>((out.size() - 20) + 8);
-    WriteBigEndian16(out.data() + 2, len_with_fp);
-
+  Wr16(out.data() + 2, uint16_t((out.size() - 20) + (add_fp ? 8 : 0)));
+  if (add_fp) {
     boost::crc_32_type crc;
     crc.process_bytes(out.data(), out.size());
-    const uint32_t fp = crc.checksum() ^ kStunFingerprintXor;
-    uint8_t fp_bytes[4];
-    WriteBigEndian32(fp_bytes, fp);
-    AppendAttr(stun_attr_type::kFingerprint, fp_bytes, 4, &out);
-  } else {
-    WriteBigEndian16(out.data() + 2, static_cast<uint16_t>(out.size() - 20));
+    put_u32(sa::kFingerprint, crc.checksum() ^ kStunFpXor);
   }
   return out;
 }
-
-std::optional<StunMessage> StunMessage::Parse(
-    ArrayView<const uint8_t> packet,
-    std::string_view verify_integrity_key) {
-  if (!IsStunPacket(packet)) {
+bool StunMessage::VerifyIntegrity(Bytes raw_packet, std::string_view key) const {
+  return has_mi_ && VerifyMiAt(raw_packet, mi_offset_, key);
+}
+std::optional<StunMessage> StunMessage::Parse(Bytes packet, std::string_view key) {
+  if (!IsStunPacket(packet))
     return std::nullopt;
-  }
-  const uint8_t* data = packet.data();
-  const size_t len = packet.size();
-  const uint16_t msg_len = ReadBigEndian16(data + 2);
-  if ((msg_len % 4) != 0 || static_cast<size_t>(20 + msg_len) > len) {
+  const uint8_t* d = packet.data();
+  const uint16_t msg_len = Rd16(d + 2);
+  if ((msg_len & 3u) != 0u || size_t(20 + msg_len) > packet.size())
     return std::nullopt;
-  }
-
-  StunMessage msg;
-  msg.type_ = static_cast<StunMessageType>(ReadBigEndian16(data));
-  std::memcpy(msg.tx_id_.data(), data + 8, 12);
-
-  bool mi_verified = verify_integrity_key.empty();
-  bool saw_mi = false;
-  bool saw_fp = false;
-  size_t offset = 20;
-  const size_t end = 20 + msg_len;
-
-  while (offset + 4 <= end) {
-    if (saw_fp) {
-      // RFC 5389 第 15.5 节：FINGERPRINT 之后禁止出现任何属性。
+  StunMessage msg(SM(Rd16(d)), {});
+  std::memcpy(msg.tx_id_.data(), d + 8, 12);
+  bool mi_ok = key.empty(), saw_mi = false, saw_fp = false;
+  for (size_t off = 20, end = 20 + msg_len, pad = 0; off + 4 <= end; off += 4 + pad) {
+    const uint16_t at = Rd16(d + off), al = Rd16(d + off + 2);
+    pad = (size_t{al} + 3) & ~size_t{3};
+    if (saw_fp || off + 4 + pad > end)
       return std::nullopt;
-    }
-    const uint16_t attr_type = ReadBigEndian16(data + offset);
-    const uint16_t attr_len = ReadBigEndian16(data + offset + 2);
-    const size_t padded_len = (static_cast<size_t>(attr_len) + 3) & ~size_t{3};
-    if (offset + 4 + padded_len > end) {
-      return std::nullopt;
-    }
-    if (saw_mi && attr_type != stun_attr_type::kFingerprint) {
-      // RFC 5389 第 15.4 节：MESSAGE-INTEGRITY 之后除 FINGERPRINT 外的所有属性必须忽略，防止未签名属性覆盖。
-      offset += 4 + padded_len;
+    if (saw_mi && at != sa::kFingerprint)
       continue;
+    const uint8_t* val = d + off + 4;
+    const char* sv = reinterpret_cast<const char*>(val);
+    auto* sdst = at == sa::kUsername ? &msg.username_ : at == sa::kRealm ? &msg.realm_
+        : at == sa::kNonce ? &msg.nonce_ : at == sa::kSoftware ? &msg.software_ : nullptr;
+    if (sdst)
+      sdst->emplace(sv, al);
+    else if ((at == sa::kPriority || at == sa::kLifetime) && al == 4)
+      (at == sa::kPriority ? msg.priority_ : msg.lifetime_) = Rd32(val);
+    else if (at == sa::kUseCandidate)
+      msg.use_cand_ = true;
+    else if ((at == sa::kIceControlling || at == sa::kIceControlled) && al == 8)
+      (at == sa::kIceControlling ? msg.ice_ctrl_ : msg.ice_ctrld_) = Rd64(val);
+    else if (at == sa::kChannelNumber && al >= 2)
+      msg.ch_num_ = Rd16(val);
+    else if (at == sa::kRequestedTransport && al >= 1)
+      msg.req_tp_ = val[0];
+    else if (at == sa::kData)
+      msg.data_.emplace(val, val + al);
+    else if (at == sa::kErrorCode && al >= 4)
+      msg.set_error_code(int(val[2] & 0x07) * 100 + val[3], al > 4 ? std::string(sv + 4, al - 4)
+          : "");
+    else if (at == sa::kXorMappedAddress || at == sa::kXorRelayedAddress)
+      (at == sa::kXorMappedAddress ? msg.xor_mapped_ : msg.xor_relayed_) = ParseXorEp(val, al,
+          msg.tx_id_);
+    else if (at == sa::kXorPeerAddress) {
+      if (auto ep = ParseXorEp(val, al, msg.tx_id_))
+        msg.xor_peers_.push_back(*ep);
+    } else if (at == sa::kMessageIntegrity) {
+      if (al != 20)
+        return std::nullopt;
+      saw_mi = msg.has_mi_ = true, msg.mi_offset_ = uint16_t(off);
+      if (!key.empty() && !(mi_ok = VerifyMiAt(packet, off, key)))
+        return std::nullopt;
+    } else if (at == sa::kFingerprint) {
+      uint8_t adj[2];
+      Wr16(adj, uint16_t((off - 20) + 8));
+      boost::crc_32_type crc;
+      crc.process_bytes(d, 2), crc.process_bytes(adj, 2), crc.process_bytes(d + 4, off - 4);
+      if (al != 4 || Rd32(val) != (crc.checksum() ^ kStunFpXor))
+        return std::nullopt;
+      saw_fp = true;
     }
-    const uint8_t* val = data + offset + 4;
-
-    switch (attr_type) {
-      case stun_attr_type::kUsername:
-        msg.username_.emplace(reinterpret_cast<const char*>(val), attr_len);
-        break;
-      case stun_attr_type::kRealm:
-        msg.realm_.emplace(reinterpret_cast<const char*>(val), attr_len);
-        break;
-      case stun_attr_type::kNonce:
-        msg.nonce_.emplace(reinterpret_cast<const char*>(val), attr_len);
-        break;
-      case stun_attr_type::kPriority:
-        if (attr_len == 4) {
-          msg.priority_ = ReadBigEndian32(val);
-        }
-        break;
-      case stun_attr_type::kUseCandidate:
-        msg.use_candidate_ = true;
-        break;
-      case stun_attr_type::kIceControlling:
-        if (attr_len == 8) {
-          msg.ice_controlling_ = ReadUint64BE(val);
-        }
-        break;
-      case stun_attr_type::kIceControlled:
-        if (attr_len == 8) {
-          msg.ice_controlled_ = ReadUint64BE(val);
-        }
-        break;
-      case stun_attr_type::kChannelNumber:
-        if (attr_len >= 2) {
-          msg.channel_number_ = ReadBigEndian16(val);
-        }
-        break;
-      case stun_attr_type::kLifetime:
-        if (attr_len == 4) {
-          msg.lifetime_ = ReadBigEndian32(val);
-        }
-        break;
-      case stun_attr_type::kRequestedTransport:
-        if (attr_len >= 1) {
-          msg.requested_transport_ = val[0];
-        }
-        break;
-      case stun_attr_type::kData:
-        msg.data_.emplace(val, val + attr_len);
-        break;
-      case stun_attr_type::kSoftware:
-        msg.software_.emplace(reinterpret_cast<const char*>(val), attr_len);
-        break;
-      case stun_attr_type::kErrorCode:
-        if (attr_len >= 4) {
-          msg.error_code_ = static_cast<int>(val[2] & 0x07) * 100 + val[3];
-          if (attr_len > 4) {
-            msg.error_reason_.assign(reinterpret_cast<const char*>(val + 4),
-                                     attr_len - 4);
-          }
-        }
-        break;
-      case stun_attr_type::kXorMappedAddress:
-        msg.xor_mapped_ = ParseXorEndpointAttr(val, attr_len, msg.tx_id_);
-        break;
-      case stun_attr_type::kXorRelayedAddress:
-        msg.xor_relayed_ = ParseXorEndpointAttr(val, attr_len, msg.tx_id_);
-        break;
-      case stun_attr_type::kXorPeerAddress:
-        if (auto ep = ParseXorEndpointAttr(val, attr_len, msg.tx_id_)) {
-          msg.xor_peers_.push_back(*ep);
-        }
-        break;
-      case stun_attr_type::kMessageIntegrity:
-        if (attr_len != 20) {
-          return std::nullopt;
-        }
-        saw_mi = true;
-        msg.has_message_integrity_ = true;
-        if (!verify_integrity_key.empty()) {
-          std::vector<uint8_t> prefix(data, data + offset);
-          WriteBigEndian16(prefix.data() + 2,
-                           static_cast<uint16_t>((offset - 20) + 24));
-          unsigned char expected[20];
-          unsigned int exp_len = 0;
-          HMAC(EVP_sha1(), verify_integrity_key.data(),
-               static_cast<int>(verify_integrity_key.size()), prefix.data(),
-               prefix.size(), expected, &exp_len);
-          if (CRYPTO_memcmp(expected, val, 20) != 0) {
-            RTC_LOG(kVerbose) << "STUN MESSAGE-INTEGRITY verification failed";
-            return std::nullopt;
-          }
-          mi_verified = true;
-        }
-        break;
-      case stun_attr_type::kFingerprint:
-        if (attr_len != 4) {
-          return std::nullopt;
-        }
-        saw_fp = true;
-        {
-          std::vector<uint8_t> prefix(data, data + offset);
-          WriteBigEndian16(prefix.data() + 2,
-                           static_cast<uint16_t>((offset - 20) + 8));
-          boost::crc_32_type crc;
-          crc.process_bytes(prefix.data(), prefix.size());
-          const uint32_t expected_fp = crc.checksum() ^ kStunFingerprintXor;
-          if (ReadBigEndian32(val) != expected_fp) {
-            RTC_LOG(kWarning) << "STUN FINGERPRINT CRC32 mismatch";
-            return std::nullopt;
-          }
-        }
-        break;
-      default:
-        break;
-    }
-    offset += 4 + padded_len;
   }
-
-  if (!mi_verified) {
-    return std::nullopt;
-  }
-  return msg;
+  return mi_ok ? std::make_optional(std::move(msg)) : std::nullopt;
 }
-
-// ======================= TurnChannelDataCodec TURN 通道数据编解码 =======================
-
-std::vector<uint8_t> TurnChannelDataCodec::Wrap(
-    uint16_t channel_number,
-    ArrayView<const uint8_t> payload) {
-  const size_t padded = (payload.size() + 3) & ~size_t{3};
-  std::vector<uint8_t> out(4 + padded, 0);
-  WriteBigEndian16(out.data(), channel_number);
-  WriteBigEndian16(out.data() + 2, static_cast<uint16_t>(payload.size()));
-  if (!payload.empty()) {
-    std::memcpy(out.data() + 4, payload.data(), payload.size());
-  }
+std::vector<uint8_t> TurnChannelDataCodec::Wrap(uint16_t ch, ByteView payload) {
+  std::vector<uint8_t> out(4 + ((payload.size() + 3) & ~size_t{3}), 0);
+  Wr16(out.data(), ch), Wr16(out.data() + 2, uint16_t(payload.size()));
+  !payload.empty() ? (void)std::memcpy(out.data() + 4, payload.data(), payload.size()) : void();
   return out;
 }
-
-bool TurnChannelDataCodec::Unwrap(ArrayView<const uint8_t> packet,
-                                  uint16_t* out_channel,
-                                  ArrayView<const uint8_t>* out_payload) {
-  if (!IsChannelData(packet)) {
+bool TurnChannelDataCodec::Unwrap(ByteView pkt, uint16_t* out_ch, ByteView* out) {
+  if (!IsChannelData(pkt))
     return false;
-  }
-  const uint16_t ch = ReadBigEndian16(packet.data());
-  if (ch < 0x4000u || ch > 0x4FFFu) {
-    return false;
-  }
-  const uint16_t plen = ReadBigEndian16(packet.data() + 2);
-  if (static_cast<size_t>(4 + plen) > packet.size()) {
-    return false;
-  }
-  *out_channel = ch;
-  *out_payload = packet.subview(4, plen);
-  return true;
+  const uint16_t ch = Rd16(pkt.data()), plen = Rd16(pkt.data() + 2);
+  return ch >= 0x4000u && ch <= 0x4FFFu && size_t(4 + plen) <= pkt.size() && (*out_ch = ch, *out =
+      pkt.subview(4, plen), true);
 }
-
-// ======================= IceCandidate 与 IceTransportChannel ICE 传输通道 =======================
-
-uint32_t IceCandidate::ComputePriority(IceCandidateType type,
-                                       uint16_t local_pref,
-                                       uint8_t component_id) {
-  uint32_t type_pref = 126;
-  switch (type) {
-    case IceCandidateType::kHost:
-      type_pref = 126;
-      break;
-    case IceCandidateType::kPrflx:
-      type_pref = 110;
-      break;
-    case IceCandidateType::kSrflx:
-      type_pref = 100;
-      break;
-    case IceCandidateType::kRelay:
-      type_pref = 0;
-      break;
-  }
-  return (type_pref << 24) | (static_cast<uint32_t>(local_pref) << 8) |
-         static_cast<uint32_t>(256 - component_id);
+int TurnChannelDataCodec::SendTo(udp::socket& sock, uint16_t ch, ByteView payload, const Ep& dst) {
+  uint8_t hdr[4], pad[4]{};
+  Wr16(hdr, ch);
+  Wr16(hdr + 2, uint16_t(payload.size()));
+  const std::array<boost::asio::const_buffer, 3> bufs = {
+      buffer(hdr, 4), buffer(payload.data(), payload.size()), buffer(pad, (4
+          - (payload.size() & 3u)) & 3u)};
+  ErrCode ec;
+  return sock.send_to(bufs, dst, 0, ec), ec ? -1 : int(payload.size());
 }
-
-std::string IceCandidate::ComputeFoundation(
-    IceCandidateType type,
-    const boost::asio::ip::address& base_ip,
-    const boost::asio::ip::udp::endpoint& server_ep) {
-  const char* type_tag = "host";
-  switch (type) {
-    case IceCandidateType::kHost:
-      type_tag = "host";
-      break;
-    case IceCandidateType::kSrflx:
-      type_tag = "srflx";
-      break;
-    case IceCandidateType::kPrflx:
-      type_tag = "prflx";
-      break;
-    case IceCandidateType::kRelay:
-      type_tag = "relay";
-      break;
-  }
-  std::string seed(type_tag);
-  seed.append("|udp|");
-  seed.append(base_ip.to_string());
-  if (server_ep.port() != 0) {
-    seed.push_back('|');
-    seed.append(server_ep.address().to_string());
-    seed.push_back(':');
-    seed.append(std::to_string(server_ep.port()));
-  }
+uint32_t IceCandidate::ComputePriority(IC type, uint16_t lpref, uint8_t comp_id) {
+  static constexpr uint32_t kPrefs[] = {126, 100, 110, 0};
+  return (kPrefs[size_t(type) & 3u] << 24) | (uint32_t{lpref} << 8) | uint32_t(256 - comp_id);
+}
+std::string IceCandidate::ComputeFoundation(IC type, const ip::address& base_ip, const Ep& srv_ep) {
+  std::string seed = std::string(kCandTags[size_t(type) & 3u]) + "|udp|" + base_ip.to_string()
+      + (srv_ep.port() ? "|" + srv_ep.address().to_string() + ":" + Ts(srv_ep.port()) : "");
   boost::crc_32_type crc;
   crc.process_bytes(seed.data(), seed.size());
-  const uint32_t sum = crc.checksum();
-  return std::to_string(sum == 0 ? 1u : sum);
+  return Ts(crc.checksum() ? crc.checksum() : 1u);
 }
-
 std::string IceCandidate::ToSdpAttribute() const {
-  const char* type_str = "host";
-  switch (type) {
-    case IceCandidateType::kHost:
-      type_str = "host";
-      break;
-    case IceCandidateType::kSrflx:
-      type_str = "srflx";
-      break;
-    case IceCandidateType::kPrflx:
-      type_str = "prflx";
-      break;
-    case IceCandidateType::kRelay:
-      type_str = "relay";
-      break;
+  std::string out = "candidate:" + foundation + " " + Ts(component) + " " + protocol + " "
+      + Ts(priority) + " " + address.address().to_string() + " " + Ts(address.port()) + " typ "
+      + kCandTags[size_t(type) & 3u];
+  if (type != IC::kHost) {
+    const uint16_t rp = related_address.port();
+    const bool v6_u = address.address().is_v6() && related_address.address().is_v4()
+        && related_address.address().is_unspecified() && rp == 0;
+    out += " raddr " + (v6_u ? "::" : related_address.address().to_string()) + " rport " + Ts(rp);
   }
-  std::ostringstream oss;
-  oss << "candidate:" << foundation << " " << component << " " << protocol
-      << " " << priority << " " << address.address().to_string() << " "
-      << address.port() << " typ " << type_str;
-  if (type != IceCandidateType::kHost) {
-    std::string rel_ip;
-    uint16_t rel_port = related_address.port();
-    if (address.address().is_v6() && related_address.address().is_v4() &&
-        related_address.address().is_unspecified() && rel_port == 0) {
-      rel_ip = "::";
-    } else {
-      rel_ip = related_address.address().to_string();
-    }
-    oss << " raddr " << rel_ip << " rport " << rel_port;
-  }
-  return oss.str();
+  return out;
 }
-
-std::optional<IceCandidate> IceCandidate::FromSdpAttribute(
-    std::string_view line) {
-  if (line.substr(0, 2) == "a=") {
-    line.remove_prefix(2);
-  }
-  if (line.substr(0, 10) == "candidate:") {
-    line.remove_prefix(10);
-  }
-
-  std::istringstream iss{std::string(line)};
+std::optional<IceCandidate> IceCandidate::FromSdpAttribute(std::string_view line) {
   IceCandidate c;
-  std::string ip_str;
-  std::string typ_kw;
-  std::string typ_val;
-  uint16_t port = 0;
-  if (!(iss >> c.foundation >> c.component >> c.protocol >> c.priority >>
-        ip_str >> port >> typ_kw >> typ_val) ||
-      c.component != 1 || port == 0 || typ_kw != "typ") {
+  std::string_view host_sv, rest, raddr_sv;
+  uint16_t port = 0, rport_val = 0;
+  ErrCode ec;
+  if (!ParseCandHdr(line, &c, &host_sv, &port, &rest))
     return std::nullopt;
-  }
-  std::transform(c.protocol.begin(), c.protocol.end(), c.protocol.begin(),
-                 [](unsigned char ch) {
-                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
-                                                ? (ch - 'A' + 'a')
-                                                : ch);
-                 });
-  if (c.protocol != "udp") {
+  const auto addr = ip::make_address(std::string(host_sv), ec);
+  if (ec)
     return std::nullopt;
-  }
-  boost::system::error_code ec;
-  const auto addr = boost::asio::ip::make_address(ip_str, ec);
-  if (ec) {
-    return std::nullopt;
-  }
-  c.address = boost::asio::ip::udp::endpoint(addr, port);
-  c.related_address = boost::asio::ip::udp::endpoint(
-      addr.is_v6()
-          ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
-          : boost::asio::ip::address(boost::asio::ip::address_v4::any()),
-      0);
-  if (typ_val == "srflx") {
-    c.type = IceCandidateType::kSrflx;
-  } else if (typ_val == "prflx") {
-    c.type = IceCandidateType::kPrflx;
-  } else if (typ_val == "relay") {
-    c.type = IceCandidateType::kRelay;
-  } else if (typ_val == "host") {
-    c.type = IceCandidateType::kHost;
-  } else {
-    return std::nullopt;
-  }
-
-  std::string ext_key;
-  std::string ext_val;
-  std::string raddr_str;
-  uint16_t rport_val = 0;
-  bool has_raddr = false;
-  bool has_rport = false;
-  while (iss >> ext_key >> ext_val) {
-    if (ext_key == "raddr") {
-      raddr_str = ext_val;
-      has_raddr = true;
-    } else if (ext_key == "rport") {
-      uint32_t rp = 0;
-      bool digits_ok = !ext_val.empty() && ext_val.size() <= 5;
-      for (char ch : ext_val) {
-        if (ch < '0' || ch > '9') {
-          digits_ok = false;
-          break;
-        }
-        rp = rp * 10 + static_cast<uint32_t>(ch - '0');
-      }
-      if (digits_ok && rp <= 65535) {
-        rport_val = static_cast<uint16_t>(rp);
-        has_rport = true;
-      }
-    }
-  }
-  if (has_raddr) {
-    boost::system::error_code rec;
-    const auto raddr = boost::asio::ip::make_address(raddr_str, rec);
-    if (!rec) {
-      c.related_address =
-          boost::asio::ip::udp::endpoint(raddr, has_rport ? rport_val : 0);
-    }
-  } else if (has_rport) {
+  c.address = Ep(addr, port);
+  c.related_address = AnyEp(addr.is_v6());
+  bool has_rp = false;
+  for (std::string_view k, v; !(k = NextWsToken(&rest)).empty() && !(v =
+      NextWsToken(&rest)).empty();)
+    k == "raddr" ? (void)(raddr_sv = v) : (void)(k == "rport" && ParseUint16(v, &rport_val)
+        && (has_rp = true));
+  if (!raddr_sv.empty()) {
+    if (auto raddr = ip::make_address(std::string(raddr_sv), ec); !ec)
+      c.related_address = Ep(raddr, has_rp ? rport_val : 0);
+  } else if (has_rp)
     c.related_address.port(rport_val);
-  }
   return c;
 }
-
-bool IceTransportChannel::ParseIceServerUri(std::string_view uri,
-                                            std::string_view username,
-                                            std::string_view password,
-                                            TurnServerSpec* out_spec) {
-  if (out_spec == nullptr) {
+bool IceTransportChannel::ParseIceServerUri(std::string_view uri, std::string_view user,
+    std::string_view pwd, TurnServerSpec* out) {
+  uri = TrimAscii(uri);
+  const size_t colon = uri.find(':');
+  if (!out || colon == std::string_view::npos || colon == 0)
     return false;
-  }
-  while (!uri.empty() &&
-         (uri.front() == ' ' || uri.front() == '\t' || uri.front() == '\r' ||
-          uri.front() == '\n')) {
-    uri.remove_prefix(1);
-  }
-  while (!uri.empty() &&
-         (uri.back() == ' ' || uri.back() == '\t' || uri.back() == '\r' ||
-          uri.back() == '\n')) {
-    uri.remove_suffix(1);
-  }
-
-  const size_t scheme_colon = uri.find(':');
-  if (scheme_colon == std::string_view::npos || scheme_colon == 0) {
+  const auto sch = uri.substr(0, colon);
+  const bool is_turn = EqualsIgnoreCase(sch, "turn") || EqualsIgnoreCase(sch, "turns");
+  const bool use_tls = EqualsIgnoreCase(sch, "stuns") || EqualsIgnoreCase(sch, "turns");
+  if (!is_turn && !use_tls && !EqualsIgnoreCase(sch, "stun"))
     return false;
-  }
-  std::string scheme(uri.substr(0, scheme_colon));
-  std::transform(scheme.begin(), scheme.end(), scheme.begin(),
-                 [](unsigned char c) {
-                   return static_cast<char>((c >= 'A' && c <= 'Z')
-                                                ? (c - 'A' + 'a')
-                                                : c);
-                 });
-
-  bool is_turn = false;
-  bool use_tls = false;
-  uint16_t default_port = 3478;
-  if (scheme == "stun") {
-    is_turn = false;
-    default_port = 3478;
-  } else if (scheme == "stuns") {
-    is_turn = false;
-    use_tls = true;
-    default_port = 5349;
-  } else if (scheme == "turn") {
-    is_turn = true;
-    default_port = 3478;
-  } else if (scheme == "turns") {
-    is_turn = true;
-    use_tls = true;
-    default_port = 5349;
-  } else {
-    return false;
-  }
-
-  std::string_view rest = uri.substr(scheme_colon + 1);
-  if (rest.substr(0, 2) == "//") {
-    rest.remove_prefix(2);
-  }
-
-  const size_t q = rest.find('?');
-  if (q != std::string_view::npos) {
-    std::string query(rest.substr(q + 1));
-    std::transform(query.begin(), query.end(), query.begin(),
-                   [](unsigned char c) {
-                     return static_cast<char>((c >= 'A' && c <= 'Z')
-                                                  ? (c - 'A' + 'a')
-                                                  : c);
-                   });
-    const size_t tpos = query.find("transport=");
-    if (tpos != std::string::npos) {
-      std::string_view tval = std::string_view(query).substr(tpos + 10);
-      const size_t amp = tval.find('&');
-      if (amp != std::string_view::npos) {
-        tval = tval.substr(0, amp);
-      }
-      if (tval != "udp" || use_tls) {
+  std::string_view rest = uri.substr(colon + 1);
+  ConsumePrefix(&rest, "//");
+  if (const size_t q = rest.find('?'); q != std::string_view::npos) {
+    for (std::string_view qv = rest.substr(q + 1); !qv.empty();) {
+      const size_t amp = qv.find('&');
+      const auto kv = qv.substr(0, amp);
+      if (StartsWithIgnoreCase(kv, "transport=") && (!EqualsIgnoreCase(kv.substr(10), "udp")
+          || use_tls))
         return false;
-      }
+      qv = (amp == std::string_view::npos) ? std::string_view{} : qv.substr(amp + 1);
     }
     rest = rest.substr(0, q);
   }
-
-  if (rest.empty()) {
-    return false;
-  }
-
+  const uint16_t def_p = use_tls ? 5349 : 3478;
   std::string host;
-  uint16_t port = default_port;
-  auto parse_port_strict = [](std::string_view pstr, uint16_t* out_p) -> bool {
-    if (pstr.empty() || pstr.size() > 5) {
-      return false;
-    }
-    uint32_t acc = 0;
-    for (char ch : pstr) {
-      if (ch < '0' || ch > '9') {
-        return false;
-      }
-      acc = acc * 10 + static_cast<uint32_t>(ch - '0');
-    }
-    if (acc == 0 || acc > 65535) {
-      return false;
-    }
-    *out_p = static_cast<uint16_t>(acc);
-    return true;
+  uint16_t port = def_p;
+  const auto bad = [](unsigned char c) {
+    return c <= 32 || c == '/' || c == '\\' || c == '@' || c == '#';
   };
-
-  if (rest.front() == '[') {
-    const size_t rbr = rest.find(']');
-    if (rbr == std::string_view::npos || rbr <= 1) {
-      return false;
-    }
-    host = std::string(rest.substr(1, rbr - 1));
-    const std::string_view tail = rest.substr(rbr + 1);
-    if (!tail.empty()) {
-      if (tail.front() != ':' || !parse_port_strict(tail.substr(1), &port)) {
-        return false;
-      }
-    }
-  } else {
-    const size_t first_colon = rest.find(':');
-    const size_t last_colon = rest.rfind(':');
-    if (first_colon != last_colon) {
-      // 未加方括号的多冒号字符串非法（IPv6 字面量必须使用方括号包裹）。
-      return false;
-    }
-    if (last_colon != std::string_view::npos) {
-      host = std::string(rest.substr(0, last_colon));
-      if (!parse_port_strict(rest.substr(last_colon + 1), &port)) {
-        return false;
-      }
-    } else {
-      host = std::string(rest);
-    }
-  }
-
-  if (host.empty()) {
+  if (!ParseAuthorityHostPort(rest, def_p, &host, &port) || std::any_of(host.begin(), host.end(),
+      bad))
     return false;
-  }
-  for (unsigned char ch : host) {
-    if (ch <= 0x20 || ch == '/' || ch == '\\' || ch == '@' || ch == '#') {
-      return false;
-    }
-  }
-
-  TurnServerSpec spec;
-  spec.host = host;
-  spec.port = port;
-  spec.username = std::string(username);
-  spec.password = std::string(password);
-  spec.is_turn = is_turn;
-  spec.use_tls = use_tls;
-
-  boost::system::error_code ec;
-  const auto ip = boost::asio::ip::make_address(host, ec);
-  if (!ec) {
-    spec.server_endpoint = boost::asio::ip::udp::endpoint(ip, port);
-  }
-  *out_spec = std::move(spec);
+  *out = {{}, std::move(host), port, std::string(user), std::string(pwd), is_turn, use_tls};
+  ErrCode ec;
+  if (auto a = ip::make_address(out->host, ec); !ec)
+    out->server_endpoint = Ep(a, port);
   return true;
 }
-
-IceTransportChannel::IceTransportChannel(Clock* clock,
-                                         TaskQueueBoost* network_queue,
-                                         IceTransportObserver* observer,
-                                         bool controlling_role)
-    : clock_(clock),
-      network_queue_(network_queue),
-      net_checker_(network_queue),
-      observer_(observer),
-      controlling_role_(controlling_role),
-      rx_buf_(65536, 0),
-      rx_buf_v6_(65536, 0),
-      safety_(PendingTaskSafetyFlag::CreateDetached()) {
-  RAND_bytes(reinterpret_cast<uint8_t*>(&tie_breaker_), sizeof(tie_breaker_));
-}
-
-IceTransportChannel::~IceTransportChannel() {
-  network_queue_->Invoke([this]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    safety_.flag()->SetNotAlive();
-    ReleaseActiveTurnAllocation();
-    if (resolver_) {
-      resolver_->cancel();
-      resolver_.reset();
-    }
-    if (socket_ && socket_->is_open()) {
-      boost::system::error_code ec;
-      socket_->close(ec);
-    }
-    if (socket_v6_ && socket_v6_->is_open()) {
-      boost::system::error_code ec;
-      socket_v6_->close(ec);
-    }
-  });
-}
-
-boost::asio::ip::udp::endpoint IceTransportChannel::DefaultLocalBaseEndpoint(
-    bool ipv6) const {
-  for (const auto& lc : local_candidates_) {
-    if (lc.type == IceCandidateType::kHost &&
-        lc.address.address().is_v6() == ipv6) {
-      return lc.address;
-    }
-  }
-  if (ipv6) {
-    return boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6::any(),
-                                          bound_port_v6_);
-  }
-  return boost::asio::ip::udp::endpoint(
-      boost::asio::ip::address_v4::any(),
-      bound_port_.load(std::memory_order_relaxed));
-}
-
-bool IceTransportChannel::IsAuthorizedRemoteDataSource(
-    const boost::asio::ip::udp::endpoint& from,
-    bool via_turn_relay) const {
-  if (selected_pair_idx_.has_value() && *selected_pair_idx_ < pairs_.size()) {
-    const auto& sel = pairs_[*selected_pair_idx_];
-    if (sel.remote.address == from && sel.via_turn_relay == via_turn_relay) {
-      return true;
-    }
-  }
-  for (const auto& p : pairs_) {
-    if (p.remote.address == from && p.via_turn_relay == via_turn_relay &&
-        (p.nominated || p.state == PairState::kSucceeded)) {
-      return true;
-    }
-  }
-  for (const auto& rc : remote_candidates_) {
-    if (rc.address == from) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void IceTransportChannel::SetIceControlling(bool controlling) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, controlling]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    if (controlling_role_ != controlling) {
-      controlling_role_ = controlling;
-      RebuildCandidatePairs();
-    }
-  }));
-}
-
-void IceTransportChannel::SetLocalIceParameters(const IceParameters& params) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, params]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    local_params_ = params;
-  }));
-}
-
-void IceTransportChannel::SetRemoteIceParameters(const IceParameters& params) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, params]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    remote_params_ = params;
-    RebuildCandidatePairs();
-  }));
-}
-
-void IceTransportChannel::ConfigureServers(
-    const std::vector<TurnServerSpec>& servers) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, servers]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    servers_ = servers;
-  }));
-}
-
-bool IceTransportChannel::StartGatheringAndBind(uint16_t preferred_local_port) {
-  return network_queue_->Invoke([this, preferred_local_port]() -> bool {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    bool v4_ok = false;
-    uint16_t local_port_v4 = 0;
-    socket_.reset();
-    {
-      boost::system::error_code ec;
-      auto s4 = std::make_unique<boost::asio::ip::udp::socket>(
-          network_queue_->io_context());
-      s4->open(boost::asio::ip::udp::v4(), ec);
-      if (!ec) {
-        s4->set_option(
-            boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024), ec);
-        s4->set_option(
-            boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024), ec);
-        ec.clear();
-        s4->bind(boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(),
-                                                preferred_local_port),
-                 ec);
+struct IceTransportChannel::Impl {
+  enum class PairState { kWaiting = 0, kInProgress = 1, kSucceeded = 2, kFailed = 3 };
+  struct UdpPipe {
+    static constexpr size_t kBatch = 64, kRxSlot = 4096, kTxSlot = 1536;
+    std::unique_ptr<udp::socket> sock;
+    std::vector<uint8_t> rx_buf{std::vector<uint8_t>(kBatch * kRxSlot)};
+    Ep sender_ep;
+    uint16_t port = 0;
+    bool batch_tx = false;
+#ifdef __linux__
+    size_t tx_cnt = 0;
+    std::array<std::array<uint8_t, kTxSlot>, kBatch> tx_bufs{};
+    std::array<size_t, kBatch> tx_lens{};
+    std::array<Ep, kBatch> tx_eps{};
+#endif
+    bool open() const { return sock && sock->is_open(); }
+    void FlushTx() {
+#ifdef __linux__
+      const size_t n = std::exchange(tx_cnt, 0);
+      if (n == 0 || !open()) {
+        return;
       }
-      if (!ec) {
-        local_port_v4 = s4->local_endpoint(ec).port();
-        if (!ec && local_port_v4 != 0) {
-          socket_ = std::move(s4);
-          v4_ok = true;
-        }
-      } else {
-        RTC_LOG(kWarning) << "IPv4 ICE UDP bind unavailable on port "
-                          << preferred_local_port << ": " << ec.message();
+      if (n == 1) {
+        ErrCode ec;
+        sock->send_to(buffer(tx_bufs[0].data(), tx_lens[0]), tx_eps[0], 0, ec);
+        return;
+      }
+      mmsghdr hdrs[kBatch]{};
+      iovec iovs[kBatch]{};
+      for (size_t i = 0; i < n; ++i) {
+        iovs[i] = {tx_bufs[i].data(), tx_lens[i]};
+        hdrs[i].msg_hdr.msg_name = tx_eps[i].data();
+        hdrs[i].msg_hdr.msg_namelen = socklen_t(tx_eps[i].size());
+        hdrs[i].msg_hdr.msg_iov = &iovs[i];
+        hdrs[i].msg_hdr.msg_iovlen = 1;
+      }
+      (void)::sendmmsg(sock->native_handle(), hdrs, static_cast<unsigned int>(n), MSG_DONTWAIT);
+#endif
+    }
+  };
+  struct CandidatePair {
+    IceCandidate local, remote;
+    uint64_t priority = 0;
+    PairState state = PairState::kWaiting;
+    bool nominated = false, via_turn = false;
+    Timestamp last_ping = kNegInf, last_resp = kNegInf;
+    int unacked = 0;
+  };
+  struct TurnPeer {
+    Ep peer_ep;
+    uint16_t ch = 0;
+    bool confirmed = false, pend_perm = false, pend_bind = false;
+    StunTransactionId perm_tx{}, bind_tx{};
+    Timestamp perm_ok_at = kNegInf, bind_ok_at = kNegInf, perm_tx_at = kNegInf, bind_tx_at =
+        kNegInf;
+  };
+  struct ActiveTurn {
+    TurnServerSpec spec;
+    std::string realm, nonce, ikey;
+    uint16_t next_ch = 0x4000;
+    uint32_t lifetime_sec = 600;
+    bool allocated = false, challenged = false, has_alloc_tx = false;
+    int alloc_tx_cnt = 0;
+    StunTransactionId alloc_tx{};
+    std::optional<StunTransactionId> refresh_tx;
+    Timestamp last_alloc_tx = kNegInf, last_refresh_tx = kNegInf;
+    Ep relayed_ep;
+    std::vector<TurnPeer> peers;
+  };
+  struct ServerEntry {
+    TurnServerSpec spec;
+    std::vector<Ep> eps;
+    std::set<StunTransactionId> pend_stun;
+    bool resolving = false, dns_failed = false, srflx_done = false, stun_exhausted = false,
+        turn_failed = false;
+    int stun_tx_cnt = 0;
+    Timestamp last_stun_tx = kNegInf;
+  };
+  Clock* const clock;
+  TaskQueueBoost* const net_q;
+  std::atomic<IceTransportObserver*> obs;
+  bool controlling;
+  std::atomic<bool> all_settled{true};
+  uint64_t tie_breaker = 0;
+  Relaxed<double> rx_drop{0.0};
+  UdpPipe pipes[2];
+  std::unique_ptr<udp::resolver> resolver;
+  std::atomic<uint16_t> bound_port{0};
+  size_t check_cursor = 0;
+  std::optional<size_t> active_turn_idx, selected_idx;
+  IceParameters local_params, remote_params;
+  std::vector<TurnServerSpec> servers;
+  std::vector<ServerEntry> resolved;
+  std::vector<IceCandidate> local_cands, remote_cands;
+  std::vector<CandidatePair> pairs;
+  std::map<StunTransactionId, std::pair<size_t, Timestamp>> pend_pings;
+  std::optional<ActiveTurn> turn;
+  std::atomic<IS> state{IS::kNew};
+  std::atomic<int64_t> srtt_us{30'000};
+  mutable std::mutex gather_mu;
+  std::condition_variable gather_cv;
+  ScopedTaskSafety safety{PendingTaskSafetyFlag::CreateDetached()};
+  Impl(Clock* c, TaskQueueBoost* q, IceTransportObserver* o, bool ctrl) : clock(c), net_q(q), obs(o
+      ? o : &g_null_ice_obs), controlling(ctrl) {
+    RAND_bytes(reinterpret_cast<uint8_t*>(&tie_breaker), sizeof(tie_breaker));
+  }
+  template <typename Fn>
+  void Post(Fn&& fn) { net_q->PostTask(SafeTask(safety.flag(), std::forward<Fn>(fn))); }
+  static bool SamePair(const CandidatePair& a, const CandidatePair& b) {
+    return a.local.address == b.local.address && a.remote.address == b.remote.address
+        && a.via_turn == b.via_turn;
+  }
+  static IceCandidate MakeCand(IC t, const Ep& addr, const Ep& rel = {}, const Ep& srv = {},
+      uint32_t prio = 0) {
+    const auto& base = (t == IC::kHost || t == IC::kPrflx) ? addr.address() : rel.address();
+    return {IceCandidate::ComputeFoundation(t, base, srv), "udp", 1, prio ? prio
+        : IceCandidate::ComputePriority(t), addr, rel, t};
+  }
+  uint64_t PairPrio(const IceCandidate& l, const IceCandidate& r) const {
+    return ComputeCandidatePairPriority(controlling ? l.priority : r.priority, controlling
+        ? r.priority : l.priority);
+  }
+  Ep LocalBaseEp(bool v6) const {
+    auto it = std::find_if(local_cands.begin(), local_cands.end(),
+        [v6](const auto& c) { return c.type == IC::kHost && c.address.address().is_v6() == v6; });
+    return it != local_cands.end() ? it->address : AnyEp(v6, v6 ? pipes[1].port
+        : bound_port.load(kMemRlx));
+  }
+  bool IsAuthorizedPeer(const Ep& from, bool via_turn) const {
+    if (selected_idx && *selected_idx < pairs.size()) {
+      const auto& sp = pairs[*selected_idx];
+      if (sp.remote.address == from && sp.via_turn == via_turn) {
+        return true;
       }
     }
-
-    // 按需开启 IPv6 双栈或纯 IPv6 独立套接字。
-    bool v6_ok = false;
-    bound_port_v6_ = 0;
-    socket_v6_.reset();
-    {
-      boost::system::error_code v6_ec;
-      auto s6 = std::make_unique<boost::asio::ip::udp::socket>(
-          network_queue_->io_context());
-      s6->open(boost::asio::ip::udp::v6(), v6_ec);
-      if (!v6_ec) {
-        s6->set_option(boost::asio::ip::v6_only(true), v6_ec);
-        v6_ec.clear();
-        s6->set_option(
-            boost::asio::socket_base::receive_buffer_size(2 * 1024 * 1024),
-            v6_ec);
-        s6->set_option(
-            boost::asio::socket_base::send_buffer_size(2 * 1024 * 1024), v6_ec);
-        v6_ec.clear();
-        const uint16_t req_v6_port = v4_ok ? 0 : preferred_local_port;
-        s6->bind(boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(),
-                                                req_v6_port),
-                 v6_ec);
-      }
-      if (!v6_ec) {
-        bound_port_v6_ = s6->local_endpoint(v6_ec).port();
-        if (!v6_ec && bound_port_v6_ != 0) {
-          socket_v6_ = std::move(s6);
-          v6_ok = true;
-        }
-      }
-    }
-    if (!v4_ok && !v6_ok) {
-      RTC_LOG(kError) << "Failed to bind both IPv4 and IPv6 ICE UDP sockets";
+    return std::any_of(pairs.begin(), pairs.end(), [&](const auto& p) {
+      return p.remote.address == from && p.via_turn == via_turn && (p.nominated
+          || p.state == PairState::kSucceeded);
+    }) || std::any_of(remote_cands.begin(), remote_cands.end(), [&](const auto& rc) {
+      return rc.address == from;
+    });
+  }
+  bool EmitCand(IC type, const Ep& addr, const Ep& rel = {}, const Ep& srv = {}, uint16_t pref =
+      65535) {
+    if (std::any_of(local_cands.begin(), local_cands.end(),
+        [&](const auto& c) { return c.type == type && c.address == addr; }))
       return false;
+    local_cands.push_back(MakeCand(type, addr, rel, srv, IceCandidate::ComputePriority(type,
+        pref)));
+    return obs.load(kMemAcq)->OnLocalCandidateGathered(local_cands.back()), true;
+  }
+  void SetState(IS ns) {
+    const auto os = state.exchange(ns, kMemAcqRel);
+    if (os == ns)
+      return;
+    static constexpr const char* kN[] = {"kNew", "kChecking", "kConnected", "kCompleted",
+        "kDisconnected", "kFailed"};
+    RTC_LOG(kInfo) << "ICE state: " << kN[size_t(os) % 6] << " -> " << kN[size_t(ns) % 6];
+    obs.load(kMemAcq)->OnIceTransportStateChanged(ns);
+  }
+  int SendRawUdp(const Ep& dst, ByteView bytes) {
+    auto& pipe = pipes[dst.address().is_v6() ? 1 : 0];
+    if (!pipe.open()) {
+      return -1;
     }
-    bound_port_.store(v4_ok ? local_port_v4 : bound_port_v6_,
-                      std::memory_order_release);
-
-    local_candidates_.clear();
-    struct ifaddrs* ifaddr = nullptr;
-    if (getifaddrs(&ifaddr) == 0 && ifaddr != nullptr) {
-      uint16_t pref = 65535;
-      for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == nullptr || (ifa->ifa_flags & IFF_UP) == 0) {
+#ifdef __linux__
+    if (pipe.batch_tx && bytes.size() <= UdpPipe::kTxSlot) {
+      std::memcpy(pipe.tx_bufs[pipe.tx_cnt].data(), bytes.data(), bytes.size());
+      pipe.tx_lens[pipe.tx_cnt] = bytes.size();
+      pipe.tx_eps[pipe.tx_cnt] = dst;
+      if (++pipe.tx_cnt == UdpPipe::kBatch) {
+        pipe.FlushTx();
+      }
+      return int(bytes.size());
+    }
+    pipe.FlushTx();
+#endif
+    ErrCode ec;
+    pipe.sock->send_to(buffer(bytes.data(), bytes.size()), dst, 0, ec);
+    return ec ? -1 : int(bytes.size());
+  }
+  int SendToPeer(const Ep& d, bool t, ByteView b) { return t ? SendViaTurn(d, b) : SendRawUdp(d,
+      b); }
+  StunMessage MakeTurnReq(SM type) const {
+    StunMessage m(type);
+    return (turn && !turn->realm.empty())
+        ? m.set_username(turn->spec.username).set_realm(turn->realm).set_nonce(turn->nonce) : m;
+  }
+  void SendTurnMsg(const StunMessage& m) {
+    turn ? (void)SendRawUdp(turn->spec.server_endpoint, m.Serialize(turn->realm.empty() ? ""
+        : turn->ikey)) : void();
+  }
+  void SendTurnAlloc(Timestamp now, bool new_tx) {
+    StunMessage a = MakeTurnReq(SM::kAllocateRequest).set_requested_transport(17);
+    if (!new_tx && turn->has_alloc_tx)
+      a.set_transaction_id(turn->alloc_tx);
+    turn->alloc_tx = a.transaction_id(), turn->has_alloc_tx = true;
+    turn->alloc_tx_cnt = new_tx ? 1 : (turn->alloc_tx_cnt + 1), turn->last_alloc_tx = now;
+    SendTurnMsg(a);
+  }
+  void SendTurnRefresh(Timestamp now, uint32_t ttl) {
+    turn->last_refresh_tx = now;
+    StunMessage r = MakeTurnReq(SM::kRefreshRequest).set_lifetime(ttl);
+    if (ttl > 0)
+      turn->refresh_tx = r.transaction_id();
+    SendTurnMsg(r);
+  }
+  void FailTurnAndTryNext() {
+    if (active_turn_idx && *active_turn_idx < resolved.size())
+      resolved[*active_turn_idx].turn_failed = true;
+    turn.reset(), active_turn_idx.reset(), TryStartNextTurn(), NotifyGatherProgress();
+  }
+  void TryStartNextTurn() {
+    for (size_t i = 0; !turn && i < resolved.size(); ++i) {
+      auto& e = resolved[i];
+      if (e.spec.is_turn && !e.spec.use_tls && !e.dns_failed && !e.turn_failed && !e.eps.empty()) {
+        e.spec.server_endpoint = e.eps.front(), active_turn_idx = i, turn.emplace().spec = e.spec;
+        return SendTurnAlloc(clock->CurrentTime(), true);
+      }
+    }
+  }
+  void NotifyGatherProgress() {
+    bool has_s = false, any_s = false, s_fail = true, has_t = false, t_fail = true;
+    for (const auto& e : resolved) {
+      if (!e.spec.is_turn)
+        has_s = true, any_s |= e.srflx_done, s_fail &= (e.dns_failed || e.stun_exhausted);
+      else
+        has_t = true, t_fail &= (e.dns_failed || e.turn_failed);
+    }
+    const bool done = (!has_s || any_s || s_fail) && (!has_t || (turn && turn->allocated)
+        || t_fail);
+    {
+      std::lock_guard<std::mutex> lk(gather_mu);
+      all_settled.store(done, kMemRel);
+    }
+    done ? gather_cv.notify_all() : void();
+  }
+  void SendStunProbe(size_t idx, Timestamp now) {
+    auto& e = resolved[idx];
+    if (e.spec.is_turn || e.spec.use_tls || e.eps.empty())
+      return;
+    e.last_stun_tx = now, ++e.stun_tx_cnt;
+    for (size_t k = 0; k < std::min<size_t>(e.eps.size(), 2); ++k) {
+      StunMessage req(SM::kBindingRequest);
+      if (e.pend_stun.size() >= 16)
+        e.pend_stun.erase(e.pend_stun.begin());
+      e.pend_stun.insert(req.transaction_id()), SendRawUdp(e.eps[k], req.Serialize());
+    }
+  }
+  void ResolveServer(size_t idx) {
+    if (!resolver || idx >= resolved.size())
+      return;
+    auto& e = resolved[idx];
+    if (e.resolving || e.spec.host.empty() || e.spec.use_tls)
+      return;
+    e.resolving = true;
+    resolver->async_resolve(e.spec.host, Ts(e.spec.port), SafeTask(safety.flag(),
+        [this, idx](const ErrCode& ec, udp::resolver::results_type res) {
+          if (idx >= resolved.size())
+            return;
+          auto& ent = resolved[idx];
+          ent.resolving = false;
+          if (!ec)
+            for (const auto& r : res)
+              if (const auto ep = r.endpoint();
+                  ep.port() != 0 && pipes[ep.address().is_v6() ? 1 : 0].open()
+                      && std::find(ent.eps.begin(), ent.eps.end(), ep) == ent.eps.end())
+                ent.eps.push_back(ep);
+          if (ent.eps.empty())
+            return ent.dns_failed = true, NotifyGatherProgress();
+          ent.spec.server_endpoint = ent.eps.front();
+          ent.spec.is_turn ? TryStartNextTurn() : SendStunProbe(idx, clock->CurrentTime());
+        }));
+  }
+  void ProbeStunServers() {
+    const Timestamp now = clock->CurrentTime();
+    for (size_t i = 0; i < resolved.size(); ++i)
+      (!resolved[i].spec.use_tls && !resolved[i].spec.is_turn) ? (!resolved[i].eps.empty()
+          ? SendStunProbe(i, now) : ResolveServer(i)) : void();
+  }
+  void EnsureTurnPeerBound(const Ep& peer_ep) {
+    if (!turn || !turn->allocated || turn->ikey.empty() || peer_ep.port() == 0
+        || peer_ep.address().is_v4() != turn->relayed_ep.address().is_v4())
+      return;
+    auto it = std::find_if(turn->peers.begin(), turn->peers.end(),
+        [&](const auto& b) { return b.peer_ep == peer_ep; });
+    if (it == turn->peers.end()) {
+      if (turn->next_ch > 0x4FFFu || turn->peers.size() >= 256)
+        return;
+      turn->peers.push_back(TurnPeer{peer_ep, turn->next_ch++});
+      it = std::prev(turn->peers.end());
+    }
+    const Timestamp now = clock->CurrentTime();
+    auto due = [&](bool ok, Timestamp ok_at, TimeDelta ttl, Timestamp* tx_at) {
+      return !(ok && ok_at.IsFinite() && (now - ok_at) < ttl) && (!tx_at->IsFinite() || (now
+          - *tx_at) >= kBindCd) && (*tx_at = now, true);
+    };
+    if (due(true, it->perm_ok_at, kPermRefresh, &it->perm_tx_at)) {
+      auto perm = MakeTurnReq(SM::kCreatePermissionRequest).set_xor_peer_address(peer_ep);
+      it->perm_tx = perm.transaction_id(), it->pend_perm = true, SendTurnMsg(perm);
+    }
+    if (due(it->confirmed, it->bind_ok_at, kChanRefresh, &it->bind_tx_at)) {
+      auto bind = MakeTurnReq(SM::kChannelBindRequest).set_channel_number(it->ch)
+                      .set_xor_peer_address(peer_ep);
+      it->bind_tx = bind.transaction_id(), it->pend_bind = true, SendTurnMsg(bind);
+    }
+  }
+  int SendViaTurn(const Ep& peer_ep, ByteView payload) {
+    if (!turn || !turn->allocated)
+      return -1;
+    EnsureTurnPeerBound(peer_ep);
+    const auto& srv_ep = turn->spec.server_endpoint;
+    for (const auto& b : turn->peers)
+      if (b.peer_ep == peer_ep && b.confirmed) {
+        auto& pipe = pipes[srv_ep.address().is_v6() ? 1 : 0];
+        return pipe.open() ? TurnChannelDataCodec::SendTo(*pipe.sock, b.ch, payload, srv_ep) : -1;
+      }
+    auto wire = StunMessage(SM::kSendIndication).set_xor_peer_address(peer_ep)
+                    .set_data(payload).Serialize();
+    return SendRawUdp(srv_ep, wire) >= 0 ? int(payload.size()) : -1;
+  }
+  void RebuildPairs() {
+    if (local_cands.empty())
+      return;
+    const auto prev_sel = (selected_idx && *selected_idx < pairs.size())
+        ? std::make_optional(pairs[*selected_idx]) : std::nullopt;
+    auto old = std::exchange(pairs, {});
+    selected_idx.reset(), check_cursor = 0;
+    for (const auto& lc : local_cands)
+      for (const auto& rc : remote_cands) {
+        if (lc.address.address().is_v4() != rc.address.address().is_v4() || (lc.type != IC::kRelay
+            && rc.type != IC::kRelay
+            && lc.address.address().is_loopback() != rc.address.address().is_loopback()))
+          continue;
+        CandidatePair p{lc, rc, PairPrio(lc, rc), PairState::kWaiting, false,
+            lc.type == IC::kRelay};
+        if (auto oit = std::find_if(old.begin(), old.end(),
+            [&](const auto& o) { return SamePair(o, p); }); oit != old.end())
+          p.state = oit->state, p.nominated = oit->nominated, p.last_ping = oit->last_ping,
+              p.last_resp = oit->last_resp, p.unacked = oit->unacked;
+        pairs.push_back(p);
+      }
+    for (auto op : old)
+      if (op.remote.type == IC::kPrflx && std::none_of(pairs.begin(), pairs.end(),
+          [&](const auto& np) { return SamePair(np, op); }))
+        op.priority = PairPrio(op.local, op.remote), pairs.push_back(op);
+    std::sort(pairs.begin(), pairs.end(),
+        [](const CandidatePair& a, const CandidatePair& b) { return a.priority > b.priority; });
+    if (pairs.size() > 256) {
+      std::vector<CandidatePair> keep;
+      for (size_t i = 256; i < pairs.size() && keep.size() < 64; ++i) {
+        const auto& p = pairs[i];
+        if ((prev_sel && SamePair(p, *prev_sel)) || p.nominated || p.via_turn
+            || p.local.type == IC::kRelay || p.remote.type == IC::kRelay)
+          keep.push_back(p);
+      }
+      pairs.resize(256 - keep.size()), pairs.insert(pairs.end(), keep.begin(), keep.end());
+    }
+    for (size_t i = 0; i < pairs.size(); ++i)
+      selected_idx = (prev_sel && SamePair(pairs[i], *prev_sel)) ? std::make_optional(i)
+          : selected_idx;
+    for (auto it = pend_pings.begin(); it != pend_pings.end();) {
+      auto pit = it->second.first < old.size() ? std::find_if(pairs.begin(), pairs.end(),
+          [&](const auto& np) { return SamePair(np, old[it->second.first]); }) : pairs.end();
+      pit == pairs.end() ? (void)(it = pend_pings.erase(it)) : (void)(it->second.first = size_t(pit
+          - pairs.begin()), ++it);
+    }
+  }
+  void SendCheck(size_t idx) {
+    if (idx >= pairs.size() || remote_params.pwd.empty() || (!pipes[0].open() && !pipes[1].open()))
+      return;
+    auto& pair = pairs[idx];
+    StunMessage req(SM::kBindingRequest);
+    req.set_username(remote_params.ufrag + ":"
+        + local_params.ufrag).set_priority(IceCandidate::ComputePriority(IC::kPrflx));
+    controlling ? req.set_ice_controlling(tie_breaker).set_use_candidate(remote_params.ice_lite
+        || pair.state == PairState::kSucceeded) : req.set_ice_controlled(tie_breaker);
+    const Timestamp now = clock->CurrentTime();
+    for (auto it = pend_pings.begin(); it != pend_pings.end();)
+      it = ((now - it->second.second) > TdSec(5)) ? pend_pings.erase(it) : std::next(it);
+    while (pend_pings.size() >= 256)
+      pend_pings.erase(pend_pings.begin());
+    pend_pings[req.transaction_id()] = {idx, now}, pair.last_ping = now, ++pair.unacked;
+    pair.state = (pair.state == PairState::kWaiting) ? PairState::kInProgress : pair.state;
+    SendToPeer(pair.remote.address, pair.via_turn, req.Serialize(remote_params.pwd));
+  }
+  void SelectPair(size_t idx, Timestamp now, bool nominate, bool ping_if_ctrl) {
+    pairs[idx].state = PairState::kSucceeded, pairs[idx].last_resp = now;
+    pairs[idx].nominated |= nominate, selected_idx = idx;
+    SetState(IS::kConnected);
+    (ping_if_ctrl && controlling) ? SendCheck(idx) : void();
+  }
+  void OnTick() {
+    const Timestamp now = clock->CurrentTime();
+    if (turn && !turn->allocated) {
+      const TimeDelta rto = TdMs(250LL << std::clamp(turn->alloc_tx_cnt - 1, 0, 3));
+      if (turn->last_alloc_tx.IsMinusInfinity() || (now - turn->last_alloc_tx) >= rto)
+        turn->alloc_tx_cnt < 4 ? SendTurnAlloc(now, false) : FailTurnAndTryNext();
+    } else if (turn && turn->allocated && !turn->ikey.empty()) {
+      const TimeDelta half = TdSec(std::max<int64_t>(30, turn->lifetime_sec / 2));
+      if (turn->lifetime_sec > 0 && (turn->last_refresh_tx.IsMinusInfinity() || (now
+          - turn->last_refresh_tx) >= half))
+        SendTurnRefresh(now, turn->lifetime_sec);
+      for (size_t i = 0; i < turn->peers.size(); ++i)
+        EnsureTurnPeerBound(turn->peers[i].peer_ep);
+    }
+    for (size_t i = 0; i < resolved.size(); ++i)
+      if (auto& e = resolved[i]; !e.spec.is_turn && !e.srflx_done && !e.stun_exhausted
+          && !e.eps.empty() && (e.last_stun_tx.IsMinusInfinity() || (now - e.last_stun_tx) >= TdMs(
+          250LL << std::clamp(e.stun_tx_cnt - 1, 0, 3))))
+        e.stun_tx_cnt < 4 ? SendStunProbe(i, now) : (e.stun_exhausted = true,
+            NotifyGatherProgress());
+    if (selected_idx && *selected_idx < pairs.size()) {
+      auto& sel = pairs[*selected_idx];
+      if (sel.last_ping.IsMinusInfinity() || (now - sel.last_ping) >= TdMs(500))
+        SendCheck(*selected_idx);
+      if (sel.last_resp.IsFinite() && (now - sel.last_resp) > TdSec(5)) {
+        sel.nominated = false, sel.state = PairState::kInProgress;
+        SetState(IS::kDisconnected), selected_idx.reset();
+      }
+    } else if (!pairs.empty() && !remote_params.pwd.empty()) {
+      if (state.load(kMemRlx) == IS::kNew)
+        SetState(IS::kChecking);
+      bool sent = false, any_live = false;
+      for (size_t step = 0, n = pairs.size(); step < n; ++step) {
+        const size_t idx = (check_cursor + step) % n;
+        auto& p = pairs[idx];
+        if (p.state == PairState::kFailed)
+          continue;
+        if (p.unacked >= 16 && p.last_ping.IsFinite() && (now - p.last_ping) >= TdMs(500)) {
+          p.state = PairState::kFailed;
           continue;
         }
-        if (ifa->ifa_addr->sa_family == AF_INET && v4_ok) {
-          const auto* sin =
-              reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr);
-          const uint32_t host_ip = ntohl(sin->sin_addr.s_addr);
-          const boost::asio::ip::address_v4 addr_v4(host_ip);
-          IceCandidate cand;
-          cand.type = IceCandidateType::kHost;
-          cand.priority =
-              IceCandidate::ComputePriority(IceCandidateType::kHost, pref--);
-          cand.address = boost::asio::ip::udp::endpoint(addr_v4, local_port_v4);
-          cand.foundation =
-              IceCandidate::ComputeFoundation(IceCandidateType::kHost, addr_v4);
-          local_candidates_.push_back(cand);
-          if (auto* obs = observer_.load(std::memory_order_acquire)) {
-            obs->OnLocalCandidateGathered(cand);
+        any_live = true;
+        if (!sent && p.unacked < 16 && (p.last_ping.IsMinusInfinity() || (now
+            - p.last_ping) >= TdMs(200)))
+          SendCheck(idx), check_cursor = (idx + 1) % n, sent = true;
+      }
+      const auto st = state.load(kMemRlx);
+      if (!any_live && all_settled.load(kMemAcq) && (st == IS::kChecking
+          || st == IS::kDisconnected))
+        SetState(IS::kFailed);
+    }
+    net_q->PostDelayedTask(SafeTask(safety.flag(), [this] { OnTick(); }), TdMs(50));
+  }
+  void OnUdp(ArrayView<uint8_t> dgram, const Ep& from, bool via_turn, Timestamp rx_now = kNegInf) {
+    if (!via_turn && turn && from == turn->spec.server_endpoint
+        && TurnChannelDataCodec::IsChannelData(dgram)) {
+      uint16_t ch = 0;
+      ByteView inner;
+      if (turn->allocated && TurnChannelDataCodec::Unwrap(dgram, &ch, &inner))
+        for (const auto& b : turn->peers)
+          if (b.ch == ch && b.confirmed)
+            return OnUdp(dgram.subview(4, inner.size()), b.peer_ep, true, rx_now);
+      return;
+    }
+    if (StunMessage::IsStunPacket(dgram)) {
+    const Timestamp now = rx_now.IsFinite() ? rx_now : clock->CurrentTime();
+    if (!via_turn && turn && from == turn->spec.server_endpoint) {
+    auto tm = StunMessage::Parse(dgram);
+    if (!tm)
+      return;
+    const auto mt_e = tm->type();
+    const uint16_t mt = uint16_t(mt_e);
+    const auto& tx = tm->transaction_id();
+    if (mt_e == SM::kDataIndication) {
+      if (turn->allocated && tm->xor_peer_address() && tm->mutable_data())
+        for (const auto& b : turn->peers)
+          if (const auto pep = *tm->xor_peer_address(); b.peer_ep == pep
+              || (b.perm_ok_at.IsFinite() && b.peer_ep.address() == pep.address()))
+            return OnUdp(*tm->mutable_data(), pep, true);
+      return;
+    }
+    auto find_peer = [&](bool bind) -> TurnPeer* {
+      auto it = std::find_if(turn->peers.begin(), turn->peers.end(), [&](const auto& b) {
+        return bind ? (b.pend_bind && b.bind_tx == tx) : (b.pend_perm && b.perm_tx == tx);
+      });
+      return it != turn->peers.end() ? &*it : nullptr;
+    };
+    const uint16_t bmt = mt & ~0x0010u;
+    TurnPeer* tp = (bmt == 0x0108u || bmt == 0x0109u) ? find_peer(bmt == 0x0109u) : nullptr;
+    const bool has_tx = (bmt == 0x0103u && turn->has_alloc_tx && turn->alloc_tx == tx)
+        || (bmt == 0x0104u && turn->refresh_tx && *turn->refresh_tx == tx) || tp;
+    const int err = tm->error_code().value_or(0);
+    if ((mt & 0x0110u) == 0x0110u && (err == 401 || err == 438) && tm->realm() && tm->nonce()) {
+      if (!has_tx)
+        return;
+      if (!turn->allocated) {
+        if (turn->spec.username.empty() || turn->spec.password.empty() || (err == 401
+            && turn->challenged))
+          return FailTurnAndTryNext();
+        turn->challenged = true, turn->realm = *tm->realm();
+      } else if (err != 438)
+        return;
+      turn->nonce = *tm->nonce();
+      if (!turn->realm.empty())
+        turn->ikey = StunMessage::ComputeLongTermKey(turn->spec.username, turn->realm,
+            turn->spec.password);
+      if (!turn->allocated)
+        return SendTurnAlloc(now, true);
+      mt_e == SM::kRefreshErrorResponse ? SendTurnRefresh(now, turn->lifetime_sec) : void();
+      for (auto& b : turn->peers)
+        b = TurnPeer{b.peer_ep, b.ch};
+      for (const auto& rc : remote_cands)
+        EnsureTurnPeerBound(rc.address);
+      return;
+    }
+    if (mt_e == SM::kAllocateErrorResponse)
+      return (!turn->allocated && has_tx) ? FailTurnAndTryNext() : void();
+    if (turn->ikey.empty() || !has_tx || !tm->VerifyIntegrity(dgram, turn->ikey))
+      return;
+    if (mt_e == SM::kAllocateResponse && !turn->allocated && tm->xor_relayed_address()) {
+      turn->has_alloc_tx = false, turn->allocated = true;
+      turn->relayed_ep = *tm->xor_relayed_address();
+      turn->lifetime_sec = tm->lifetime().value_or(600), turn->last_refresh_tx = now;
+      const auto& srv = turn->spec.server_endpoint;
+      const bool rv6 = turn->relayed_ep.address().is_v6();
+      const auto m = tm->xor_mapped_address();
+      m ? (void)EmitCand(IC::kSrflx, *m, LocalBaseEp(m->address().is_v6()), srv) : void();
+      EmitCand(IC::kRelay, turn->relayed_ep, (m && m->address().is_v6() == rv6) ? *m : AnyEp(rv6),
+          srv);
+      RebuildPairs(), NotifyGatherProgress();
+      for (const auto& rc : remote_cands)
+        EnsureTurnPeerBound(rc.address);
+    } else if (mt_e == SM::kChannelBindResponse) {
+      tp->confirmed = true, tp->pend_bind = false, tp->bind_ok_at = now;
+      tp->perm_ok_at = tp->perm_ok_at.IsFinite() ? tp->perm_ok_at : now;
+    } else if (mt_e == SM::kCreatePermissionResponse)
+      tp->pend_perm = false, tp->perm_ok_at = now;
+    else if (mt_e == SM::kRefreshResponse) {
+      turn->refresh_tx.reset();
+      if (tm->lifetime() && (turn->lifetime_sec = *tm->lifetime()) == 0)
+        turn->allocated = false;
+    }
+      return;
+    }
+    const uint16_t rt = Rd16(dgram.data());
+    if (rt == uint16_t(SM::kBindingRequest)) {
+      auto req = local_params.pwd.empty() ? std::nullopt : StunMessage::Parse(dgram,
+          local_params.pwd);
+      if (!req || !req->has_message_integrity())
+        return;
+      const std::string pfx = local_params.ufrag + ":";
+      if (!local_params.ufrag.empty() && (!req->username() || req->username()->rfind(pfx, 0) != 0
+          || req->username()->size() <= pfx.size()))
+        return;
+      const bool cc = controlling && req->ice_controlling();
+      if (cc || (!controlling && req->ice_controlled())) {
+        if (cc ? (tie_breaker >= *req->ice_controlling()) : (tie_breaker < *req->ice_controlled()))
+          return (void)SendToPeer(from, via_turn, StunMessage(SM::kBindingErrorResponse,
+              req->transaction_id()).set_error_code(487,
+              "Role Conflict").Serialize(local_params.pwd));
+        controlling = !controlling, RebuildPairs();
+      }
+      SendToPeer(from, via_turn, StunMessage(SM::kBindingResponse,
+          req->transaction_id()).set_xor_mapped_address(from).Serialize(local_params.pwd));
+      auto pit = std::find_if(pairs.begin(), pairs.end(), [&](const auto& p) {
+        return p.remote.address == from && p.via_turn == via_turn;
+      });
+      size_t idx = size_t(pit - pairs.begin());
+      if (idx == pairs.size() && !local_cands.empty() && pairs.size() < 256) {
+        const uint32_t pp = req->priority().value_or(IceCandidate::ComputePriority(IC::kPrflx));
+        const auto prflx = MakeCand(IC::kPrflx, from, AnyEp(from.address().is_v6()), {}, pp);
+        IceCandidate loc = (via_turn && turn) ? MakeCand(IC::kRelay, turn->relayed_ep,
+            turn->relayed_ep, turn->spec.server_endpoint) : local_cands.front();
+        if (!via_turn) {
+          auto lit = std::find_if(local_cands.begin(), local_cands.end(), [&](const auto& c) {
+            return c.type == IC::kHost && c.address.address().is_v4() == from.address().is_v4();
+          });
+          if (lit != local_cands.end())
+            loc = *lit;
+        }
+        pairs.push_back({loc, prflx, PairPrio(loc, prflx), PairState::kSucceeded, false, via_turn,
+            kNegInf, now, 0});
+        idx = pairs.size() - 1;
+      }
+      if (idx < pairs.size()) {
+        pairs[idx].state = PairState::kSucceeded, pairs[idx].last_resp = now;
+        if ((!controlling && req->use_candidate()) || !selected_idx)
+          SelectPair(idx, now, !controlling && req->use_candidate(), !selected_idx);
+      }
+    } else if (rt == uint16_t(SM::kBindingErrorResponse)) {
+      auto err = remote_params.pwd.empty() ? std::nullopt : StunMessage::Parse(dgram,
+          remote_params.pwd);
+      if (err && err->error_code().value_or(0) == 487
+          && pend_pings.erase(err->transaction_id()) > 0)
+        controlling = !controlling, RebuildPairs();
+    } else if (rt == uint16_t(SM::kBindingResponse)) {
+      for (auto& e : resolved) {
+        if (!e.spec.is_turn && !e.spec.use_tls && std::find(e.eps.begin(), e.eps.end(),
+            from) != e.eps.end()) {
+          auto sr = StunMessage::Parse(dgram);
+          if (sr && e.pend_stun.erase(sr->transaction_id()) > 0 && sr->xor_mapped_address()) {
+            e.srflx_done = true;
+            const auto m = *sr->xor_mapped_address();
+            EmitCand(IC::kSrflx, m, LocalBaseEp(m.address().is_v6()), from) ? RebuildPairs()
+                : void();
+            NotifyGatherProgress();
           }
-        } else if (ifa->ifa_addr->sa_family == AF_INET6 && v6_ok) {
-          const auto* sin6 =
-              reinterpret_cast<const struct sockaddr_in6*>(ifa->ifa_addr);
-          if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
-              IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+          return;
+        }
+      }
+      auto resp = remote_params.pwd.empty() ? std::nullopt : StunMessage::Parse(dgram,
+          remote_params.pwd);
+      const auto it = (resp && resp->has_message_integrity())
+          ? pend_pings.find(resp->transaction_id()) : pend_pings.end();
+      if (it == pend_pings.end())
+        return;
+      const size_t idx = it->second.first;
+      if (idx >= pairs.size() || pairs[idx].via_turn != via_turn
+          || pairs[idx].remote.address != from)
+        return;
+      const TimeDelta rtt = std::max(TdMs(1), now - it->second.second);
+      pend_pings.erase(it);
+      srtt_us.store(int64_t(0.8 * srtt_us.load(kMemRlx) + 0.2 * rtt.us()), kMemRel);
+      pairs[idx].unacked = 0, pairs[idx].state = PairState::kSucceeded, pairs[idx].last_resp = now;
+      if (!selected_idx || !pairs[*selected_idx].nominated
+          || pairs[idx].priority > pairs[*selected_idx].priority)
+        SelectPair(idx, now, controlling, true);
+    }
+      return;
+    }
+    if (!IsAuthorizedPeer(from, via_turn))
+      return;
+    if (const double dp = rx_drop; dp > 0.0) {
+      thread_local uint32_t lcg = 0x13579BDFu;
+      lcg = lcg * 1664525u + 1013904223u;
+      if (double(lcg & 0x00FFFFFFu) / double(0x01000000u) < dp)
+        return;
+    }
+    obs.load(kMemAcq)->OnIcePacketReceived(dgram, rx_now.IsFinite() ? rx_now : clock->CurrentTime());
+  }
+  void ArmPipeRx(int idx) {
+    auto& pipe = pipes[idx];
+    if (!pipe.open()) {
+      return;
+    }
+#ifdef __linux__
+    auto flag = safety.flag();
+    pipe.sock->async_wait(udp::socket::wait_read, SafeTask(flag, [this, idx, flag](const ErrCode& ec) {
+      auto& p = pipes[idx];
+      if (ec || !p.open()) {
+        return;
+      }
+      const bool prev0 = std::exchange(pipes[0].batch_tx, true);
+      const bool prev1 = std::exchange(pipes[1].batch_tx, true);
+      mmsghdr hdrs[UdpPipe::kBatch]{};
+      iovec iovs[UdpPipe::kBatch]{};
+      sockaddr_storage addrs[UdpPipe::kBatch]{};
+      for (size_t i = 0; i < UdpPipe::kBatch; ++i) {
+        iovs[i] = {p.rx_buf.data() + i * UdpPipe::kRxSlot, UdpPipe::kRxSlot};
+        hdrs[i].msg_hdr.msg_name = &addrs[i];
+        hdrs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+        hdrs[i].msg_hdr.msg_iov = &iovs[i];
+        hdrs[i].msg_hdr.msg_iovlen = 1;
+      }
+      for (int round = 0; round < 8 && flag->alive() && p.open(); ++round) {
+        int rc = 0;
+        do {
+          rc = ::recvmmsg(p.sock->native_handle(), hdrs, UdpPipe::kBatch, MSG_DONTWAIT, nullptr);
+        } while (rc < 0 && errno == EINTR);
+        if (rc <= 0) {
+          break;
+        }
+        const Timestamp batch_now = clock->CurrentTime();
+        for (int i = 0; i < rc && flag->alive() && p.open(); ++i) {
+          if (hdrs[i].msg_len == 0) {
             continue;
           }
-          boost::asio::ip::address_v6::bytes_type b6{};
-          std::memcpy(b6.data(), sin6->sin6_addr.s6_addr, 16);
-          const boost::asio::ip::address_v6 addr_v6(b6);
-          IceCandidate cand;
-          cand.type = IceCandidateType::kHost;
-          cand.priority =
-              IceCandidate::ComputePriority(IceCandidateType::kHost, pref--);
-          cand.address =
-              boost::asio::ip::udp::endpoint(addr_v6, bound_port_v6_);
-          cand.foundation =
-              IceCandidate::ComputeFoundation(IceCandidateType::kHost, addr_v6);
-          local_candidates_.push_back(cand);
-          if (auto* obs = observer_.load(std::memory_order_acquire)) {
-            obs->OnLocalCandidateGathered(cand);
+          Ep from;
+          if (addrs[i].ss_family == AF_INET) {
+            const auto* s4 = reinterpret_cast<const sockaddr_in*>(&addrs[i]);
+            ip::address_v4::bytes_type b;
+            std::memcpy(b.data(), &s4->sin_addr, 4);
+            from = Ep(ip::address_v4(b), ntohs(s4->sin_port));
+          } else if (addrs[i].ss_family == AF_INET6) {
+            const auto* s6 = reinterpret_cast<const sockaddr_in6*>(&addrs[i]);
+            ip::address_v6::bytes_type b;
+            std::memcpy(b.data(), &s6->sin6_addr, 16);
+            from = Ep(ip::address_v6(b, s6->sin6_scope_id), ntohs(s6->sin6_port));
+          }
+          OnUdp(MakeArrayView(p.rx_buf.data() + size_t(i) * UdpPipe::kRxSlot, hdrs[i].msg_len),
+                from, false, batch_now);
+          hdrs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+        }
+        if (size_t(rc) < UdpPipe::kBatch) {
+          break;
+        }
+      }
+      pipes[0].batch_tx = prev0;
+      pipes[1].batch_tx = prev1;
+      if (!prev0) {
+        pipes[0].FlushTx();
+      }
+      if (!prev1) {
+        pipes[1].FlushTx();
+      }
+      ArmPipeRx(idx);
+    }));
+#else
+    PumpUdpSocket(pipe.sock.get(), pipe.rx_buf.data(), pipe.rx_buf.size(), &pipe.sender_ep,
+                  safety.flag(), [this, idx] { return pipes[idx].open(); },
+                  [this](ArrayView<uint8_t> dg, const Ep& ep) { OnUdp(dg, ep, false); });
+#endif
+  }
+  bool BindAndGather(uint16_t pref_port) {
+    for (int idx = 0; idx < 2; ++idx) {
+      const bool v6 = (idx == 1);
+      pipes[idx].port = 0, pipes[idx].sock.reset();
+      ErrCode ec;
+      auto s = std::make_unique<udp::socket>(net_q->io_context());
+      if (s->open(v6 ? udp::v6() : udp::v4(), ec); ec)
+        continue;
+      v6 ? (void)s->set_option(ip::v6_only(true), ec) : void();
+      TuneUdpSocket(*s), ec.clear();
+      s->bind(Ep(v6 ? udp::v6() : udp::v4(), (v6 && pipes[0].open()) ? 0 : pref_port), ec);
+      if (const uint16_t bp = ec ? 0 : s->local_endpoint(ec).port(); !ec && bp != 0)
+        pipes[idx].port = bp, pipes[idx].sock = std::move(s);
+    }
+    const bool v4_ok = pipes[0].open(), v6_ok = pipes[1].open();
+    if (!v4_ok && !v6_ok)
+      return false;
+    bound_port.store(v4_ok ? pipes[0].port : pipes[1].port, kMemRel);
+    local_cands.clear();
+    ifaddrs* ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) == 0 && ifaddr) {
+      uint16_t pref = 65535;
+      for (auto* ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || (ifa->ifa_flags & IFF_UP) == 0)
+          continue;
+        if (ifa->ifa_addr->sa_family == AF_INET && v4_ok) {
+          const auto ip4 =
+              ntohl(reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr)->sin_addr.s_addr);
+          EmitCand(IC::kHost, {ip::address_v4(ip4), pipes[0].port}, {}, {}, pref--);
+        } else if (ifa->ifa_addr->sa_family == AF_INET6 && v6_ok) {
+          const auto& a6 = reinterpret_cast<const sockaddr_in6*>(ifa->ifa_addr)->sin6_addr;
+          if (!IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_UNSPECIFIED(&a6)) {
+            ip::address_v6::bytes_type b6{};
+            std::memcpy(b6.data(), a6.s6_addr, 16);
+            EmitCand(IC::kHost, {ip::address_v6(b6), pipes[1].port}, {}, {}, pref--);
           }
         }
       }
       freeifaddrs(ifaddr);
     }
-    if (local_candidates_.empty()) {
-      IceCandidate lo;
-      lo.type = IceCandidateType::kHost;
-      lo.priority = IceCandidate::ComputePriority(IceCandidateType::kHost);
-      if (v4_ok) {
-        const auto lo_ip = boost::asio::ip::make_address_v4("127.0.0.1");
-        lo.address = boost::asio::ip::udp::endpoint(lo_ip, local_port_v4);
-        lo.foundation =
-            IceCandidate::ComputeFoundation(IceCandidateType::kHost, lo_ip);
-      } else {
-        const auto lo_ip6 = boost::asio::ip::address_v6::loopback();
-        lo.address = boost::asio::ip::udp::endpoint(lo_ip6, bound_port_v6_);
-        lo.foundation =
-            IceCandidate::ComputeFoundation(IceCandidateType::kHost, lo_ip6);
-      }
-      local_candidates_.push_back(lo);
-      if (auto* obs = observer_.load(std::memory_order_acquire)) {
-        obs->OnLocalCandidateGathered(lo);
-      }
+    if (local_cands.empty())
+      EmitCand(IC::kHost, v4_ok ? Ep{ip::address_v4::loopback(), pipes[0].port}
+                     : Ep{ip::address_v6::loopback(), pipes[1].port});
+    resolver = std::make_unique<udp::resolver>(net_q->io_context());
+    resolved.clear();
+    for (const auto& srv : servers) {
+      auto& ent = resolved.emplace_back();
+      ent.spec = srv;
+      if (srv.use_tls)
+        ent.stun_exhausted = ent.turn_failed = true;
+      else if (srv.server_endpoint.port() != 0 && pipes[srv.server_endpoint.address().is_v6() ? 1
+          : 0].open())
+        ent.eps.push_back(srv.server_endpoint);
+      if (ent.eps.empty() && srv.is_turn && !srv.use_tls && !srv.host.empty())
+        ResolveServer(resolved.size() - 1);
     }
-
-    RTC_LOG(kInfo) << "ICE socket bound on UDP port=" << local_port_v4
-                   << " (v6_port=" << bound_port_v6_
-                   << ") gathered_host_candidates=" << local_candidates_.size();
-
-    resolver_ = std::make_unique<boost::asio::ip::udp::resolver>(
-        network_queue_->io_context());
-    resolved_servers_.clear();
-    resolved_servers_.reserve(servers_.size());
-    for (const auto& srv : servers_) {
-      ResolvedServerEntry entry;
-      entry.spec = srv;
-      if (srv.use_tls) {
-        RTC_LOG(kWarning) << "Skipping " << (srv.is_turn ? "turns:" : "stuns:")
-                          << " server '" << srv.host << ":" << srv.port
-                          << "' over UDP (refusing plaintext downgrade)";
-        entry.stun_exhausted = true;
-        entry.turn_failed = true;
-        resolved_servers_.push_back(std::move(entry));
-        continue;
-      }
-      if (srv.server_endpoint.port() != 0 &&
-          ((v4_ok && srv.server_endpoint.address().is_v4()) ||
-           (v6_ok && srv.server_endpoint.address().is_v6()))) {
-        entry.resolved_endpoints.push_back(srv.server_endpoint);
-      }
-      resolved_servers_.push_back(std::move(entry));
+    for (int idx : {0, 1}) {
+      ArmPipeRx(idx);
     }
-    NotifyServerGatheringProgress();
-
-    DoAsyncReceive();
-    DoAsyncReceiveV6();
-    const Timestamp now = clock_->CurrentTime();
-    for (size_t i = 0; i < resolved_servers_.size(); ++i) {
-      auto& entry = resolved_servers_[i];
-      if (entry.spec.use_tls) {
-        continue;
-      }
-      if (!entry.resolved_endpoints.empty()) {
-        if (!entry.spec.is_turn) {
-          SendStunProbeToServer(i, now);
-        }
-      } else if (!entry.spec.host.empty()) {
-        ResolveAndProbeServer(i);
-      }
-    }
-    TryStartNextTurnAllocation();
-
-    RebuildCandidatePairs();
-    OnPeriodicCheckTick();
+    NotifyGatherProgress(), ProbeStunServers(), TryStartNextTurn(), RebuildPairs(), OnTick();
     return true;
+  }
+  void AddRemoteOnNet(const IceCandidate& remote) {
+    if (remote.address.port() == 0 || remote_cands.size() >= 64 || std::any_of(remote_cands.begin(),
+        remote_cands.end(),
+        [&](const auto& c) { return c.address == remote.address && c.type == remote.type; }))
+      return;
+    remote_cands.push_back(remote);
+    (turn && turn->allocated) ? EnsureTurnPeerBound(remote.address) : void();
+    RebuildPairs();
+    const auto st = state.load(kMemRlx);
+    if (st == IS::kNew || st == IS::kFailed)
+      SetState(IS::kChecking);
+    (!pairs.empty() && !selected_idx) ? SendCheck(0) : void();
+  }
+};
+IceTransportChannel::IceTransportChannel(Clock* clock, TaskQueueBoost* net_q,
+    IceTransportObserver* obs, bool controlling) : impl_(std::make_unique<Impl>(clock, net_q, obs,
+    controlling)) {}
+IceTransportChannel::~IceTransportChannel() {
+  auto* p = impl_.get();
+  p->net_q->Invoke([p]() {
+    p->safety.flag()->SetNotAlive();
+    (p->turn && p->turn->allocated) ? p->SendTurnRefresh(p->clock->CurrentTime(), 0) : void();
+    p->turn.reset(), p->active_turn_idx.reset();
+    p->resolver ? (p->resolver->cancel(), p->resolver.reset()) : void();
+    ErrCode ec;
+    for (auto& pipe : p->pipes)
+      pipe.open() ? (void)pipe.sock->close(ec) : void();
   });
 }
-
-int IceTransportChannel::SendRawUdp(const boost::asio::ip::udp::endpoint& dst,
-                                    ArrayView<const uint8_t> bytes) {
-  boost::system::error_code ec;
-  if (dst.address().is_v6()) {
-    if (!socket_v6_ || !socket_v6_->is_open()) {
-      return -1;
-    }
-    socket_v6_->send_to(boost::asio::buffer(bytes.data(), bytes.size()), dst, 0,
-                        ec);
-    return ec ? -1 : static_cast<int>(bytes.size());
-  }
-  if (!socket_ || !socket_->is_open()) {
-    return -1;
-  }
-  socket_->send_to(boost::asio::buffer(bytes.data(), bytes.size()), dst, 0, ec);
-  return ec ? -1 : static_cast<int>(bytes.size());
+void IceTransportChannel::set_observer(IceTransportObserver* o) {
+  impl_->obs.store(o ? o : &g_null_ice_obs, kMemRel);
 }
-
-void IceTransportChannel::ReleaseActiveTurnAllocation() {
-  if (!turn_state_.has_value()) {
-    return;
-  }
-  if (turn_state_->allocated) {
-    StunMessage release(StunMessageType::kRefreshRequest);
-    release.set_username(turn_state_->spec.username);
-    release.set_realm(turn_state_->realm);
-    release.set_nonce(turn_state_->nonce);
-    release.set_lifetime(0);
-    const auto wire = release.Serialize(turn_state_->integrity_key, true);
-    SendRawUdp(turn_state_->spec.server_endpoint, wire);
-  }
-  turn_state_.reset();
-  active_turn_server_idx_.reset();
+void IceTransportChannel::SetSimulatedRxDropRate(double p) {
+  impl_->rx_drop = p;
 }
-
-void IceTransportChannel::TryStartNextTurnAllocation() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (turn_state_.has_value()) {
-    return;
-  }
-  for (size_t i = 0; i < resolved_servers_.size(); ++i) {
-    auto& ent = resolved_servers_[i];
-    if (ent.spec.is_turn && !ent.spec.use_tls && !ent.dns_failed &&
-        !ent.turn_failed && !ent.resolved_endpoints.empty()) {
-      ent.spec.server_endpoint = ent.resolved_endpoints.front();
-      active_turn_server_idx_ = i;
-      StartTurnAllocation(ent.spec);
-      return;
-    }
-  }
+uint16_t IceTransportChannel::bound_local_port() const {
+  return impl_->bound_port.load(kMemAcq);
 }
-
-void IceTransportChannel::ResolveAndProbeServer(size_t server_index) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!resolver_ || server_index >= resolved_servers_.size()) {
-    return;
-  }
-  auto& entry = resolved_servers_[server_index];
-  if (entry.resolving || entry.spec.host.empty() || entry.spec.use_tls) {
-    return;
-  }
-  entry.resolving = true;
-  const std::string host = entry.spec.host;
-  const std::string service = std::to_string(entry.spec.port);
-
-  resolver_->async_resolve(
-      host, service,
-      SafeTask(safety_.flag(),
-               [this, server_index, host](
-                   const boost::system::error_code& ec,
-                   boost::asio::ip::udp::resolver::results_type results) {
-                 RTC_DCHECK_RUN_ON(&net_checker_);
-                 if (server_index >= resolved_servers_.size()) {
-                   return;
-                 }
-                 auto& ent = resolved_servers_[server_index];
-                 ent.resolving = false;
-                 if (ec) {
-                   ent.dns_failed = true;
-                   NotifyServerGatheringProgress();
-                   RTC_LOG(kWarning) << "STUN/TURN DNS resolve failed for '"
-                                     << host << "': " << ec.message();
-                   return;
-                 }
-                 const bool v4_ok = socket_ && socket_->is_open();
-                 const bool v6_ok = socket_v6_ && socket_v6_->is_open();
-                 for (const auto& r : results) {
-                   const auto ep = r.endpoint();
-                   if (ep.port() != 0 &&
-                       ((v4_ok && ep.address().is_v4()) ||
-                        (v6_ok && ep.address().is_v6()))) {
-                     if (std::find(ent.resolved_endpoints.begin(),
-                                   ent.resolved_endpoints.end(),
-                                   ep) == ent.resolved_endpoints.end()) {
-                       ent.resolved_endpoints.push_back(ep);
-                     }
-                   }
-                 }
-                 if (ent.resolved_endpoints.empty()) {
-                   ent.dns_failed = true;
-                   NotifyServerGatheringProgress();
-                   RTC_LOG(kWarning)
-                       << "STUN/TURN DNS resolve returned no usable address for '"
-                       << host << "'";
-                   return;
-                 }
-                 ent.spec.server_endpoint = ent.resolved_endpoints.front();
-                 RTC_LOG(kInfo)
-                     << "Resolved " << (ent.spec.is_turn ? "TURN" : "STUN")
-                     << " domain '" << host << ":" << ent.spec.port << "' -> "
-                     << ent.spec.server_endpoint.address().to_string() << ":"
-                     << ent.spec.server_endpoint.port();
-
-                 if (!ent.spec.is_turn) {
-                   SendStunProbeToServer(server_index, clock_->CurrentTime());
-                 } else {
-                   TryStartNextTurnAllocation();
-                 }
-               }));
+TimeDelta IceTransportChannel::last_rtt() const {
+  return TdUs(impl_->srtt_us.load(kMemAcq));
 }
-
-void IceTransportChannel::SendStunProbeToServer(size_t server_index,
-                                                Timestamp now) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (server_index >= resolved_servers_.size()) {
-    return;
-  }
-  auto& entry = resolved_servers_[server_index];
-  if (entry.spec.is_turn || entry.spec.use_tls ||
-      entry.resolved_endpoints.empty()) {
-    return;
-  }
-  entry.last_stun_tx = now;
-  ++entry.stun_tx_count;
-
-  const size_t max_eps = std::min<size_t>(entry.resolved_endpoints.size(), 2);
-  for (size_t k = 0; k < max_eps; ++k) {
-    StunMessage req(StunMessageType::kBindingRequest);
-    if (entry.pending_stun_tx_ids.size() >= 16) {
-      entry.pending_stun_tx_ids.erase(entry.pending_stun_tx_ids.begin());
-    }
-    entry.pending_stun_tx_ids.insert(req.transaction_id());
-    auto bytes = req.Serialize("", true);
-    SendRawUdp(entry.resolved_endpoints[k], bytes);
-  }
+IS IceTransportChannel::state() const {
+  return impl_->state.load(kMemAcq);
 }
-
-void IceTransportChannel::NotifyServerGatheringProgress() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  bool has_stun = false;
-  bool any_srflx = false;
-  bool all_stun_failed = true;
-  bool has_turn = false;
-  bool turn_ready = false;
-  bool all_turn_failed = true;
-
-  for (const auto& ent : resolved_servers_) {
-    if (!ent.spec.is_turn) {
-      has_stun = true;
-      if (ent.srflx_gathered) {
-        any_srflx = true;
-      }
-      if (!ent.dns_failed && !ent.stun_exhausted) {
-        all_stun_failed = false;
-      }
-    } else {
-      has_turn = true;
-      if (turn_state_.has_value() && turn_state_->allocated) {
-        turn_ready = true;
-      }
-      if (!ent.dns_failed && !ent.turn_failed) {
-        all_turn_failed = false;
-      }
-    }
-  }
-
-  const bool stun_settled = !has_stun || any_srflx || all_stun_failed;
-  const bool turn_settled = !has_turn || turn_ready || all_turn_failed;
-  const bool all_done = stun_settled && turn_settled;
-  {
-    std::lock_guard<std::mutex> lock(gather_cv_mu_);
-    all_servers_settled_ = all_done;
-  }
-  if (all_done) {
-    gather_cv_.notify_all();
-  }
-}
-
-bool IceTransportChannel::WaitForServerReflexiveGathering(TimeDelta max_wait) {
-  std::unique_lock<std::mutex> lock(gather_cv_mu_);
-  if (all_servers_settled_ || max_wait <= TimeDelta::Zero()) {
-    return all_servers_settled_;
-  }
-  return gather_cv_.wait_for(
-      lock, std::chrono::microseconds(max_wait.us()),
-      [this]() { return all_servers_settled_; });
-}
-
-void IceTransportChannel::StartTurnAllocation(const TurnServerSpec& turn) {
-  if (turn.use_tls) {
-    RTC_LOG(kWarning) << "Refusing plaintext UDP TURN allocation for turns: "
-                      << turn.host << ":" << turn.port;
-    if (active_turn_server_idx_.has_value() &&
-        *active_turn_server_idx_ < resolved_servers_.size()) {
-      resolved_servers_[*active_turn_server_idx_].turn_failed = true;
-    }
-    active_turn_server_idx_.reset();
-    NotifyServerGatheringProgress();
-    return;
-  }
-  if (turn_state_.has_value()) {
-    ReleaseActiveTurnAllocation();
-  }
-  StunMessage alloc(StunMessageType::kAllocateRequest);
-  alloc.set_requested_transport(17);  // IANA UDP 传输协议号 = 17
-
-  ActiveTurnState ts;
-  ts.spec = turn;
-  ts.alloc_tx_count = 1;
-  ts.current_alloc_tx_id = alloc.transaction_id();
-  ts.pending_alloc_tx_ids.insert(alloc.transaction_id());
-  ts.last_alloc_tx = clock_->CurrentTime();
-  turn_state_ = ts;
-
-  RTC_LOG(kInfo) << "Initiating TURN Allocate to "
-                 << turn.server_endpoint.address().to_string() << ":"
-                 << turn.server_endpoint.port();
-  auto bytes = alloc.Serialize("", true);
-  SendRawUdp(turn.server_endpoint, bytes);
-}
-
-void IceTransportChannel::EnsureTurnPeerBound(
-    const boost::asio::ip::udp::endpoint& peer_ep) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!turn_state_.has_value() || !turn_state_->allocated ||
-      turn_state_->integrity_key.empty() ||
-      peer_ep.address().is_v4() != turn_state_->relayed_ep.address().is_v4() ||
-      peer_ep.port() == 0) {
-    return;
-  }
-
-  uint16_t ch = 0;
-  const auto existing = turn_state_->peer_to_channel.find(peer_ep);
-  if (existing != turn_state_->peer_to_channel.end()) {
-    ch = existing->second;
-  } else {
-    if (turn_state_->next_channel > 0x4FFFu ||
-        turn_state_->peer_to_channel.size() >= 256) {
-      return;
-    }
-    ch = turn_state_->next_channel++;
-    turn_state_->peer_to_channel[peer_ep] = ch;
-    turn_state_->channel_to_peer[ch] = peer_ep;
-  }
-
-  const Timestamp now = clock_->CurrentTime();
-  constexpr TimeDelta kPermissionRefreshInterval = TimeDelta::Seconds(240);
-  constexpr TimeDelta kChannelBindRefreshInterval = TimeDelta::Seconds(480);
-  constexpr TimeDelta kInFlightBindCooldown = TimeDelta::Millis(250);
-
-  const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep);
-  const bool perm_fresh =
-      (perm_it != turn_state_->permission_refreshed_at.end() &&
-       perm_it->second.IsFinite() &&
-       (now - perm_it->second) < kPermissionRefreshInterval);
-  if (!perm_fresh) {
-    const auto last_perm = turn_state_->last_perm_req_sent.find(peer_ep);
-    if (last_perm == turn_state_->last_perm_req_sent.end() ||
-        !last_perm->second.IsFinite() ||
-        (now - last_perm->second) >= kInFlightBindCooldown) {
-      turn_state_->last_perm_req_sent[peer_ep] = now;
-      StunMessage perm(StunMessageType::kCreatePermissionRequest);
-      perm.set_username(turn_state_->spec.username);
-      perm.set_realm(turn_state_->realm);
-      perm.set_nonce(turn_state_->nonce);
-      perm.set_xor_peer_address(peer_ep);
-      if (turn_state_->pending_permissions.size() >= 256) {
-        turn_state_->pending_permissions.erase(
-            turn_state_->pending_permissions.begin());
-      }
-      turn_state_->pending_permissions[perm.transaction_id()] = {peer_ep};
-      auto perm_wire = perm.Serialize(turn_state_->integrity_key, true);
-      SendRawUdp(turn_state_->spec.server_endpoint, perm_wire);
-    }
-  }
-
-  const auto cb_it = turn_state_->channel_bound_at.find(ch);
-  const bool ch_fresh =
-      (turn_state_->confirmed_channels.count(ch) > 0 &&
-       cb_it != turn_state_->channel_bound_at.end() &&
-       cb_it->second.IsFinite() &&
-       (now - cb_it->second) < kChannelBindRefreshInterval);
-  if (!ch_fresh) {
-    const auto last_cb = turn_state_->last_channel_bind_sent.find(ch);
-    if (last_cb == turn_state_->last_channel_bind_sent.end() ||
-        !last_cb->second.IsFinite() ||
-        (now - last_cb->second) >= kInFlightBindCooldown) {
-      turn_state_->last_channel_bind_sent[ch] = now;
-      StunMessage ch_bind(StunMessageType::kChannelBindRequest);
-      ch_bind.set_username(turn_state_->spec.username);
-      ch_bind.set_realm(turn_state_->realm);
-      ch_bind.set_nonce(turn_state_->nonce);
-      ch_bind.set_channel_number(ch);
-      ch_bind.set_xor_peer_address(peer_ep);
-      if (turn_state_->pending_channel_binds.size() >= 256) {
-        turn_state_->pending_channel_binds.erase(
-            turn_state_->pending_channel_binds.begin());
-      }
-      turn_state_->pending_channel_binds[ch_bind.transaction_id()] = ch;
-      auto ch_wire = ch_bind.Serialize(turn_state_->integrity_key, true);
-      SendRawUdp(turn_state_->spec.server_endpoint, ch_wire);
-    }
-  }
-}
-
-int IceTransportChannel::SendViaTurnRelay(
-    const boost::asio::ip::udp::endpoint& peer_ep,
-    ArrayView<const uint8_t> payload) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!turn_state_.has_value() || !turn_state_->allocated) {
-    return -1;
-  }
-  EnsureTurnPeerBound(peer_ep);
-  const auto ch_it = turn_state_->peer_to_channel.find(peer_ep);
-  if (ch_it != turn_state_->peer_to_channel.end() &&
-      turn_state_->confirmed_channels.count(ch_it->second) > 0) {
-    const auto ch_wire = TurnChannelDataCodec::Wrap(ch_it->second, payload);
-    return SendRawUdp(turn_state_->spec.server_endpoint, ch_wire) >= 0
-               ? static_cast<int>(payload.size())
-               : -1;
-  }
-  StunMessage send_ind(StunMessageType::kSendIndication);
-  send_ind.set_xor_peer_address(peer_ep);
-  send_ind.set_data(payload);
-  const auto ind_wire = send_ind.Serialize("", true);
-  return SendRawUdp(turn_state_->spec.server_endpoint, ind_wire) >= 0
-             ? static_cast<int>(payload.size())
-             : -1;
-}
-
-void IceTransportChannel::AddRemoteCandidate(const IceCandidate& remote) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, remote]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    if (remote.address.port() == 0 || remote_candidates_.size() >= 64) {
-      return;
-    }
-    const bool dup = std::any_of(
-        remote_candidates_.begin(), remote_candidates_.end(),
-        [&remote](const IceCandidate& c) {
-          return c.address == remote.address && c.type == remote.type;
-        });
-    if (dup) {
-      return;
-    }
-    remote_candidates_.push_back(remote);
-    if (turn_state_.has_value() && turn_state_->allocated) {
-      EnsureTurnPeerBound(remote.address);
-    }
-    RebuildCandidatePairs();
-    const IceTransportState cur_st = state_.load(std::memory_order_relaxed);
-    if (cur_st == IceTransportState::kNew ||
-        cur_st == IceTransportState::kFailed) {
-      SetState(IceTransportState::kChecking);
-    }
-    if (!pairs_.empty() && !selected_pair_idx_.has_value()) {
-      SendConnectivityCheck(0);
-    }
-  }));
-}
-
-void IceTransportChannel::AddRemoteCandidateOrHostname(
-    std::string_view candidate_sdp) {
-  if (candidate_sdp.empty()) {
-    return;
-  }
-  if (auto parsed = IceCandidate::FromSdpAttribute(candidate_sdp)) {
-    AddRemoteCandidate(*parsed);
-    return;
-  }
-  std::string_view line = candidate_sdp;
-  if (line.substr(0, 2) == "a=") {
-    line.remove_prefix(2);
-  }
-  if (line.substr(0, 10) == "candidate:") {
-    line.remove_prefix(10);
-  }
-  std::istringstream iss{std::string(line)};
-  IceCandidate tmpl;
-  std::string host_str;
-  std::string typ_kw;
-  std::string typ_val;
-  uint16_t port = 0;
-  if (!(iss >> tmpl.foundation >> tmpl.component >> tmpl.protocol >>
-        tmpl.priority >> host_str >> port >> typ_kw >> typ_val) ||
-      tmpl.component != 1 || port == 0 || typ_kw != "typ" ||
-      host_str.size() <= 6) {
-    return;
-  }
-  std::transform(tmpl.protocol.begin(), tmpl.protocol.end(),
-                 tmpl.protocol.begin(), [](unsigned char ch) {
-                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
-                                                ? (ch - 'A' + 'a')
-                                                : ch);
-                 });
-  if (tmpl.protocol != "udp") {
-    return;
-  }
-  std::string host_lower = host_str;
-  std::transform(host_lower.begin(), host_lower.end(), host_lower.begin(),
-                 [](unsigned char ch) {
-                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
-                                                ? (ch - 'A' + 'a')
-                                                : ch);
-                 });
-  if (host_lower.size() <= 6 ||
-      host_lower.substr(host_lower.size() - 6) != ".local") {
-    return;
-  }
-  if (typ_val == "srflx") {
-    tmpl.type = IceCandidateType::kSrflx;
-  } else if (typ_val == "prflx") {
-    tmpl.type = IceCandidateType::kPrflx;
-  } else if (typ_val == "relay") {
-    tmpl.type = IceCandidateType::kRelay;
-  } else {
-    tmpl.type = IceCandidateType::kHost;
-  }
-
-  network_queue_->PostTask(
-      SafeTask(safety_.flag(), [this, tmpl, host_str, port]() {
-        RTC_DCHECK_RUN_ON(&net_checker_);
-        if (!resolver_) {
-          return;
-        }
-        resolver_->async_resolve(
-            host_str, std::to_string(port),
-            SafeTask(safety_.flag(),
-                     [this, tmpl, port](
-                         const boost::system::error_code& ec,
-                         boost::asio::ip::udp::resolver::results_type res) {
-                       RTC_DCHECK_RUN_ON(&net_checker_);
-                       if (ec) {
-                         return;
-                       }
-                       const bool v4_ok = socket_ && socket_->is_open();
-                       const bool v6_ok = socket_v6_ && socket_v6_->is_open();
-                       for (const auto& r : res) {
-                         const auto addr = r.endpoint().address();
-                         if ((v4_ok && addr.is_v4()) ||
-                             (v6_ok && addr.is_v6() &&
-                              !addr.to_v6().is_link_local())) {
-                           IceCandidate c = tmpl;
-                           c.address = boost::asio::ip::udp::endpoint(addr, port);
-                           AddRemoteCandidate(c);
-                         }
-                       }
-                     }));
-      }));
-}
-
-void IceTransportChannel::RestartIce(const IceParameters& new_local_params) {
-  network_queue_->PostTask(SafeTask(safety_.flag(), [this, new_local_params]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    RTC_LOG(kInfo) << "Performing ICE Restart (new ufrag="
-                   << new_local_params.ufrag << ")";
-    local_params_ = new_local_params;
-    remote_params_ = IceParameters{};
-    remote_candidates_.clear();
-    pairs_.clear();
-    selected_pair_idx_.reset();
-    pending_pings_.clear();
-    next_check_pair_cursor_ = 0;
-    if (turn_state_.has_value()) {
-      turn_state_->last_perm_req_sent.clear();
-      turn_state_->last_channel_bind_sent.clear();
-    }
-    const Timestamp now = clock_->CurrentTime();
-    for (size_t i = 0; i < resolved_servers_.size(); ++i) {
-      auto& entry = resolved_servers_[i];
-      if (!entry.spec.is_turn && !entry.spec.use_tls) {
-        entry.srflx_gathered = false;
-        entry.stun_exhausted = false;
-        entry.stun_tx_count = 0;
-        entry.pending_stun_tx_ids.clear();
-        if (!entry.resolved_endpoints.empty()) {
-          SendStunProbeToServer(i, now);
-        } else if (!entry.spec.host.empty()) {
-          ResolveAndProbeServer(i);
-        }
-      }
-    }
-    SetState(IceTransportState::kChecking);
-  }));
-}
-
-void IceTransportChannel::RebuildCandidatePairs() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (local_candidates_.empty()) {
-    return;
-  }
-
-  struct PairEndpointKey {
-    boost::asio::ip::udp::endpoint local_ep;
-    boost::asio::ip::udp::endpoint remote_ep;
-    bool via_relay = false;
-    bool operator==(const PairEndpointKey& o) const {
-      return local_ep == o.local_ep && remote_ep == o.remote_ep &&
-             via_relay == o.via_relay;
-    }
-  };
-
-  std::optional<PairEndpointKey> prev_selected_key;
-  if (selected_pair_idx_.has_value() && *selected_pair_idx_ < pairs_.size()) {
-    const auto& sel = pairs_[*selected_pair_idx_];
-    prev_selected_key =
-        PairEndpointKey{sel.local.address, sel.remote.address, sel.via_turn_relay};
-  }
-
-  std::vector<std::tuple<StunTransactionId, PairEndpointKey, Timestamp>>
-      saved_pings;
-  saved_pings.reserve(pending_pings_.size());
-  for (const auto& [tx_id, ping] : pending_pings_) {
-    if (ping.pair_index < pairs_.size()) {
-      const auto& p = pairs_[ping.pair_index];
-      saved_pings.emplace_back(
-          tx_id,
-          PairEndpointKey{p.local.address, p.remote.address, p.via_turn_relay},
-          ping.sent_time);
-    }
-  }
-
-  std::vector<CandidatePair> old_pairs = std::move(pairs_);
-  pairs_.clear();
-  selected_pair_idx_.reset();
-  pending_pings_.clear();
-  next_check_pair_cursor_ = 0;
-
-  auto find_old_pair = [&](const PairEndpointKey& key) -> const CandidatePair* {
-    for (const auto& op : old_pairs) {
-      if (op.local.address == key.local_ep &&
-          op.remote.address == key.remote_ep &&
-          op.via_turn_relay == key.via_relay) {
-        return &op;
-      }
-    }
-    return nullptr;
-  };
-
-  for (const auto& lc : local_candidates_) {
-    for (const auto& rc : remote_candidates_) {
-      if (lc.address.address().is_v4() != rc.address.address().is_v4()) {
-        continue;
-      }
-      if (lc.type != IceCandidateType::kRelay &&
-          rc.type != IceCandidateType::kRelay &&
-          lc.address.address().is_loopback() !=
-              rc.address.address().is_loopback()) {
-        continue;
-      }
-      CandidatePair pair;
-      pair.local = lc;
-      pair.remote = rc;
-      pair.via_turn_relay = (lc.type == IceCandidateType::kRelay);
-      const uint32_t ctrl_p = controlling_role_ ? lc.priority : rc.priority;
-      const uint32_t ctle_p = controlling_role_ ? rc.priority : lc.priority;
-      pair.priority = ComputeCandidatePairPriority(ctrl_p, ctle_p);
-      if (const auto* prev = find_old_pair(
-              PairEndpointKey{lc.address, rc.address, pair.via_turn_relay})) {
-        pair.state = prev->state;
-        pair.nominated = prev->nominated;
-        pair.last_ping_sent = prev->last_ping_sent;
-        pair.last_response_received = prev->last_response_received;
-        pair.unacked_pings = prev->unacked_pings;
-      }
-      pairs_.push_back(pair);
-    }
-  }
-
-  // 保留已动态发现的对端反射（prflx）候选对，防止后续 Trickle/SRFLX 到达时抹除已连通路径。
-  for (const auto& op : old_pairs) {
-    if (op.remote.type != IceCandidateType::kPrflx) {
-      continue;
-    }
-    const bool already_in = std::any_of(
-        pairs_.begin(), pairs_.end(), [&op](const CandidatePair& np) {
-          return np.local.address == op.local.address &&
-                 np.remote.address == op.remote.address &&
-                 np.via_turn_relay == op.via_turn_relay;
-        });
-    if (!already_in) {
-      CandidatePair kept = op;
-      const uint32_t ctrl_p =
-          controlling_role_ ? kept.local.priority : kept.remote.priority;
-      const uint32_t ctle_p =
-          controlling_role_ ? kept.remote.priority : kept.local.priority;
-      kept.priority = ComputeCandidatePairPriority(ctrl_p, ctle_p);
-      pairs_.push_back(kept);
-    }
-  }
-
-  std::sort(pairs_.begin(), pairs_.end(),
-            [](const CandidatePair& a, const CandidatePair& b) {
-              return a.priority > b.priority;
-            });
-  if (pairs_.size() > 256) {
-    auto is_protected_pair = [&](const CandidatePair& p) {
-      if (prev_selected_key.has_value() &&
-          p.local.address == prev_selected_key->local_ep &&
-          p.remote.address == prev_selected_key->remote_ep &&
-          p.via_turn_relay == prev_selected_key->via_relay) {
-        return true;
-      }
-      return p.nominated || p.via_turn_relay ||
-             p.local.type == IceCandidateType::kRelay ||
-             p.remote.type == IceCandidateType::kRelay;
-    };
-    std::vector<CandidatePair> tail_protected;
-    for (size_t i = 256; i < pairs_.size() && tail_protected.size() < 64; ++i) {
-      if (is_protected_pair(pairs_[i])) {
-        tail_protected.push_back(pairs_[i]);
-      }
-    }
-    if (tail_protected.empty()) {
-      pairs_.resize(256);
-    } else {
-      const size_t head_budget = 256 - tail_protected.size();
-      std::vector<CandidatePair> trimmed;
-      trimmed.reserve(256);
-      for (size_t i = 0; i < 256 && trimmed.size() < head_budget; ++i) {
-        trimmed.push_back(pairs_[i]);
-      }
-      for (auto& tp : tail_protected) {
-        trimmed.push_back(std::move(tp));
-      }
-      std::sort(trimmed.begin(), trimmed.end(),
-                [](const CandidatePair& a, const CandidatePair& b) {
-                  return a.priority > b.priority;
-                });
-      pairs_ = std::move(trimmed);
-    }
-  }
-
-  if (prev_selected_key.has_value()) {
-    for (size_t i = 0; i < pairs_.size(); ++i) {
-      if (pairs_[i].local.address == prev_selected_key->local_ep &&
-          pairs_[i].remote.address == prev_selected_key->remote_ep &&
-          pairs_[i].via_turn_relay == prev_selected_key->via_relay) {
-        selected_pair_idx_ = i;
-        break;
-      }
-    }
-  }
-
-  for (const auto& [tx_id, key, sent_ts] : saved_pings) {
-    for (size_t i = 0; i < pairs_.size(); ++i) {
-      if (pairs_[i].local.address == key.local_ep &&
-          pairs_[i].remote.address == key.remote_ep &&
-          pairs_[i].via_turn_relay == key.via_relay) {
-        pending_pings_[tx_id] = PendingPing{i, sent_ts};
-        break;
-      }
-    }
-  }
-}
-
-void IceTransportChannel::SendConnectivityCheck(size_t pair_index) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  const bool has_sock = (socket_ && socket_->is_open()) ||
-                        (socket_v6_ && socket_v6_->is_open());
-  if (!has_sock || pair_index >= pairs_.size() || remote_params_.pwd.empty()) {
-    return;
-  }
-
-  CandidatePair& pair = pairs_[pair_index];
-  StunMessage req(StunMessageType::kBindingRequest);
-  req.set_username(remote_params_.ufrag + ":" + local_params_.ufrag);
-  req.set_priority(IceCandidate::ComputePriority(IceCandidateType::kPrflx));
-  if (controlling_role_) {
-    req.set_ice_controlling(tie_breaker_);
-    if (remote_params_.ice_lite || pair.state == PairState::kSucceeded) {
-      req.set_use_candidate(true);
-    }
-  } else {
-    req.set_ice_controlled(tie_breaker_);
-  }
-
-  const Timestamp now = clock_->CurrentTime();
-  // 定期清理超时未应答（如不可达内网候选或弱网丢包）的 STUN Binding 事务记录，防止 pending_pings_ 持续增长泄漏。
-  for (auto it = pending_pings_.begin(); it != pending_pings_.end();) {
-    if ((now - it->second.sent_time) > TimeDelta::Seconds(5)) {
-      it = pending_pings_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  while (pending_pings_.size() >= 256) {
-    pending_pings_.erase(pending_pings_.begin());
-  }
-  pending_pings_[req.transaction_id()] = PendingPing{pair_index, now};
-  pair.last_ping_sent = now;
-  ++pair.unacked_pings;
-  if (pair.state == PairState::kWaiting) {
-    pair.state = PairState::kInProgress;
-  }
-
-  auto wire = req.Serialize(remote_params_.pwd, true);
-  if (pair.via_turn_relay) {
-    SendViaTurnRelay(pair.remote.address, wire);
-  } else {
-    SendRawUdp(pair.remote.address, wire);
-  }
-}
-
-void IceTransportChannel::OnPeriodicCheckTick() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  const Timestamp now = clock_->CurrentTime();
-
-  // TURN 分配未完成时的 RTO 指数退避重传与多服务器超时切换，防止不可达 TURN 永久卡住收集结算。
-  if (turn_state_.has_value() && !turn_state_->allocated) {
-    const int shift = std::clamp(turn_state_->alloc_tx_count - 1, 0, 3);
-    const TimeDelta rto = TimeDelta::Millis(250LL << shift);
-    if (turn_state_->alloc_tx_count < 4) {
-      if (turn_state_->last_alloc_tx.IsMinusInfinity() ||
-          (now - turn_state_->last_alloc_tx) >= rto) {
-        turn_state_->last_alloc_tx = now;
-        ++turn_state_->alloc_tx_count;
-        StunMessage alloc(StunMessageType::kAllocateRequest);
-        alloc.set_transaction_id(turn_state_->current_alloc_tx_id);
-        turn_state_->pending_alloc_tx_ids.insert(alloc.transaction_id());
-        alloc.set_requested_transport(17);
-        if (!turn_state_->realm.empty() && !turn_state_->nonce.empty() &&
-            !turn_state_->integrity_key.empty()) {
-          alloc.set_username(turn_state_->spec.username);
-          alloc.set_realm(turn_state_->realm);
-          alloc.set_nonce(turn_state_->nonce);
-          const auto wire = alloc.Serialize(turn_state_->integrity_key, true);
-          SendRawUdp(turn_state_->spec.server_endpoint, wire);
-        } else {
-          const auto wire = alloc.Serialize("", true);
-          SendRawUdp(turn_state_->spec.server_endpoint, wire);
-        }
-      }
-    } else if (turn_state_->last_alloc_tx.IsFinite() &&
-               (now - turn_state_->last_alloc_tx) >= rto) {
-      RTC_LOG(kWarning) << "TURN Allocate timed out, failing over if available";
-      if (active_turn_server_idx_.has_value() &&
-          *active_turn_server_idx_ < resolved_servers_.size()) {
-        resolved_servers_[*active_turn_server_idx_].turn_failed = true;
-      }
-      turn_state_.reset();
-      active_turn_server_idx_.reset();
-      TryStartNextTurnAllocation();
-      NotifyServerGatheringProgress();
-    }
-  }
-
-  // TURN 分配保活刷新（在有效期过半时自动发送 RefreshRequest）及对端权限（240s）/ 通道（480s）续期。
-  if (turn_state_.has_value() && turn_state_->allocated &&
-      !turn_state_->integrity_key.empty()) {
-    if (turn_state_->lifetime_sec > 0 &&
-        (turn_state_->last_refresh_sent.IsMinusInfinity() ||
-         (now - turn_state_->last_refresh_sent) >=
-             TimeDelta::Seconds(
-                 std::max<int64_t>(30, turn_state_->lifetime_sec / 2)))) {
-      turn_state_->last_refresh_sent = now;
-      StunMessage refresh(StunMessageType::kRefreshRequest);
-      refresh.set_username(turn_state_->spec.username);
-      refresh.set_realm(turn_state_->realm);
-      refresh.set_nonce(turn_state_->nonce);
-      refresh.set_lifetime(turn_state_->lifetime_sec);
-      if (turn_state_->pending_refresh_tx_ids.size() >= 16) {
-        turn_state_->pending_refresh_tx_ids.erase(
-            turn_state_->pending_refresh_tx_ids.begin());
-      }
-      turn_state_->pending_refresh_tx_ids.insert(refresh.transaction_id());
-      const auto rwire = refresh.Serialize(turn_state_->integrity_key, true);
-      SendRawUdp(turn_state_->spec.server_endpoint, rwire);
-    }
-
-    constexpr TimeDelta kPermissionRefreshInterval = TimeDelta::Seconds(240);
-    constexpr TimeDelta kChannelBindRefreshInterval = TimeDelta::Seconds(480);
-    std::vector<boost::asio::ip::udp::endpoint> peers_to_refresh;
-    for (const auto& [peer_ep, ch] : turn_state_->peer_to_channel) {
-      const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep);
-      const bool need_perm =
-          (perm_it == turn_state_->permission_refreshed_at.end() ||
-           !perm_it->second.IsFinite() ||
-           (now - perm_it->second) >= kPermissionRefreshInterval);
-      const auto cb_it = turn_state_->channel_bound_at.find(ch);
-      const bool need_cb =
-          (turn_state_->confirmed_channels.count(ch) == 0 ||
-           cb_it == turn_state_->channel_bound_at.end() ||
-           !cb_it->second.IsFinite() ||
-           (now - cb_it->second) >= kChannelBindRefreshInterval);
-      if (need_perm || need_cb) {
-        peers_to_refresh.push_back(peer_ep);
-      }
-    }
-    for (const auto& peer_ep : peers_to_refresh) {
-      EnsureTurnPeerBound(peer_ep);
-    }
-  }
-
-  // 对尚未收到反射响应的 STUN 服务器按 RFC 5389 RTO 指数退避执行最多 4 次超时重传探测。
-  for (size_t i = 0; i < resolved_servers_.size(); ++i) {
-    auto& entry = resolved_servers_[i];
-    if (!entry.spec.is_turn && !entry.srflx_gathered && !entry.stun_exhausted &&
-        !entry.resolved_endpoints.empty()) {
-      const int shift = std::clamp(entry.stun_tx_count - 1, 0, 3);
-      const TimeDelta rto = TimeDelta::Millis(250LL << shift);
-      if (entry.stun_tx_count < 4) {
-        if (entry.last_stun_tx.IsMinusInfinity() ||
-            (now - entry.last_stun_tx) >= rto) {
-          SendStunProbeToServer(i, now);
-        }
-      } else if (entry.last_stun_tx.IsFinite() &&
-                 (now - entry.last_stun_tx) >= rto) {
-        entry.stun_exhausted = true;
-        NotifyServerGatheringProgress();
-      }
-    }
-  }
-
-  if (selected_pair_idx_.has_value() && *selected_pair_idx_ < pairs_.size()) {
-    auto& sel = pairs_[*selected_pair_idx_];
-    if (sel.last_ping_sent.IsMinusInfinity() ||
-        (now - sel.last_ping_sent) >= TimeDelta::Millis(500)) {
-      SendConnectivityCheck(*selected_pair_idx_);
-    }
-    if (sel.last_response_received.IsFinite() &&
-        (now - sel.last_response_received) > TimeDelta::Seconds(5)) {
-      RTC_LOG(kWarning) << "ICE nominated pair timed out after 5s silence";
-      sel.nominated = false;
-      sel.state = PairState::kInProgress;
-      SetState(IceTransportState::kDisconnected);
-      selected_pair_idx_.reset();
-    }
-  } else if (!pairs_.empty() && !remote_params_.pwd.empty()) {
-    const IceTransportState cur_st = state_.load(std::memory_order_relaxed);
-    if (cur_st == IceTransportState::kNew) {
-      SetState(IceTransportState::kChecking);
-    }
-
-    constexpr int kMaxUnackedChecksPerPair = 16;
-    bool sent_check = false;
-    bool any_non_failed = false;
-    const size_t n = pairs_.size();
-    for (size_t step = 0; step < n; ++step) {
-      const size_t idx = (next_check_pair_cursor_ + step) % n;
-      auto& p = pairs_[idx];
-      if (p.state == PairState::kFailed) {
-        continue;
-      }
-      if (p.unacked_pings >= kMaxUnackedChecksPerPair &&
-          p.last_ping_sent.IsFinite() &&
-          (now - p.last_ping_sent) >= TimeDelta::Millis(500)) {
-        p.state = PairState::kFailed;
-        continue;
-      }
-      any_non_failed = true;
-      if (!sent_check && p.unacked_pings < kMaxUnackedChecksPerPair &&
-          (p.last_ping_sent.IsMinusInfinity() ||
-           (now - p.last_ping_sent) >= TimeDelta::Millis(200))) {
-        SendConnectivityCheck(idx);
-        next_check_pair_cursor_ = (idx + 1) % n;
-        sent_check = true;
-      }
-    }
-
-    bool servers_settled = false;
-    {
-      std::lock_guard<std::mutex> lock(gather_cv_mu_);
-      servers_settled = all_servers_settled_;
-    }
-    const IceTransportState latest_st = state_.load(std::memory_order_relaxed);
-    if (!any_non_failed && servers_settled &&
-        (latest_st == IceTransportState::kChecking ||
-         latest_st == IceTransportState::kDisconnected)) {
-      RTC_LOG(kWarning) << "All " << pairs_.size()
-                        << " ICE candidate pairs exhausted connectivity checks";
-      SetState(IceTransportState::kFailed);
-    }
-  }
-
-  network_queue_->PostDelayedTask(
-      SafeTask(safety_.flag(), [this]() { OnPeriodicCheckTick(); }),
-      TimeDelta::Millis(50));
-}
-
-void IceTransportChannel::DoAsyncReceive() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!socket_ || !socket_->is_open()) {
-    return;
-  }
-
-  socket_->async_receive_from(
-      boost::asio::buffer(rx_buf_), sender_ep_,
-      SafeTask(safety_.flag(),
-               [this](const boost::system::error_code& ec,
-                      std::size_t bytes_recvd) {
-                 RTC_DCHECK_RUN_ON(&net_checker_);
-                 if (!ec && bytes_recvd > 0) {
-                   HandleUdpDatagram(
-                       MakeArrayView(rx_buf_.data(), bytes_recvd), sender_ep_);
-                 }
-                 if (socket_ && socket_->is_open()) {
-                   DoAsyncReceive();
-                 }
-               }));
-}
-
-void IceTransportChannel::DoAsyncReceiveV6() {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!socket_v6_ || !socket_v6_->is_open()) {
-    return;
-  }
-
-  socket_v6_->async_receive_from(
-      boost::asio::buffer(rx_buf_v6_), sender_ep_v6_,
-      SafeTask(safety_.flag(),
-               [this](const boost::system::error_code& ec,
-                      std::size_t bytes_recvd) {
-                 RTC_DCHECK_RUN_ON(&net_checker_);
-                 if (!ec && bytes_recvd > 0) {
-                   HandleUdpDatagram(
-                       MakeArrayView(rx_buf_v6_.data(), bytes_recvd),
-                       sender_ep_v6_);
-                 }
-                 if (socket_v6_ && socket_v6_->is_open()) {
-                   DoAsyncReceiveV6();
-                 }
-               }));
-}
-
-void IceTransportChannel::HandleUdpDatagram(
-    ArrayView<const uint8_t> datagram,
-    const boost::asio::ip::udp::endpoint& from,
-    bool via_turn_relay) {
-  if (!via_turn_relay && turn_state_.has_value() &&
-      from == turn_state_->spec.server_endpoint &&
-      TurnChannelDataCodec::IsChannelData(datagram)) {
-    if (!turn_state_->allocated) {
-      return;
-    }
-    uint16_t ch = 0;
-    ArrayView<const uint8_t> inner;
-    if (TurnChannelDataCodec::Unwrap(datagram, &ch, &inner) &&
-        turn_state_->confirmed_channels.count(ch) > 0) {
-      const auto pit = turn_state_->channel_to_peer.find(ch);
-      if (pit != turn_state_->channel_to_peer.end()) {
-        HandleUdpDatagram(inner, pit->second, /*via_turn_relay=*/true);
-      }
-    }
-    return;
-  }
-
-  if (StunMessage::IsStunPacket(datagram)) {
-    HandleIncomingStun(datagram, from, via_turn_relay);
-    return;
-  }
-
-  if (!IsAuthorizedRemoteDataSource(from, via_turn_relay)) {
-    return;
-  }
-
-  const double drop_p = rx_drop_prob_.load(std::memory_order_relaxed);
-  if (drop_p > 0.0) {
-    thread_local uint32_t lcg = 0x13579BDFu;
-    lcg = lcg * 1664525u + 1013904223u;
-    const double sample =
-        static_cast<double>(lcg & 0x00FFFFFFu) / static_cast<double>(0x01000000u);
-    if (sample < drop_p) {
-      return;
-    }
-  }
-
-  if (auto* obs = observer_.load(std::memory_order_acquire)) {
-    obs->OnIcePacketReceived(datagram, clock_->CurrentTime());
-  }
-}
-
-void IceTransportChannel::HandleIncomingStun(
-    ArrayView<const uint8_t> datagram,
-    const boost::asio::ip::udp::endpoint& from,
-    bool via_turn_relay) {
-  const Timestamp now = clock_->CurrentTime();
-
-  if (!via_turn_relay && turn_state_.has_value() &&
-      from == turn_state_->spec.server_endpoint) {
-    auto turn_msg = StunMessage::Parse(datagram, "");
-    if (!turn_msg.has_value()) {
-      return;
-    }
-
-    if (turn_msg->type() == StunMessageType::kDataIndication) {
-      if (turn_state_->allocated && turn_msg->xor_peer_address().has_value() &&
-          turn_msg->data().has_value()) {
-        const auto& peer_ep = *turn_msg->xor_peer_address();
-        // RFC 8656 第 9 节：TURN 权限按对端 IP 地址授权（不绑定端口），兼容对称型 NAT 对端反射端口变化后的 DataIndication。
-        bool ip_permitted = (turn_state_->peer_to_channel.count(peer_ep) > 0);
-        if (!ip_permitted) {
-          for (const auto& [perm_ep, ts] : turn_state_->permission_refreshed_at) {
-            (void)ts;
-            if (perm_ep.address() == peer_ep.address()) {
-              ip_permitted = true;
-              break;
-            }
-          }
-        }
-        if (ip_permitted) {
-          HandleUdpDatagram(*turn_msg->data(), peer_ep,
-                            /*via_turn_relay=*/true);
-        }
-      }
-      return;
-    }
-
-    auto has_matching_turn_tx = [&](StunMessageType mtype,
-                                    const StunTransactionId& tx_id) -> bool {
-      switch (mtype) {
-        case StunMessageType::kAllocateResponse:
-        case StunMessageType::kAllocateErrorResponse:
-          return turn_state_->pending_alloc_tx_ids.count(tx_id) > 0;
-        case StunMessageType::kRefreshResponse:
-        case StunMessageType::kRefreshErrorResponse:
-          return turn_state_->pending_refresh_tx_ids.count(tx_id) > 0;
-        case StunMessageType::kCreatePermissionResponse:
-        case StunMessageType::kCreatePermissionErrorResponse:
-          return turn_state_->pending_permissions.count(tx_id) > 0;
-        case StunMessageType::kChannelBindResponse:
-        case StunMessageType::kChannelBindErrorResponse:
-          return turn_state_->pending_channel_binds.count(tx_id) > 0;
-        default:
-          return false;
-      }
-    };
-
-    if ((turn_msg->type() == StunMessageType::kAllocateErrorResponse ||
-         turn_msg->type() == StunMessageType::kRefreshErrorResponse ||
-         turn_msg->type() == StunMessageType::kCreatePermissionErrorResponse ||
-         turn_msg->type() == StunMessageType::kChannelBindErrorResponse) &&
-        (turn_msg->error_code().value_or(0) == 401 ||
-         turn_msg->error_code().value_or(0) == 438) &&
-        turn_msg->realm().has_value() && turn_msg->nonce().has_value()) {
-      if (!has_matching_turn_tx(turn_msg->type(), turn_msg->transaction_id())) {
-        return;
-      }
-      const int err_code = turn_msg->error_code().value_or(0);
-      if (!turn_state_->allocated) {
-        if (turn_state_->spec.username.empty() ||
-            turn_state_->spec.password.empty() ||
-            (err_code == 401 && turn_state_->auth_challenged)) {
-          RTC_LOG(kWarning)
-              << "TURN authentication rejected (code=" << err_code
-              << "), failing over if available";
-          if (active_turn_server_idx_.has_value() &&
-              *active_turn_server_idx_ < resolved_servers_.size()) {
-            resolved_servers_[*active_turn_server_idx_].turn_failed = true;
-          }
-          turn_state_.reset();
-          active_turn_server_idx_.reset();
-          TryStartNextTurnAllocation();
-          NotifyServerGatheringProgress();
-          return;
-        }
-        turn_state_->auth_challenged = true;
-        turn_state_->realm = *turn_msg->realm();
-        turn_state_->nonce = *turn_msg->nonce();
-        turn_state_->integrity_key = StunMessage::ComputeLongTermKey(
-            turn_state_->spec.username, turn_state_->realm,
-            turn_state_->spec.password);
-        turn_state_->pending_alloc_tx_ids.clear();
-
-        StunMessage auth_alloc(StunMessageType::kAllocateRequest);
-        auth_alloc.set_requested_transport(17);
-        auth_alloc.set_username(turn_state_->spec.username);
-        auth_alloc.set_realm(turn_state_->realm);
-        auth_alloc.set_nonce(turn_state_->nonce);
-        turn_state_->alloc_tx_count = 1;
-        turn_state_->current_alloc_tx_id = auth_alloc.transaction_id();
-        turn_state_->pending_alloc_tx_ids.insert(auth_alloc.transaction_id());
-        turn_state_->last_alloc_tx = now;
-        auto wire = auth_alloc.Serialize(turn_state_->integrity_key, true);
-        SendRawUdp(from, wire);
-      } else if (err_code == 438) {
-        // 已分配状态下遇到 438 Stale Nonce，立即使用新 Nonce 重发保活刷新与通道权限绑定。
-        turn_state_->nonce = *turn_msg->nonce();
-        if (!turn_state_->realm.empty()) {
-          turn_state_->integrity_key = StunMessage::ComputeLongTermKey(
-              turn_state_->spec.username, turn_state_->realm,
-              turn_state_->spec.password);
-        }
-        if (turn_msg->type() == StunMessageType::kRefreshErrorResponse) {
-          turn_state_->pending_refresh_tx_ids.erase(turn_msg->transaction_id());
-          turn_state_->last_refresh_sent = now;
-          StunMessage refresh(StunMessageType::kRefreshRequest);
-          refresh.set_username(turn_state_->spec.username);
-          refresh.set_realm(turn_state_->realm);
-          refresh.set_nonce(turn_state_->nonce);
-          refresh.set_lifetime(turn_state_->lifetime_sec);
-          turn_state_->pending_refresh_tx_ids.insert(refresh.transaction_id());
-          SendRawUdp(from, refresh.Serialize(turn_state_->integrity_key, true));
-        }
-        turn_state_->confirmed_channels.clear();
-        turn_state_->pending_channel_binds.clear();
-        turn_state_->pending_permissions.clear();
-        turn_state_->permission_refreshed_at.clear();
-        turn_state_->channel_bound_at.clear();
-        turn_state_->last_perm_req_sent.clear();
-        turn_state_->last_channel_bind_sent.clear();
-        for (const auto& rc : remote_candidates_) {
-          EnsureTurnPeerBound(rc.address);
-        }
-      }
-      return;
-    }
-    if (turn_msg->type() == StunMessageType::kAllocateErrorResponse) {
-      if (turn_state_->allocated ||
-          !has_matching_turn_tx(turn_msg->type(), turn_msg->transaction_id())) {
-        return;
-      }
-      RTC_LOG(kWarning) << "TURN Allocate failed with error="
-                        << turn_msg->error_code().value_or(-1)
-                        << ", trying fallback server if available";
-      if (active_turn_server_idx_.has_value() &&
-          *active_turn_server_idx_ < resolved_servers_.size()) {
-        resolved_servers_[*active_turn_server_idx_].turn_failed = true;
-      }
-      turn_state_.reset();
-      active_turn_server_idx_.reset();
-      TryStartNextTurnAllocation();
-      NotifyServerGatheringProgress();
-      return;
-    }
-
-    // 所有成功响应（Allocate / Refresh / CreatePermission / ChannelBind）必须通过长期凭证完整性校验！
-    if (turn_state_->integrity_key.empty() ||
-        !has_matching_turn_tx(turn_msg->type(), turn_msg->transaction_id())) {
-      return;
-    }
-    turn_msg = StunMessage::Parse(datagram, turn_state_->integrity_key);
-    if (!turn_msg.has_value() || !turn_msg->has_message_integrity()) {
-      return;
-    }
-
-    if (turn_msg->type() == StunMessageType::kAllocateResponse) {
-      if (turn_state_->allocated ||
-          !turn_msg->xor_relayed_address().has_value()) {
-        return;
-      }
-      turn_state_->pending_alloc_tx_ids.clear();
-      turn_state_->allocated = true;
-      turn_state_->relayed_ep = *turn_msg->xor_relayed_address();
-      turn_state_->lifetime_sec = turn_msg->lifetime().value_or(600);
-      turn_state_->last_refresh_sent = now;
-      RTC_LOG(kInfo) << "TURN relay allocated at "
-                     << turn_state_->relayed_ep.address().to_string() << ":"
-                     << turn_state_->relayed_ep.port();
-
-      if (turn_msg->xor_mapped_address().has_value()) {
-        const auto mapped_ep = *turn_msg->xor_mapped_address();
-        const bool srflx_exists = std::any_of(
-            local_candidates_.begin(), local_candidates_.end(),
-            [&mapped_ep](const IceCandidate& c) {
-              return c.type == IceCandidateType::kSrflx &&
-                     c.address == mapped_ep;
-            });
-        if (!srflx_exists) {
-          const auto base_ep =
-              DefaultLocalBaseEndpoint(mapped_ep.address().is_v6());
-          IceCandidate srflx;
-          srflx.type = IceCandidateType::kSrflx;
-          srflx.priority =
-              IceCandidate::ComputePriority(IceCandidateType::kSrflx);
-          srflx.address = mapped_ep;
-          srflx.related_address = base_ep;
-          srflx.foundation = IceCandidate::ComputeFoundation(
-              IceCandidateType::kSrflx, base_ep.address(),
-              turn_state_->spec.server_endpoint);
-          local_candidates_.push_back(srflx);
-          if (auto* obs = observer_.load(std::memory_order_acquire)) {
-            obs->OnLocalCandidateGathered(srflx);
-          }
-        }
-      }
-
-      IceCandidate relay_cand;
-      relay_cand.type = IceCandidateType::kRelay;
-      relay_cand.priority =
-          IceCandidate::ComputePriority(IceCandidateType::kRelay);
-      relay_cand.address = turn_state_->relayed_ep;
-      if (turn_msg->xor_mapped_address().has_value() &&
-          turn_msg->xor_mapped_address()->address().is_v6() ==
-              turn_state_->relayed_ep.address().is_v6()) {
-        relay_cand.related_address = *turn_msg->xor_mapped_address();
-      } else {
-        relay_cand.related_address = boost::asio::ip::udp::endpoint(
-            turn_state_->relayed_ep.address().is_v6()
-                ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
-                : boost::asio::ip::address(boost::asio::ip::address_v4::any()),
-            0);
-      }
-      relay_cand.foundation = IceCandidate::ComputeFoundation(
-          IceCandidateType::kRelay, relay_cand.related_address.address(),
-          turn_state_->spec.server_endpoint);
-      local_candidates_.push_back(relay_cand);
-      if (auto* obs = observer_.load(std::memory_order_acquire)) {
-        obs->OnLocalCandidateGathered(relay_cand);
-      }
-      RebuildCandidatePairs();
-      NotifyServerGatheringProgress();
-
-      for (const auto& rc : remote_candidates_) {
-        EnsureTurnPeerBound(rc.address);
-      }
-      return;
-    }
-    if (turn_msg->type() == StunMessageType::kChannelBindResponse) {
-      const auto bit =
-          turn_state_->pending_channel_binds.find(turn_msg->transaction_id());
-      if (bit != turn_state_->pending_channel_binds.end()) {
-        const uint16_t ch = bit->second;
-        turn_state_->confirmed_channels.insert(ch);
-        turn_state_->channel_bound_at[ch] = now;
-        const auto pit = turn_state_->channel_to_peer.find(ch);
-        if (pit != turn_state_->channel_to_peer.end() &&
-            turn_state_->permission_refreshed_at.find(pit->second) ==
-                turn_state_->permission_refreshed_at.end()) {
-          turn_state_->permission_refreshed_at[pit->second] = now;
-        }
-        turn_state_->pending_channel_binds.erase(bit);
-      }
-      RTC_LOG(kInfo) << "TURN 4-byte ChannelData active ("
-                     << turn_state_->confirmed_channels.size() << " peer(s))";
-      return;
-    }
-    if (turn_msg->type() == StunMessageType::kCreatePermissionResponse) {
-      const auto pit =
-          turn_state_->pending_permissions.find(turn_msg->transaction_id());
-      if (pit != turn_state_->pending_permissions.end()) {
-        for (const auto& ep : pit->second) {
-          turn_state_->permission_refreshed_at[ep] = now;
-        }
-        turn_state_->pending_permissions.erase(pit);
-      }
-      return;
-    }
-    if (turn_msg->type() == StunMessageType::kRefreshResponse) {
-      turn_state_->pending_refresh_tx_ids.erase(turn_msg->transaction_id());
-      if (turn_msg->lifetime().has_value()) {
-        turn_state_->lifetime_sec = *turn_msg->lifetime();
-        if (*turn_msg->lifetime() == 0) {
-          turn_state_->allocated = false;
-        }
-      }
-      return;
-    }
-    return;
-  }
-
-  const uint16_t raw_type = ReadBigEndian16(datagram.data());
-  if (raw_type == static_cast<uint16_t>(StunMessageType::kBindingRequest)) {
-    if (local_params_.pwd.empty()) {
-      return;
-    }
-    auto req = StunMessage::Parse(datagram, local_params_.pwd);
-    if (!req.has_value() || !req->has_message_integrity()) {
-      return;
-    }
-    if (!local_params_.ufrag.empty()) {
-      const std::string expected_prefix = local_params_.ufrag + ":";
-      if (!req->username().has_value() ||
-          req->username()->rfind(expected_prefix, 0) != 0 ||
-          req->username()->size() <= expected_prefix.size()) {
-        return;
-      }
-    }
-
-    // RFC 8445 §7.3.1.1：检测并解决双端角色冲突（发送 487 Role Conflict 或按 tie_breaker_ 翻转角色）。
-    if (controlling_role_ && req->ice_controlling().has_value()) {
-      if (tie_breaker_ >= *req->ice_controlling()) {
-        StunMessage err_resp(StunMessageType::kBindingErrorResponse);
-        err_resp.set_transaction_id(req->transaction_id());
-        err_resp.set_error_code(487, "Role Conflict");
-        auto err_wire = err_resp.Serialize(local_params_.pwd, true);
-        if (via_turn_relay) {
-          SendViaTurnRelay(from, err_wire);
-        } else {
-          SendRawUdp(from, err_wire);
-        }
-        return;
-      }
-      controlling_role_ = false;
-      RTC_LOG(kWarning) << "ICE role conflict resolved via tie-breaker: "
-                           "switched CONTROLLING -> CONTROLLED";
-      RebuildCandidatePairs();
-    } else if (!controlling_role_ && req->ice_controlled().has_value()) {
-      if (tie_breaker_ < *req->ice_controlled()) {
-        StunMessage err_resp(StunMessageType::kBindingErrorResponse);
-        err_resp.set_transaction_id(req->transaction_id());
-        err_resp.set_error_code(487, "Role Conflict");
-        auto err_wire = err_resp.Serialize(local_params_.pwd, true);
-        if (via_turn_relay) {
-          SendViaTurnRelay(from, err_wire);
-        } else {
-          SendRawUdp(from, err_wire);
-        }
-        return;
-      }
-      controlling_role_ = true;
-      RTC_LOG(kWarning) << "ICE role conflict resolved via tie-breaker: "
-                           "switched CONTROLLED -> CONTROLLING";
-      RebuildCandidatePairs();
-    }
-
-    StunMessage resp(StunMessageType::kBindingResponse);
-    resp.set_transaction_id(req->transaction_id());
-    resp.set_xor_mapped_address(from);
-    auto wire = resp.Serialize(local_params_.pwd, true);
-    if (via_turn_relay) {
-      SendViaTurnRelay(from, wire);
-    } else {
-      SendRawUdp(from, wire);
-    }
-
-    size_t matched_idx = pairs_.size();
-    for (size_t i = 0; i < pairs_.size(); ++i) {
-      if (pairs_[i].remote.address == from &&
-          pairs_[i].via_turn_relay == via_turn_relay) {
-        matched_idx = i;
-        break;
-      }
-    }
-    if (matched_idx == pairs_.size() && !local_candidates_.empty() &&
-        pairs_.size() < 256) {
-      IceCandidate prflx;
-      prflx.type = IceCandidateType::kPrflx;
-      prflx.priority = req->priority().value_or(
-          IceCandidate::ComputePriority(IceCandidateType::kPrflx));
-      prflx.address = from;
-      prflx.related_address = boost::asio::ip::udp::endpoint(
-          from.address().is_v6()
-              ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
-              : boost::asio::ip::address(boost::asio::ip::address_v4::any()),
-          0);
-      prflx.foundation = IceCandidate::ComputeFoundation(
-          IceCandidateType::kPrflx, from.address());
-      IceCandidate chosen_local = local_candidates_.front();
-      for (const auto& lc : local_candidates_) {
-        if (lc.address.address().is_v4() == from.address().is_v4() &&
-            lc.type == IceCandidateType::kHost) {
-          chosen_local = lc;
-          break;
-        }
-      }
-      CandidatePair p;
-      if (via_turn_relay && turn_state_.has_value()) {
-        IceCandidate rc_local;
-        rc_local.type = IceCandidateType::kRelay;
-        rc_local.priority =
-            IceCandidate::ComputePriority(IceCandidateType::kRelay);
-        rc_local.address = turn_state_->relayed_ep;
-        rc_local.foundation = IceCandidate::ComputeFoundation(
-            IceCandidateType::kRelay, turn_state_->relayed_ep.address(),
-            turn_state_->spec.server_endpoint);
-        p.local = rc_local;
-      } else {
-        p.local = chosen_local;
-      }
-      p.remote = prflx;
-      const uint32_t ctrl_p =
-          controlling_role_ ? p.local.priority : p.remote.priority;
-      const uint32_t ctle_p =
-          controlling_role_ ? p.remote.priority : p.local.priority;
-      p.priority = ComputeCandidatePairPriority(ctrl_p, ctle_p);
-      p.via_turn_relay = via_turn_relay;
-      p.state = PairState::kSucceeded;
-      p.last_response_received = now;
-      pairs_.push_back(p);
-      matched_idx = pairs_.size() - 1;
-    }
-    if (matched_idx < pairs_.size()) {
-      pairs_[matched_idx].state = PairState::kSucceeded;
-      pairs_[matched_idx].last_response_received = now;
-      const bool honor_use_candidate = !controlling_role_ && req->use_candidate();
-      if (honor_use_candidate) {
-        pairs_[matched_idx].nominated = true;
-        selected_pair_idx_ = matched_idx;
-        SetState(IceTransportState::kConnected);
-      } else if (!selected_pair_idx_.has_value()) {
-        selected_pair_idx_ = matched_idx;
-        SetState(IceTransportState::kConnected);
-        if (controlling_role_) {
-          SendConnectivityCheck(matched_idx);
-        }
-      }
-    }
-    return;
-  }
-
-  if (raw_type ==
-      static_cast<uint16_t>(StunMessageType::kBindingErrorResponse)) {
-    if (remote_params_.pwd.empty()) {
-      return;
-    }
-    auto err_resp = StunMessage::Parse(datagram, remote_params_.pwd);
-    if (err_resp.has_value() && err_resp->error_code().value_or(0) == 487 &&
-        pending_pings_.erase(err_resp->transaction_id()) > 0) {
-      controlling_role_ = !controlling_role_;
-      RTC_LOG(kWarning) << "ICE 487 Role Conflict resolved: switched to "
-                        << (controlling_role_ ? "CONTROLLING" : "CONTROLLED");
-      RebuildCandidatePairs();
-    }
-    return;
-  }
-
-  if (raw_type == static_cast<uint16_t>(StunMessageType::kBindingResponse)) {
-    for (auto& entry : resolved_servers_) {
-      if (!entry.spec.is_turn && !entry.spec.use_tls &&
-          std::find(entry.resolved_endpoints.begin(),
-                    entry.resolved_endpoints.end(),
-                    from) != entry.resolved_endpoints.end()) {
-        auto srflx_resp = StunMessage::Parse(datagram, "");
-        if (srflx_resp.has_value() &&
-            entry.pending_stun_tx_ids.erase(srflx_resp->transaction_id()) > 0 &&
-            srflx_resp->xor_mapped_address().has_value()) {
-          entry.srflx_gathered = true;
-          const auto mapped_ep = *srflx_resp->xor_mapped_address();
-          const bool already_present = std::any_of(
-              local_candidates_.begin(), local_candidates_.end(),
-              [&mapped_ep](const IceCandidate& c) {
-                return c.type == IceCandidateType::kSrflx &&
-                       c.address == mapped_ep;
-              });
-          if (!already_present) {
-            const auto base_ep =
-                DefaultLocalBaseEndpoint(mapped_ep.address().is_v6());
-            IceCandidate srflx;
-            srflx.type = IceCandidateType::kSrflx;
-            srflx.priority =
-                IceCandidate::ComputePriority(IceCandidateType::kSrflx);
-            srflx.address = mapped_ep;
-            srflx.related_address = base_ep;
-            srflx.foundation = IceCandidate::ComputeFoundation(
-                IceCandidateType::kSrflx, base_ep.address(), from);
-            local_candidates_.push_back(srflx);
-            RTC_LOG(kInfo) << "STUN server-reflexive candidate gathered: "
-                           << srflx.address.address().to_string() << ":"
-                           << srflx.address.port();
-            if (auto* obs = observer_.load(std::memory_order_acquire)) {
-              obs->OnLocalCandidateGathered(srflx);
-            }
-            RebuildCandidatePairs();
-          }
-          NotifyServerGatheringProgress();
-        }
-        return;
-      }
-    }
-
-    if (remote_params_.pwd.empty()) {
-      return;
-    }
-    auto resp = StunMessage::Parse(datagram, remote_params_.pwd);
-    if (!resp.has_value() || !resp->has_message_integrity()) {
-      return;
-    }
-
-    const auto it = pending_pings_.find(resp->transaction_id());
-    if (it == pending_pings_.end()) {
-      return;
-    }
-    const size_t idx = it->second.pair_index;
-    // RFC 8445 第 7.2.5.2.1 节：校验 BindingResponse 的五元组源地址必须与对应探测请求的目标对端地址及中继标记一致。
-    if (idx >= pairs_.size() || pairs_[idx].via_turn_relay != via_turn_relay ||
-        pairs_[idx].remote.address != from) {
-      return;
-    }
-    const TimeDelta sample_rtt =
-        std::max(TimeDelta::Millis(1), now - it->second.sent_time);
-    pending_pings_.erase(it);
-
-    const int64_t prev_rtt_us = smoothed_rtt_us_.load(std::memory_order_relaxed);
-    const int64_t next_rtt_us =
-        static_cast<int64_t>(0.8 * prev_rtt_us + 0.2 * sample_rtt.us());
-    smoothed_rtt_us_.store(next_rtt_us, std::memory_order_release);
-
-    if (idx < pairs_.size()) {
-      auto& pair = pairs_[idx];
-      pair.state = PairState::kSucceeded;
-      pair.unacked_pings = 0;
-      pair.last_response_received = now;
-      if (!selected_pair_idx_.has_value() ||
-          !pairs_[*selected_pair_idx_].nominated ||
-          pair.priority > pairs_[*selected_pair_idx_].priority) {
-        if (controlling_role_) {
-          pair.nominated = true;
-        }
-        selected_pair_idx_ = idx;
-        RTC_LOG(kInfo) << "ICE candidate pair nominated: "
-                       << pair.local.address.address().to_string() << ":"
-                       << pair.local.address.port() << " <-> "
-                       << pair.remote.address.address().to_string() << ":"
-                       << pair.remote.address.port()
-                       << " (rtt_ms=" << (next_rtt_us / 1000) << ")";
-        SetState(IceTransportState::kConnected);
-        if (controlling_role_) {
-          // 立即发送携带 USE-CANDIDATE 的提名检查报文，实现毫秒级 P2P 路径锁定。
-          SendConnectivityCheck(idx);
-        }
-      }
-    }
-  }
-}
-
 IceParameters IceTransportChannel::local_parameters() const {
-  return network_queue_->Invoke([this]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    return local_params_;
-  });
+  return impl_->net_q->Invoke([p = impl_.get()]() { return p->local_params; });
 }
-
 std::vector<IceCandidate> IceTransportChannel::LocalCandidatesSnapshot() const {
-  return network_queue_->Invoke([this]() {
-    RTC_DCHECK_RUN_ON(&net_checker_);
-    return local_candidates_;
+  return impl_->net_q->Invoke([p = impl_.get()]() { return p->local_cands; });
+}
+void IceTransportChannel::SetIceControlling(bool c) {
+  impl_->Post(
+      [p = impl_.get(), c] { c != std::exchange(p->controlling, c) ? p->RebuildPairs() : void(); });
+}
+void IceTransportChannel::SetLocalIceParameters(const IceParameters& params) {
+  impl_->Post([p = impl_.get(), params]() { p->local_params = params; });
+}
+void IceTransportChannel::SetRemoteIceParameters(const IceParameters& params) {
+  impl_->Post([p = impl_.get(), params]() { p->remote_params = params, p->RebuildPairs(); });
+}
+void IceTransportChannel::ConfigureServers(const std::vector<TurnServerSpec>& s) {
+  impl_->Post([p = impl_.get(), s]() { p->servers = s; });
+}
+bool IceTransportChannel::StartGatheringAndBind(uint16_t port) {
+  return impl_->net_q->Invoke([p = impl_.get(), port]() { return p->BindAndGather(port); });
+}
+bool IceTransportChannel::WaitForServerReflexiveGathering(TimeDelta max_wait) {
+  auto* p = impl_.get();
+  std::unique_lock<std::mutex> lk(p->gather_mu);
+  return (p->all_settled.load(kMemRlx) || max_wait <= TimeDelta::Zero())
+      ? p->all_settled.load(kMemRlx) : p->gather_cv.wait_for(lk,
+      std::chrono::microseconds(max_wait.us()), [p] { return p->all_settled.load(kMemRlx); });
+}
+void IceTransportChannel::AddRemoteCandidate(const IceCandidate& r) {
+  impl_->Post([p = impl_.get(), r] { p->AddRemoteOnNet(r); });
+}
+void IceTransportChannel::AddRemoteCandidateOrHostname(std::string_view candidate_sdp) {
+  if (candidate_sdp.empty())
+    return;
+  if (auto parsed = IceCandidate::FromSdpAttribute(candidate_sdp))
+    return AddRemoteCandidate(*parsed);
+  IceCandidate tmpl;
+  std::string_view host_sv, rest;
+  uint16_t port = 0;
+  if (!ParseCandHdr(candidate_sdp, &tmpl, &host_sv, &port, &rest) || host_sv.size() <= 6
+      || !EqualsIgnoreCase(host_sv.substr(host_sv.size() - 6), ".local"))
+    return;
+  impl_->Post([p = impl_.get(), tmpl, h = std::string(host_sv), port] {
+    if (!p->resolver)
+      return;
+    p->resolver->async_resolve(h, Ts(port), SafeTask(p->safety.flag(),
+        [p, tmpl, port](const ErrCode& ec, udp::resolver::results_type res) {
+          if (ec)
+            return;
+          for (const auto& r : res) {
+            const auto a = r.endpoint().address();
+            if ((p->pipes[0].open() && a.is_v4()) || (p->pipes[1].open() && a.is_v6()
+                && !a.to_v6().is_link_local()))
+              p->AddRemoteOnNet({tmpl.foundation, tmpl.protocol, tmpl.component, tmpl.priority,
+                  Ep(a, port), tmpl.related_address, tmpl.type});
+          }
+        }));
   });
 }
-
-int IceTransportChannel::SendPacket(ArrayView<const uint8_t> packet) {
-  RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!selected_pair_idx_.has_value()) {
-    return -1;
-  }
-  const CandidatePair& sel = pairs_[*selected_pair_idx_];
-  if (sel.via_turn_relay) {
-    return SendViaTurnRelay(sel.remote.address, packet);
-  }
-  return SendRawUdp(sel.remote.address, packet);
+void IceTransportChannel::RestartIce(const IceParameters& new_local_params) {
+  impl_->Post([p = impl_.get(), new_local_params] {
+    p->local_params = new_local_params, p->remote_params = {}, p->check_cursor = 0;
+    p->remote_cands.clear(), p->pairs.clear(), p->selected_idx.reset(), p->pend_pings.clear();
+    if (p->turn)
+      for (auto& b : p->turn->peers)
+        b.perm_tx_at = b.bind_tx_at = kNegInf;
+    for (auto& e : p->resolved)
+      (!e.spec.is_turn && !e.spec.use_tls) ? (void)(e.srflx_done = e.stun_exhausted = false,
+          e.stun_tx_cnt = 0, e.pend_stun.clear()) : void();
+    p->ProbeStunServers(), p->SetState(IS::kChecking);
+  });
 }
-
-void IceTransportChannel::SetState(IceTransportState new_state) {
-  const IceTransportState old_state =
-      state_.exchange(new_state, std::memory_order_acq_rel);
-  if (old_state == new_state) {
-    return;
-  }
-  RTC_LOG(kInfo) << "ICE state transition: " << IceStateToString(old_state)
-                 << " -> " << IceStateToString(new_state);
-  if (auto* obs = observer_.load(std::memory_order_acquire)) {
-    obs->OnIceTransportStateChanged(new_state);
+int IceTransportChannel::SendPacket(ByteView packet) {
+  auto* p = impl_.get();
+  return p->selected_idx ? p->SendToPeer(p->pairs[*p->selected_idx].remote.address,
+      p->pairs[*p->selected_idx].via_turn, packet) : -1;
+}
+void IceTransportChannel::SetTxBatching(bool enable) {
+  auto* p = impl_.get();
+  for (auto& pipe : p->pipes) {
+    pipe.batch_tx = enable;
+    if (!enable) {
+      pipe.FlushTx();
+    }
   }
 }
 

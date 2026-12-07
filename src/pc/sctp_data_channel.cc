@@ -1,2787 +1,1337 @@
 #include "pc/sctp_data_channel.h"
 
 #include <algorithm>
-#include <array>
 #include <climits>
 #include <cstdlib>
-#include <cstring>
+#include <deque>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
-#include "modules/rtp_rtcp/byte_io.h"
 #include "rtc_base/json_utils.h"
-#include "rtc_base/logging.h"
 
 namespace rtc {
-
 namespace {
 
-// SCTP 数据块类型常量定义（RFC 4960 / RFC 3758 / RFC 6525）。
-constexpr uint8_t kChunkData = 0x00;
-constexpr uint8_t kChunkInit = 0x01;
-constexpr uint8_t kChunkInitAck = 0x02;
-constexpr uint8_t kChunkSack = 0x03;
-constexpr uint8_t kChunkHeartbeat = 0x04;
-constexpr uint8_t kChunkHeartbeatAck = 0x05;
-constexpr uint8_t kChunkAbort = 0x06;
-constexpr uint8_t kChunkShutdown = 0x07;
-constexpr uint8_t kChunkShutdownAck = 0x08;
-constexpr uint8_t kChunkCookieEcho = 0x0A;
-constexpr uint8_t kChunkCookieAck = 0x0B;
-constexpr uint8_t kChunkReconfig = 0x82;
-constexpr uint8_t kChunkForwardTsn = 0xC0;
-
-// SCTP DATA 块标志位（RFC 4960 第 3.3.1 节）。
-constexpr uint8_t kDataFlagEnd = 0x01;
-constexpr uint8_t kDataFlagBegin = 0x02;
-constexpr uint8_t kDataFlagUnordered = 0x04;
-constexpr uint8_t kDataFlagImmediateSack = 0x08;
-
-// SCTP 可选参数类型（RFC 4960 / RFC 3758 / RFC 6525）。
-constexpr uint16_t kParamStateCookie = 0x0007;
-constexpr uint16_t kParamSupportedExtensions = 0x8008;
-constexpr uint16_t kParamForwardTsnSupported = 0xC000;
-constexpr uint16_t kParamOutgoingSsnResetReq = 0x000D;
-constexpr uint16_t kParamReconfigResponse = 0x0010;
-
-// RFC 6525 Re-configuration Response Result 编码。
-constexpr uint32_t kReconfigResultSuccessNothingToDo = 0;
-constexpr uint32_t kReconfigResultSuccessPerformed = 1;
-constexpr uint32_t kReconfigResultInProgress = 6;
-
-// WebRTC DataChannel 负载协议标识符 PPID（RFC 8831 第 6.6 节 / RFC 8832）。
-constexpr uint32_t kPpidDcep = 50;
-constexpr uint32_t kPpidWebRtcString = 51;
-constexpr uint32_t kPpidWebRtcBinaryPartial = 52;
-constexpr uint32_t kPpidWebRtcBinary = 53;
-constexpr uint32_t kPpidWebRtcStringPartial = 54;
-constexpr uint32_t kPpidWebRtcStringEmpty = 56;
-constexpr uint32_t kPpidWebRtcBinaryEmpty = 57;
-
-// DCEP 消息类型（RFC 8832 第 5 节）。
-constexpr uint8_t kDcepMsgAck = 0x02;
-constexpr uint8_t kDcepMsgOpen = 0x03;
-
-// 分片、流数量与接收窗口边界常量。
-constexpr size_t kMaxSctpFragmentPayload = 1000;
-constexpr size_t kMaxSctpPacketBytes = 1160;
-constexpr uint16_t kDefaultMaxStreams = 1024;
-constexpr uint32_t kDefaultAdvertisedRwnd = 1024 * 1024;
-constexpr size_t kRxEntryOverheadBytes = 64;
-constexpr size_t kMaxSeenTsns = 4096;
-constexpr size_t kMaxRxFragments = 2048;
-constexpr size_t kMaxStreamOrderedBufferedMsgs = 1024;
-constexpr size_t kMaxTotalOrderedBufferedMsgs = 2048;
-constexpr size_t kMaxEarlyRxStreams = 64;
-constexpr size_t kMaxEarlyRxMsgsPerStream = 32;
-
-// 状态 Cookie 结构常量：44B 载荷 + 32B HMAC-SHA256 = 76B（TLV 长度 80B）。
-constexpr uint32_t kStateCookieMagic = 0x5254434Bu;
-constexpr size_t kCookieDataBytes = 44;
-constexpr size_t kCookieHmacBytes = 32;
-constexpr size_t kCookieTotalBytes = kCookieDataBytes + kCookieHmacBytes;
-constexpr TimeDelta kMaxCookieLifetime = TimeDelta::Seconds(60);
-
-const std::array<uint32_t, 256>& GetCrc32cTable() {
-  static const std::array<uint32_t, 256> kTable = []() {
-    std::array<uint32_t, 256> tbl{};
+constexpr uint8_t kChunkData = 0x00, kChunkInit = 0x01, kChunkInitAck = 0x02, kChunkSack = 0x03;
+constexpr uint8_t kChunkHb = 0x04, kChunkHbAck = 0x05, kChunkAbort = 0x06, kChunkShut = 0x07;
+constexpr uint8_t kChunkShutAck = 0x08, kChunkCookieEcho = 0x0A, kChunkCookieAck = 0x0B;
+constexpr uint8_t kChunkReconfig = 0x82, kChunkFwdTsn = 0xC0;
+constexpr uint8_t kFlagEnd = 0x01, kFlagBegin = 0x02, kFlagUnord = 0x04, kFlagImmSack = 0x08;
+constexpr uint8_t kFlagBE = kFlagBegin | kFlagEnd, kDcepAck = 0x02, kDcepOpen = 0x03;
+constexpr uint16_t kParamCookie = 0x0007, kParamSupExt = 0x8008, kParamFwdTsn = 0xC000;
+constexpr uint16_t kParamOutReset = 0x000D, kParamReconfigResp = 0x0010, kDefStreams = 1024;
+constexpr uint32_t kReconfigNoop = 0, kReconfigDone = 1, kReconfigInProg = 6;
+constexpr uint32_t kPpidDcep = 50, kPpidStr = 51, kPpidBinPart = 52, kPpidBin = 53;
+constexpr uint32_t kPpidStrPart = 54, kPpidStrEmpty = 56, kPpidBinEmpty = 57;
+constexpr uint32_t kDefRwnd = 16 * 1024 * 1024, kCookieMagic = 0x5254434Bu;
+constexpr size_t kMaxFrag = 1160, kMaxPkt = 1200, kMaxCwnd = 16 * 1024 * 1024;
+constexpr size_t kInitCwnd = 64 * 1024, kInitSsthresh = 1024 * 1024, kMaxOutBuf = 16 * 1024 * 1024;
+constexpr size_t kMaxMsg = SctpDataChannelManager::kMaxSctpMessageSize;
+enum class AssocState { kClosed = 0, kCookieWait = 1, kCookieEchoed = 2, kEstablished = 3 };
+using AS = AssocState;
+constexpr auto kDcConn = RTC_DATA_CHANNEL_CONNECTING, kDcOpen = RTC_DATA_CHANNEL_OPEN;
+constexpr auto kDcClosing = RTC_DATA_CHANNEL_CLOSING, kDcClosed = RTC_DATA_CHANNEL_CLOSED;
+struct NullSctpObs final : SctpDataChannelObserver {
+  bool SendSctpPacketOverDtls(ByteView) override { return false; }
+  void OnSctpDataChannelState(int, const std::string&, rtc_data_channel_state_e) override {}
+  void OnSctpDataChannelMessage(int, bool, std::vector<uint8_t>) override {}
+} g_null_sctp_obs;
+struct SignedCookie {
+  struct Data {
+    int64_t ts_us = 0;
+    uint32_t magic = kCookieMagic, lvtag = 0, ltsn = 0, pvtag = 0, ptsn = 0, prwnd = 0, prsctp = 0;
+    uint16_t pos = 0, pmis = 0, lport = 0, rport = 0;
+  } d;
+  uint8_t mac[32]{};
+};
+uint32_t SwCrc32c(uint32_t crc, const uint8_t* p, size_t len) {
+  static const auto kTbl = []() {
+    std::array<uint32_t, 256> t{};
     for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t crc = i;
-      for (int bit = 0; bit < 8; ++bit) {
-        if ((crc & 1u) != 0u) {
-          crc = (crc >> 1) ^ 0x82F63B78u;
-        } else {
-          crc >>= 1;
-        }
-      }
-      tbl[i] = crc;
+      uint32_t c = i;
+      for (int b = 0; b < 8; ++b)
+        c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
+      t[i] = c;
     }
-    return tbl;
+    return t;
   }();
-  return kTable;
+  for (size_t i = 0; i < len; ++i)
+    crc = (crc >> 8) ^ kTbl[(crc ^ p[i]) & 0xFFu];
+  return crc;
 }
-
-uint32_t GenerateNonZeroRandom32() {
-  uint32_t v = 0;
-  do {
-    RAND_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
-  } while (v == 0);
-  return v;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__ARM_FEATURE_CRC32)
+uint64_t Rd64(const uint8_t* p) {
+  uint64_t w;
+  return std::memcpy(&w, p, 8), w;
 }
-
-void PadTo4Bytes(std::vector<uint8_t>* buf) {
-  while ((buf->size() & 0x03u) != 0u) {
-    buf->push_back(0);
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+constexpr uint64_t CrcShift(size_t bytes) {
+  uint32_t c = 0x80000000u;
+  for (size_t i = 0; i < bytes * 8 - 32; ++i)
+    c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);
+  return uint64_t{c} << 1;
+}
+__attribute__((target("sse4.2,pclmul"))) uint32_t HwCrc32c(uint32_t crc, const uint8_t* p,
+    size_t len) {
+  constexpr size_t kLBig = 384, kBBig = kLBig * 3, kL = 80, kB = kL * 3;
+  static constexpr uint64_t kS2Big = CrcShift(2 * kLBig), kS1Big = CrcShift(kLBig);
+  static constexpr uint64_t kS2 = CrcShift(2 * kL), kS1 = CrcShift(kL);
+  uint64_t c0 = crc;
+  for (; len >= kBBig; p += kBBig, len -= kBBig) {
+    uint64_t c1 = 0, c2 = 0;
+    for (size_t i = 0; i < kLBig; i += 8) {
+      c0 = _mm_crc32_u64(c0, Rd64(p + i));
+      c1 = _mm_crc32_u64(c1, Rd64(p + kLBig + i));
+      c2 = _mm_crc32_u64(c2, Rd64(p + 2 * kLBig + i));
+    }
+    const __m128i m0 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(c0), _mm_cvtsi64_si128(kS2Big), 0);
+    const __m128i m1 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(c1), _mm_cvtsi64_si128(kS1Big), 0);
+    c0 = _mm_crc32_u64(0, uint64_t(_mm_cvtsi128_si64(_mm_xor_si128(m0, m1)))) ^ c2;
   }
+  for (; len >= kB; p += kB, len -= kB) {
+    uint64_t c1 = 0, c2 = 0;
+    for (size_t i = 0; i < kL; i += 8) {
+      c0 = _mm_crc32_u64(c0, Rd64(p + i));
+      c1 = _mm_crc32_u64(c1, Rd64(p + kL + i));
+      c2 = _mm_crc32_u64(c2, Rd64(p + 2 * kL + i));
+    }
+    const __m128i m0 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(c0), _mm_cvtsi64_si128(kS2), 0);
+    const __m128i m1 = _mm_clmulepi64_si128(_mm_cvtsi64_si128(c1), _mm_cvtsi64_si128(kS1), 0);
+    c0 = _mm_crc32_u64(0, uint64_t(_mm_cvtsi128_si64(_mm_xor_si128(m0, m1)))) ^ c2;
+  }
+  for (; len >= 8; p += 8, len -= 8) {
+    c0 = _mm_crc32_u64(c0, Rd64(p));
+  }
+  return len ? SwCrc32c(uint32_t(c0), p, len) : uint32_t(c0);
 }
-
-void AppendChunkHeader(uint8_t type,
-                       uint8_t flags,
-                       uint16_t unpadded_length,
-                       std::vector<uint8_t>* dst) {
-  dst->push_back(type);
-  dst->push_back(flags);
-  uint8_t len_bytes[2];
-  WriteBigEndian16(len_bytes, unpadded_length);
-  dst->push_back(len_bytes[0]);
-  dst->push_back(len_bytes[1]);
+__attribute__((target("sse4.2,pclmul"))) uint32_t HwPktCrc32c(const uint8_t* p, size_t len) {
+  const uint32_t c = _mm_crc32_u32(uint32_t(_mm_crc32_u64(0xFFFFFFFFu, Rd64(p))), 0);
+  return ~HwCrc32c(c, p + 12, len - 12);
 }
+bool HasHwCrc() {
+  static const bool kOk = __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("pclmul");
+  return kOk;
+}
+#elif defined(__ARM_FEATURE_CRC32)
+uint32_t ArmCrc32c(uint32_t crc, const uint8_t* p, size_t len) {
+  for (; len >= 8; p += 8, len -= 8)
+    crc = __crc32cd(crc, Rd64(p));
+  while (len-- > 0)
+    crc = __crc32cb(crc, *p++);
+  return crc;
+}
+#endif
+uint32_t CrcUpdate(uint32_t crc, const uint8_t* p, size_t len) {
+#if defined(__x86_64__) || defined(_M_X64)
+  if (HasHwCrc())
+    return HwCrc32c(crc, p, len);
+#elif defined(__ARM_FEATURE_CRC32)
+  return ArmCrc32c(crc, p, len);
+#endif
+  return SwCrc32c(crc, p, len);
+}
+struct ChunkBuilder {
+  std::vector<uint8_t> buf;
+  explicit ChunkBuilder(uint8_t t, uint8_t f = 0) : buf{t, f, 0, 0} {}
+  ChunkBuilder& U16(uint16_t v) {
+    uint8_t b[2];
+    return Wr16(b, v), buf.insert(buf.end(), b, b + 2), *this;
+  }
+  ChunkBuilder& U32(uint32_t v) {
+    uint8_t b[4];
+    return Wr32(b, v), buf.insert(buf.end(), b, b + 4), *this;
+  }
+  ChunkBuilder& Bytes(const void* p, size_t n) {
+    if (n > 0)
+      buf.insert(buf.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+    return *this;
+  }
+  ChunkBuilder& InitBody(uint32_t vtag, uint32_t rwnd, uint16_t os, uint32_t tsn, const void* ck =
+      nullptr, size_t ck_len = 0) {
+    U32(vtag).U32(rwnd).U16(os).U16(kDefStreams).U32(tsn);
+    if (ck && ck_len > 0)
+      U16(kParamCookie).U16(uint16_t(4 + ck_len)).Bytes(ck, ck_len);
+    U16(kParamFwdTsn).U16(4).U16(kParamSupExt).U16(6);
+    return buf.insert(buf.end(), {kChunkReconfig, kChunkFwdTsn, 0, 0}), *this;
+  }
+  const std::vector<uint8_t>& Finish(size_t trim = 0) {
+    return Wr16(buf.data() + 2, uint16_t(buf.size() - trim)), buf.resize((buf.size()
+        + 3u) & ~size_t{3}, 0), buf;
+  }
+};
+void SealPacket(uint16_t sport, uint16_t dport, uint32_t vtag, std::vector<uint8_t>* pkt) {
+  Wr16(pkt->data(), sport), Wr16(pkt->data() + 2, dport);
+  Wr32(pkt->data() + 4, vtag);
+  const uint32_t crc = ComputeSctpPacketCrc32c(*pkt);
+  for (int i = 0; i < 4; ++i)
+    (*pkt)[8 + i] = uint8_t((crc >> (i * 8)) & 0xFFu);
+}
+struct InitParsed {
+  uint32_t tag = 0, rwnd = 0, tsn = 0;
+  uint16_t os = 0, mis = 0;
+  bool prsctp = false;
+  std::vector<uint8_t> cookie;
+};
+bool ParseInit(ByteView body, bool want_ck, InitParsed* out) {
+  if (body.size() < 16)
+    return false;
+  *out = {Rd32(body.data()), Rd32(body.data() + 4), Rd32(body.data() + 12), Rd16(body.data() + 8),
+      Rd16(body.data() + 10), false, {}};
+  if (out->tag == 0 || out->os == 0 || out->mis == 0)
+    return false;
+  for (size_t off = 16; off + 4 <= body.size();) {
+    const uint16_t pt = Rd16(body.data() + off), pl = Rd16(body.data() + off + 2);
+    if (pl < 4 || off + pl > body.size())
+      break;
+    if (pt == kParamCookie && want_ck && pl > 4 && pl <= 1024)
+      out->cookie.assign(body.data() + off + 4, body.data() + off + pl);
+    else if (pt == kParamFwdTsn)
+      out->prsctp = true;
+    else if (pt == kParamSupExt)
+      out->prsctp |= std::find(body.data() + off + 4, body.data() + off + pl,
+          kChunkFwdTsn) != body.data() + off + pl;
+    off += (size_t{pl} + 3u) & ~size_t{3};
+  }
+  return !want_ck || !out->cookie.empty();
+}
+struct ChannelEntry {
+  int cid = 0;
+  DataChannelConfig cfg;
+  std::optional<uint16_t> sid;
+  rtc_data_channel_state_e state = kDcConn;
+  bool open_sent = false, open_notified = false, out_reset_q = false, out_reset_done = false,
+      in_reset_done = false;
+  uint16_t next_ssn = 0;
+  size_t pend_bytes = 0;
+  std::deque<std::tuple<std::vector<uint8_t>, bool, Timestamp>> pend_msgs{};
+};
+struct OutChunk {
+  uint64_t msg_id = 0;
+  uint32_t tsn = 0, ppid = 0, tx_cnt = 0, gap_cnt = 0, off = 0, len = 0;
+  uint16_t sid = 0, ssn = 0;
+  uint8_t flags = 0;
+  std::shared_ptr<std::vector<uint8_t>> slab;
+  bool ordered = true, flt = false, acked = false, abandoned = false, need_rtx = false, fast_rtx =
+      false;
+  int32_t max_rtx = -1, max_ttl_ms = -1;
+  Timestamp created_at = kNegInf, sent_at = kNegInf;
+};
+struct OutResetReq {
+  uint32_t seq = 0, last_tsn = 0, rtx_cnt = 0;
+  std::vector<uint16_t> sids;
+  Timestamp sent_at = kNegInf;
+};
+struct InFrag {
+  int64_t end_tsn = 0;
+  uint16_t sid = 0, ssn = 0;
+  uint32_t ppid = 0;
+  uint8_t flags = 0;
+  std::vector<uint8_t> data;
+};
+struct StreamState {
+  int cid = -1;
+  int64_t next_ssn = 0;
+  size_t rx_bytes = 0;
+  std::map<int64_t, std::pair<uint32_t, std::vector<uint8_t>>> ord_ready;
+  bool has_part = false, part_bin = true;
+  std::vector<uint8_t> part_data;
+  std::deque<std::pair<bool, std::vector<uint8_t>>> early_rx;
+};
+struct AssocTp {
+  bool prsctp = true, has_peer_tsn = false, sack_needed = false, has_rtt = false, has_rtx_pend =
+      false, in_flush = false, re_flush = false, re_fast = false;
+  uint16_t neg_mis = kDefStreams, peer_mis = kDefStreams, even_sid = 0, odd_sid = 1;
+  uint32_t peer_vtag = 0, peer_init_tsn = 0, peer_rwnd = kDefRwnd, pkts_since_sack = 0, hs_rtx = 0,
+      assoc_rtx = 0, dup_sack_adv = 0;
+  int64_t base_tsn = 0, unsent_tsn = 0, cum_ack = 0, fast_exit = -1, srtt_us = 100'000, rttvar_us =
+      50'000, rto_us = 200'000;
+  size_t rx_bytes = 0, cwnd = kInitCwnd, ssthresh = kInitSsthresh, pba = 0, flt = 0, out_buf = 0,
+      pr_cnt = 0;
+  std::optional<uint32_t> last_reconfig_seq;
+  std::set<int64_t> seen_tsns;
+  std::map<int64_t, InFrag> rx_frags;
+  std::vector<uint8_t> cookie;
+  Timestamp sack_dl = kPosInf, t3_dl = kPosInf, hs_start = kNegInf, hs_tx = kNegInf, ftsn_tx =
+      kNegInf;
+  std::deque<OutChunk> out_q;
+  std::map<uint16_t, std::pair<uint16_t, int64_t>> ab_streams;
+  std::deque<uint16_t> reset_q;
+  std::optional<OutResetReq> inflight_reset;
+  std::optional<std::tuple<uint32_t, int64_t, std::vector<uint16_t>>> pend_in_reset;
+  std::map<uint16_t, StreamState> streams;
+};
 
 }  // namespace
 
-uint32_t ComputeSctpCrc32c(ArrayView<const uint8_t> data) {
-  const auto& tbl = GetCrc32cTable();
-  uint32_t crc = 0xFFFFFFFFu;
-  for (uint8_t b : data) {
-    crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFFu];
+uint32_t ComputeSctpCrc32c(ByteView data) {
+  return ~CrcUpdate(0xFFFFFFFFu, data.data(), data.size());
+}
+uint32_t ComputeSctpPacketCrc32c(ByteView pkt) {
+  static constexpr uint8_t kZ[4]{};
+  if (pkt.size() >= 12) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (HasHwCrc())
+      return HwPktCrc32c(pkt.data(), pkt.size());
+#endif
+    const uint32_t c = CrcUpdate(CrcUpdate(0xFFFFFFFFu, pkt.data(), 8), kZ, 4);
+    return ~CrcUpdate(c, pkt.data() + 12, pkt.size() - 12);
   }
-  return ~crc;
+  return pkt.size() <= 8 ? ComputeSctpCrc32c(pkt) : ~CrcUpdate(CrcUpdate(0xFFFFFFFFu, pkt.data(),
+      8), kZ, pkt.size() - 8);
 }
-
-uint32_t ComputeSctpPacketCrc32c(ArrayView<const uint8_t> packet) {
-  const auto& tbl = GetCrc32cTable();
-  uint32_t crc = 0xFFFFFFFFu;
-  for (size_t i = 0; i < packet.size(); ++i) {
-    const uint8_t b = (i >= 8 && i < 12) ? 0u : packet[i];
-    crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFFu];
+struct SctpDataChannelManager::Impl {
+  Clock* const clock;
+  SctpDataChannelObserver* const obs;
+  bool started = false;
+  DtlsRole role = DtlsRole::kClient;
+  AS state = AS::kClosed;
+  uint16_t lport = 5000, rport = 5000;
+  uint32_t rem_max_msg = 0, lvtag = 0, linit_tsn = 0, next_reconfig = 1;
+  uint64_t next_msg_id = 1;
+  int next_cid = 0;
+  int64_t next_tsn = 0, acked_tsn = -1, adv_ack = -1;
+  std::array<uint8_t, 32> ck_key{};
+  std::vector<uint8_t> pkt_buf, bundle_buf;
+  std::shared_ptr<std::vector<uint8_t>> cur_slab;
+  std::vector<std::shared_ptr<std::vector<uint8_t>>> free_slabs;
+  AssocTp tp;
+  std::map<int, ChannelEntry> chans;
+  Impl(Clock* c, SctpDataChannelObserver* o) : clock(c), obs(o ? o : &g_null_sctp_obs) {
+    pkt_buf.reserve(kMaxPkt), bundle_buf.reserve(kMaxPkt), InitLocal();
   }
-  return ~crc;
-}
-
-SctpDataChannelManager::SctpDataChannelManager(
-    Clock* clock,
-    SctpDataChannelObserver* observer)
-    : clock_(clock), observer_(observer) {
-  InitializeLocalAssociationParams();
-}
-
-void SctpDataChannelManager::InitializeLocalAssociationParams() {
-  RAND_bytes(cookie_hmac_key_.data(), cookie_hmac_key_.size());
-  local_vtag_ = GenerateNonZeroRandom32();
-  local_initial_tsn_ = GenerateNonZeroRandom32();
-  next_tx_tsn_unwrapped_ = static_cast<int64_t>(local_initial_tsn_);
-  last_acked_tx_tsn_unwrapped_ = next_tx_tsn_unwrapped_ - 1;
-  advanced_peer_ack_point_unwrapped_ = last_acked_tx_tsn_unwrapped_;
-  next_reconfig_seq_ = local_initial_tsn_;
-}
-
-void SctpDataChannelManager::ResetAssociationTransportState() {
-  peer_vtag_ = 0;
-  peer_initial_tsn_ = 0;
-  negotiated_mis_ = kDefaultMaxStreams;
-  peer_mis_ = kDefaultMaxStreams;
-  peer_rwnd_ = kDefaultAdvertisedRwnd;
-  peer_supports_prsctp_ = true;
-
-  has_peer_initial_tsn_ = false;
-  peer_cum_tsn_ack_unwrapped_ = 0;
-  last_peer_reconfig_seq_.reset();
-  rx_seen_tsns_.clear();
-  rx_fragments_.clear();
-  next_expected_ssn_.clear();
-  ordered_ready_.clear();
-  partial_rx_messages_.clear();
-  early_rx_messages_.clear();
-  rx_frag_bytes_ = 0;
-  ordered_ready_bytes_ = 0;
-  ordered_ready_count_ = 0;
-  partial_rx_bytes_ = 0;
-  early_rx_bytes_ = 0;
-  early_rx_count_ = 0;
-  sack_needed_ = false;
-  packets_since_sack_ = 0;
-  sack_deadline_ = Timestamp::PlusInfinity();
-
-  pending_cookie_.clear();
-  handshake_started_at_ = Timestamp::MinusInfinity();
-  last_handshake_tx_ = Timestamp::MinusInfinity();
-  handshake_rtx_count_ = 0;
-
-  cwnd_bytes_ = 4 * 1200;
-  ssthresh_bytes_ = 128 * 1024;
-  partial_bytes_acked_ = 0;
-  flight_bytes_ = 0;
-  in_fast_recovery_ = false;
-  fast_recovery_exit_point_ = -1;
-  srtt_us_ = 100'000;
-  rttvar_us_ = 50'000;
-  rto_us_ = 200'000;
-  has_rtt_sample_ = false;
-  assoc_rtx_count_ = 0;
-  t3_rtx_deadline_ = Timestamp::PlusInfinity();
-
-  outbound_buffered_bytes_ = 0;
-  outbound_chunks_.clear();
-  abandoned_ordered_streams_.clear();
-  dup_sack_below_adv_count_ = 0;
-  last_forward_tsn_tx_ = Timestamp::MinusInfinity();
-  in_flush_transmit_ = false;
-  pending_reentrant_flush_ = false;
-  pending_reentrant_fast_rtx_ = false;
-
-  queued_outbound_reset_sids_.clear();
-  inflight_outbound_reset_.reset();
-  outbound_reset_pending_sids_.clear();
-  pending_inbound_reset_.reset();
-
-  sid_to_channel_id_.clear();
-  next_even_sid_ = 0;
-  next_odd_sid_ = 1;
-}
-
-void SctpDataChannelManager::set_remote_max_message_size(uint32_t max_bytes) {
-  remote_max_message_size_ = max_bytes;
-}
-
-size_t SctpDataChannelManager::EffectiveMaxMessageSize() const {
-  if (remote_max_message_size_ == 0) {
-    return kMaxSctpMessageSize;
-  }
-  return std::min<size_t>(remote_max_message_size_, kMaxSctpMessageSize);
-}
-
-uint32_t SctpDataChannelManager::CurrentPeerReconfigRespSeq() const {
-  return last_peer_reconfig_seq_.value_or(peer_initial_tsn_ - 1u);
-}
-
-void SctpDataChannelManager::ConfigureAndStart(DtlsRole dtls_role,
-                                               uint16_t local_port,
-                                               uint16_t remote_port) {
-  dtls_role_ = dtls_role;
-  local_port_ = (local_port > 0) ? local_port : 5000;
-  remote_port_ = (remote_port > 0) ? remote_port : 5000;
-  if (started_) {
-    return;
-  }
-  if (local_vtag_ == 0) {
-    InitializeLocalAssociationParams();
-  }
-  started_ = true;
-  const Timestamp now = clock_->CurrentTime();
-  handshake_started_at_ = now;
-  if (dtls_role_ == DtlsRole::kClient) {
-    assoc_state_ = AssocState::kCookieWait;
-    SendInitChunk(now);
-  }
-}
-
-void SctpDataChannelManager::Shutdown(bool notify_closed) {
-  std::vector<std::pair<int, std::string>> to_notify;
-  if (notify_closed && observer_ != nullptr) {
-    for (const auto& [cid, ch] : channels_) {
-      if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
-        to_notify.emplace_back(cid, ch.config.label);
+  std::shared_ptr<std::vector<uint8_t>> AcquireSlab(size_t min_cap) {
+    for (size_t i = 0; i < free_slabs.size(); ++i) {
+      if (free_slabs[i]->capacity() >= min_cap) {
+        auto s = std::move(free_slabs[i]);
+        free_slabs[i] = std::move(free_slabs.back());
+        free_slabs.pop_back();
+        s->clear();
+        return s;
       }
     }
-  }
-
-  started_ = false;
-  assoc_state_ = AssocState::kClosed;
-  remote_max_message_size_ = 0;
-  local_vtag_ = 0;
-  local_initial_tsn_ = 0;
-  next_tx_tsn_unwrapped_ = 0;
-  last_acked_tx_tsn_unwrapped_ = -1;
-  advanced_peer_ack_point_unwrapped_ = -1;
-  next_reconfig_seq_ = 1;
-
-  ResetAssociationTransportState();
-  channels_.clear();
-
-  if (observer_ != nullptr) {
-    for (const auto& [cid, label] : to_notify) {
-      observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSED);
+    if (!free_slabs.empty()) {
+      auto s = std::move(free_slabs.back());
+      free_slabs.pop_back();
+      s->clear();
+      s->reserve(min_cap);
+      return s;
     }
+    auto s = std::make_shared<std::vector<uint8_t>>();
+    s->reserve(min_cap);
+    return s;
   }
-}
-
-void SctpDataChannelManager::ClearStreamRxState(uint16_t sid,
-                                                bool clear_early_rx) {
-  const auto ord_it = ordered_ready_.find(sid);
-  if (ord_it != ordered_ready_.end()) {
-    for (const auto& [ssn_k, m] : ord_it->second) {
-      (void)ssn_k;
-      ordered_ready_bytes_ = (ordered_ready_bytes_ >= m.payload.size())
-                                 ? (ordered_ready_bytes_ - m.payload.size())
-                                 : 0;
+  size_t MaxMsg() const { return rem_max_msg ? std::min<size_t>(rem_max_msg, kMaxMsg) : kMaxMsg; }
+  uint32_t Arwnd() const { return tp.rx_bytes < kDefRwnd ? uint32_t(kDefRwnd - tp.rx_bytes) : 0u; }
+  void AddStreamRx(StreamState& s, size_t n) { tp.rx_bytes += (s.rx_bytes += n, n); }
+  void SubRx(StreamState& s, size_t n) { SubClamp(&tp.rx_bytes, n), SubClamp(&s.rx_bytes, n); }
+  void Unflight(OutChunk& c) { SubClamp(&tp.flt, std::exchange(c.flt, false) ? 16 + c.len : 0); }
+  void ResetPart(StreamState& s) {
+    SubRx(s, std::exchange(s.has_part, false) ? s.part_data.size() + 64 : 0), s.part_data.clear();
+  }
+  void RefreshT3(Timestamp now, bool restart) {
+    if (tp.flt == 0 && !(tp.prsctp && acked_tsn < adv_ack))
+      tp.t3_dl = kPosInf;
+    else if (restart || !tp.t3_dl.IsFinite())
+      tp.t3_dl = now + TdUs(tp.rto_us);
+  }
+  void SignCookie(const SignedCookie::Data& d, uint8_t mac[32]) const {
+    unsigned int mlen = 0;
+    HMAC(EVP_sha256(), ck_key.data(), 32, reinterpret_cast<const uint8_t*>(&d), sizeof(d), mac,
+        &mlen);
+  }
+  void InitLocal() {
+    RAND_bytes(ck_key.data(), ck_key.size());
+    lvtag = RandNonZero32(), linit_tsn = next_reconfig = RandNonZero32();
+    next_tsn = tp.base_tsn = tp.unsent_tsn = linit_tsn, acked_tsn = adv_ack = next_tsn - 1;
+  }
+  void ResetTp() { tp = AssocTp{}, tp.base_tsn = tp.unsent_tsn = next_tsn; }
+  void AdoptPeer(const InitParsed& p) {
+    tp.peer_vtag = p.tag, tp.peer_rwnd = p.rwnd, tp.prsctp = p.prsctp;
+    tp.neg_mis = std::min<uint16_t>(kDefStreams, p.os);
+    tp.peer_mis = std::min<uint16_t>(kDefStreams, p.mis);
+    tp.cum_ack = int64_t{tp.peer_init_tsn = p.tsn} - 1, tp.has_peer_tsn = true;
+  }
+  bool IsSidResetPending(uint16_t sid) const {
+    return std::find(tp.reset_q.begin(), tp.reset_q.end(), sid) != tp.reset_q.end()
+        || (tp.inflight_reset && std::find(tp.inflight_reset->sids.begin(),
+        tp.inflight_reset->sids.end(), sid) != tp.inflight_reset->sids.end());
+  }
+  void ClearStreamRx(uint16_t sid, bool clear_early) {
+    const auto it = tp.streams.find(sid);
+    if (it == tp.streams.end())
+      return;
+    auto& s = it->second;
+    clear_early ? s.early_rx.clear() : void();
+    size_t keep = 0;
+    for (const auto& [_, m] : s.early_rx)
+      keep += m.size() + 64;
+    SubClamp(&tp.rx_bytes, s.rx_bytes - std::min(s.rx_bytes, keep));
+    s = {s.cid, 0, keep, {}, false, true, {}, std::move(s.early_rx)};
+    if (s.cid < 0 && s.early_rx.empty())
+      tp.streams.erase(it);
+  }
+  void EraseChan(int cid, bool notify) {
+    const auto it = chans.find(cid);
+    if (it == chans.end())
+      return;
+    const std::string lbl = it->second.cfg.label;
+    if (it->second.sid) {
+      const uint16_t sid = *it->second.sid;
+      tp.ab_streams.erase(sid);
+      if (auto sit = tp.streams.find(sid); sit != tp.streams.end() && sit->second.cid == cid)
+        sit->second.cid = -1, ClearStreamRx(sid, true);
     }
-    ordered_ready_count_ = (ordered_ready_count_ >= ord_it->second.size())
-                               ? (ordered_ready_count_ - ord_it->second.size())
-                               : 0;
-    ordered_ready_.erase(ord_it);
+    chans.erase(it);
+    notify ? obs->OnSctpDataChannelState(cid, lbl, kDcClosed) : void();
   }
-  const auto part_it = partial_rx_messages_.find(sid);
-  if (part_it != partial_rx_messages_.end()) {
-    partial_rx_bytes_ = (partial_rx_bytes_ >= part_it->second.data.size())
-                            ? (partial_rx_bytes_ - part_it->second.data.size())
-                            : 0;
-    partial_rx_messages_.erase(part_it);
+  void Shutdown(bool notify) {
+    started = false, state = AS::kClosed;
+    rem_max_msg = lvtag = linit_tsn = 0, next_reconfig = 1;
+    next_tsn = 0, acked_tsn = adv_ack = -1;
+    ResetTp();
+    auto old = std::exchange(chans, {});
+    if (notify)
+      for (const auto& [cid, ch] : old)
+        ch.state != kDcClosed ? obs->OnSctpDataChannelState(cid, ch.cfg.label, kDcClosed) : void();
   }
-  next_expected_ssn_.erase(sid);
-  if (clear_early_rx) {
-    const auto early_it = early_rx_messages_.find(sid);
-    if (early_it != early_rx_messages_.end()) {
-      for (const auto& [is_bin, msg_data] : early_it->second) {
-        (void)is_bin;
-        early_rx_bytes_ = (early_rx_bytes_ >= msg_data.size())
-                              ? (early_rx_bytes_ - msg_data.size())
-                              : 0;
-      }
-      early_rx_count_ = (early_rx_count_ >= early_it->second.size())
-                            ? (early_rx_count_ - early_it->second.size())
-                            : 0;
-      early_rx_messages_.erase(early_it);
+  void PopOut() {
+    auto& f = tp.out_q.front();
+    SubClamp(&tp.out_buf, f.len);
+    SubClamp(&tp.pr_cnt, (f.max_rtx >= 0 || f.max_ttl_ms >= 0) ? 1 : 0);
+    if (f.slab && f.slab != cur_slab && f.slab.use_count() == 1 && free_slabs.size() < 16 &&
+        f.slab->capacity() <= (512 << 10)) {
+      f.slab->clear();
+      free_slabs.push_back(std::move(f.slab));
     }
+    tp.out_q.pop_front(), tp.unsent_tsn = std::max(tp.unsent_tsn, ++tp.base_tsn);
   }
-}
-
-size_t SctpDataChannelManager::ComputeBufferedRxBytes() const {
-  const size_t payload_bytes = rx_frag_bytes_ + ordered_ready_bytes_ +
-                               partial_rx_bytes_ + early_rx_bytes_;
-  const size_t entry_count = rx_fragments_.size() + ordered_ready_count_ +
-                             partial_rx_messages_.size() + early_rx_count_;
-  return payload_bytes + entry_count * kRxEntryOverheadBytes;
-}
-
-uint32_t SctpDataChannelManager::CurrentAdvertisedRwnd() const {
-  const size_t used = ComputeBufferedRxBytes();
-  return (used < kDefaultAdvertisedRwnd)
-             ? static_cast<uint32_t>(kDefaultAdvertisedRwnd - used)
-             : 0u;
-}
-
-std::optional<uint16_t> SctpDataChannelManager::AllocateNextLocalStreamId() {
-  const uint16_t base = (dtls_role_ == DtlsRole::kClient) ? 0u : 1u;
-  if (peer_mis_ <= base) {
+  bool SendToPort(uint16_t dport, uint32_t vtag, ByteView chunks) {
+    if (chunks.empty())
+      return false;
+    pkt_buf.resize(12 + chunks.size());
+    std::memcpy(pkt_buf.data() + 12, chunks.data(), chunks.size());
+    return SealPacket(lport, dport, vtag, &pkt_buf), obs->SendSctpPacketOverDtls(pkt_buf);
+  }
+  bool SendPkt(uint32_t vtag, ByteView c) { return SendToPort(rport, vtag, c); }
+  std::optional<uint16_t> AllocSid() {
+    const uint16_t base = role == DtlsRole::kClient ? 0u : 1u;
+    if (tp.peer_mis <= base)
+      return std::nullopt;
+    uint16_t& cur = role == DtlsRole::kClient ? tp.even_sid : tp.odd_sid;
+    if (cur >= tp.peer_mis || (cur & 1u) != base)
+      cur = base;
+    for (size_t i = 0, n = size_t((tp.peer_mis - 1u - base) / 2u) + 1u; i < n; ++i) {
+      const uint16_t c = cur;
+      cur = (cur + 2u >= tp.peer_mis) ? base : uint16_t(cur + 2u);
+      const auto it = tp.streams.find(c);
+      if (c < tp.peer_mis && c != 0xFFFFu && (it == tp.streams.end() || it->second.cid < 0)
+          && !IsSidResetPending(c))
+        return c;
+    }
     return std::nullopt;
   }
-  uint16_t& cursor =
-      (dtls_role_ == DtlsRole::kClient) ? next_even_sid_ : next_odd_sid_;
-  if (cursor >= peer_mis_ || (cursor & 1u) != base) {
-    cursor = base;
+  void SendInit(Timestamp now) {
+    lvtag == 0 ? InitLocal() : void();
+    SendPkt(0, ChunkBuilder(kChunkInit).InitBody(lvtag, Arwnd(), kDefStreams, linit_tsn).Finish());
+    tp.hs_tx = now;
   }
-  const size_t max_candidates =
-      static_cast<size_t>((peer_mis_ - 1u - base) / 2u) + 1u;
-  for (size_t step = 0; step < max_candidates; ++step) {
-    const uint16_t cand = cursor;
-    cursor = static_cast<uint16_t>(cursor + 2u);
-    if (cursor >= peer_mis_) {
-      cursor = base;
-    }
-    if (cand < peer_mis_ && cand != 0xFFFFu &&
-        sid_to_channel_id_.find(cand) == sid_to_channel_id_.end() &&
-        outbound_reset_pending_sids_.find(cand) ==
-            outbound_reset_pending_sids_.end()) {
-      return cand;
-    }
+  void SendCookieEcho(Timestamp now) {
+    SendPkt(tp.peer_vtag, ChunkBuilder(kChunkCookieEcho).Bytes(tp.cookie.data(),
+        tp.cookie.size()).Finish());
+    tp.hs_tx = now;
   }
-  return std::nullopt;
-}
-
-int SctpDataChannelManager::CreateDataChannel(const DataChannelConfig& config) {
-  if (config.label.size() > 65535 || config.protocol.size() > 65535 ||
-      (config.max_retransmits >= 0 && config.max_packet_lifetime_ms >= 0) ||
-      channels_.size() >= 2048) {
-    return RTC_ERR_INVALID_ARG;
-  }
-  std::optional<uint16_t> preallocated_sid;
-  if (config.negotiated) {
-    if (config.id < 0 || config.id > 65534 ||
-        static_cast<uint16_t>(config.id) >= peer_mis_) {
-      return RTC_ERR_INVALID_ARG;
-    }
-    const uint16_t sid = static_cast<uint16_t>(config.id);
-    if (sid_to_channel_id_.find(sid) != sid_to_channel_id_.end() ||
-        outbound_reset_pending_sids_.find(sid) !=
-            outbound_reset_pending_sids_.end()) {
-      return RTC_ERR_INVALID_ARG;
-    }
-    preallocated_sid = sid;
-  } else if (assoc_state_ == AssocState::kEstablished) {
-    preallocated_sid = AllocateNextLocalStreamId();
-    if (!preallocated_sid.has_value()) {
-      return RTC_ERR_NO_MEMORY;
-    }
-  }
-
-  const int channel_id = next_channel_id_++;
-  ChannelEntry entry;
-  entry.channel_id = channel_id;
-  entry.config = config;
-  if (entry.config.label.empty()) {
-    entry.config.label = "data_" + std::to_string(channel_id);
-  }
-  if (preallocated_sid.has_value()) {
-    entry.sctp_sid = *preallocated_sid;
-    sid_to_channel_id_[*preallocated_sid] = channel_id;
-  }
-
-  auto [it, inserted] = channels_.emplace(channel_id, std::move(entry));
-  (void)inserted;
-  if (assoc_state_ == AssocState::kEstablished) {
-    ActivateChannelIfReady(&it->second, clock_->CurrentTime());
-  }
-  return channel_id;
-}
-
-int SctpDataChannelManager::SendData(int channel_id,
-                                     ArrayView<const uint8_t> payload,
-                                     bool is_binary) {
-  constexpr size_t kMaxOutboundBufferedBytes = kMaxSctpMessageSize;
-  if (payload.size() > EffectiveMaxMessageSize()) {
-    return RTC_ERR_INVALID_ARG;
-  }
-  const auto it = channels_.find(channel_id);
-  if (it == channels_.end()) {
-    return RTC_ERR_INVALID_ARG;
-  }
-  ChannelEntry& ch = it->second;
-  if (ch.state == RTC_DATA_CHANNEL_CLOSING ||
-      ch.state == RTC_DATA_CHANNEL_CLOSED) {
-    return RTC_ERR_NOT_CONNECTED;
-  }
-
-  const Timestamp now = clock_->CurrentTime();
-  if (assoc_state_ != AssocState::kEstablished || !ch.sctp_sid.has_value()) {
-    if (ch.pending_messages.size() >= 512 ||
-        ch.pending_bytes > kMaxOutboundBufferedBytes - payload.size()) {
-      return RTC_ERR_NO_MEMORY;
-    }
-    ch.pending_bytes += payload.size();
-    PendingUserMessage pending;
-    pending.payload.assign(payload.begin(), payload.end());
-    pending.is_binary = is_binary;
-    pending.queued_at = now;
-    ch.pending_messages.push_back(std::move(pending));
-    return RTC_OK;
-  }
-
-  if (outbound_buffered_bytes_ > kMaxOutboundBufferedBytes - payload.size()) {
-    return RTC_ERR_NO_MEMORY;
-  }
-
-  uint32_t ppid = is_binary ? kPpidWebRtcBinary : kPpidWebRtcString;
-  std::vector<uint8_t> empty_placeholder(1, 0);
-  ArrayView<const uint8_t> wire_payload = payload;
-  if (payload.empty()) {
-    // RFC 8831 第 6.6 节：SCTP DATA 不允许 0 字节负载，空消息使用 PPID 56/57 携带 1 个零字节。
-    ppid = is_binary ? kPpidWebRtcBinaryEmpty : kPpidWebRtcStringEmpty;
-    wire_payload = empty_placeholder;
-  }
-
-  const uint16_t ssn = ch.config.ordered ? ch.next_tx_ssn++ : 0;
-  EnqueueSctpMessage(*ch.sctp_sid, ch.config.ordered, ssn, ppid, wire_payload,
-                     ch.config.max_retransmits,
-                     ch.config.max_packet_lifetime_ms, now);
-  FlushTransmitQueue(now);
-  return RTC_OK;
-}
-
-int SctpDataChannelManager::CloseDataChannel(int channel_id) {
-  const auto it = channels_.find(channel_id);
-  if (it == channels_.end()) {
-    return RTC_ERR_INVALID_ARG;
-  }
-  ChannelEntry& ch = it->second;
-  if (ch.state == RTC_DATA_CHANNEL_CLOSED) {
-    return RTC_OK;
-  }
-
-  ch.pending_messages.clear();
-  ch.pending_bytes = 0;
-
-  if (assoc_state_ != AssocState::kEstablished || !ch.sctp_sid.has_value()) {
-    const std::string label = ch.config.label;
-    if (ch.sctp_sid.has_value()) {
-      const uint16_t sid = *ch.sctp_sid;
-      sid_to_channel_id_.erase(sid);
-      ClearStreamRxState(sid, /*clear_early_rx=*/true);
-    }
-    channels_.erase(it);
-    if (observer_ != nullptr) {
-      observer_->OnSctpDataChannelState(channel_id, label,
-                                        RTC_DATA_CHANNEL_CLOSED);
-    }
-    return RTC_OK;
-  }
-
-  const uint16_t sid = *ch.sctp_sid;
-  const std::string label = ch.config.label;
-  const bool notify_closing = (ch.state != RTC_DATA_CHANNEL_CLOSING);
-  ch.state = RTC_DATA_CHANNEL_CLOSING;
-  if (notify_closing && observer_ != nullptr) {
-    observer_->OnSctpDataChannelState(channel_id, label,
-                                      RTC_DATA_CHANNEL_CLOSING);
-  }
-
-  const auto refreshed_it = channels_.find(channel_id);
-  if (refreshed_it != channels_.end()) {
-    ChannelEntry& cur_ch = refreshed_it->second;
-    if (!cur_ch.outbound_reset_queued && !cur_ch.outbound_reset_done) {
-      cur_ch.outbound_reset_queued = true;
-      EnqueueOutgoingStreamReset(sid, clock_->CurrentTime());
-    }
-    FinalizeChannelCloseIfReady(channel_id);
-  }
-  return RTC_OK;
-}
-
-void SctpDataChannelManager::EnqueueOutgoingStreamReset(uint16_t sid,
-                                                        Timestamp now) {
-  outbound_reset_pending_sids_.insert(sid);
-  if (inflight_outbound_reset_.has_value()) {
-    const auto& cur_sids = inflight_outbound_reset_->sids;
-    if (std::find(cur_sids.begin(), cur_sids.end(), sid) != cur_sids.end()) {
+  void HandleCookieEcho(uint32_t rx_vtag, uint16_t sport, ByteView body, Timestamp now) {
+    if (body.size() != sizeof(SignedCookie))
       return;
+    SignedCookie ck;
+    std::memcpy(&ck, body.data(), sizeof(ck));
+    uint8_t exp[32]{};
+    SignCookie(ck.d, exp);
+    const auto& d = ck.d;
+    if (CRYPTO_memcmp(exp, ck.mac, 32) != 0 || d.magic != kCookieMagic || d.lvtag == 0
+        || d.pvtag == 0 || d.pos == 0 || d.pmis == 0 || d.lvtag != rx_vtag || d.lport != lport
+        || d.rport != sport || (now.IsFinite() && (now < Timestamp::Micros(d.ts_us) || now
+        - Timestamp::Micros(d.ts_us) > TdSec(60))))
+      return;
+    rport = sport;
+    static constexpr uint8_t kAck[4] = {kChunkCookieAck, 0, 0, 4};
+    if (state == AS::kEstablished) {
+      if (d.lvtag == lvtag && d.pvtag == tp.peer_vtag && d.ptsn == tp.peer_init_tsn)
+        return (void)SendPkt(tp.peer_vtag, kAck);
+      std::vector<std::pair<int, std::string>> closed;
+      for (auto it = chans.begin(); it != chans.end();) {
+        if (it->second.open_notified || it->second.state != kDcConn) {
+          if (it->second.state != kDcClosed)
+            closed.emplace_back(it->first, it->second.cfg.label);
+          it = chans.erase(it);
+        } else
+          it->second.sid.reset(), it->second.open_sent = false, it->second.next_ssn = 0, ++it;
+      }
+      lvtag = d.lvtag, next_tsn = linit_tsn = next_reconfig = d.ltsn;
+      acked_tsn = adv_ack = next_tsn - 1, ResetTp();
+      for (auto& [cid, ch] : chans)
+        (ch.cfg.negotiated && ch.cfg.id >= 0) ? (void)(tp.streams[*(ch.sid =
+            uint16_t(ch.cfg.id))].cid = cid) : void();
+      for (const auto& [cid, lbl] : closed)
+        obs->OnSctpDataChannelState(cid, lbl, kDcClosed);
+    } else if (d.lvtag != lvtag)
+      return;
+    AdoptPeer({d.pvtag, d.prwnd, d.ptsn, d.pos, d.pmis, d.prsctp != 0, {}});
+    tp.cookie.clear(), SendPkt(tp.peer_vtag, kAck), OnEstablished(now);
+  }
+  void OnEstablished(Timestamp now) {
+    state = AS::kEstablished;
+    std::vector<int> cids;
+    for (const auto& [cid, _] : chans)
+      cids.push_back(cid);
+    for (int cid : cids)
+      if (auto it = chans.find(cid); it != chans.end())
+        ActivateChan(&it->second, now);
+    FlushTx(now);
+  }
+  void EnqueueUserView(ChannelEntry& c, ByteView d, bool bin, Timestamp t) {
+    static constexpr uint8_t kZeroByte = 0;
+    const bool e = d.empty();
+    const ByteView eff = e ? ByteView(&kZeroByte, 1) : d;
+    EnqueueSctpView(*c.sid, c.cfg.ordered, c.cfg.ordered ? c.next_ssn++ : 0,
+                    e ? (bin ? kPpidBinEmpty : kPpidStrEmpty) : (bin ? kPpidBin : kPpidStr), eff,
+                    c.cfg.max_retransmits, c.cfg.max_packet_lifetime_ms, t);
+  }
+  void EnqueueUser(ChannelEntry& c, const std::vector<uint8_t>& d, bool bin, Timestamp t) {
+    EnqueueUserView(c, ByteView(d.data(), d.size()), bin, t);
+  }
+  void ActivateChan(ChannelEntry* ch, Timestamp now) {
+    if (!ch || ch->state == kDcClosing || ch->state == kDcClosed || state != AS::kEstablished)
+      return;
+    if (ch->sid && *ch->sid >= tp.peer_mis)
+      return EraseChan(ch->cid, true);
+    if (!ch->sid) {
+      if (!(ch->sid = AllocSid()))
+        return;
+      tp.streams[*ch->sid].cid = ch->cid;
     }
-  }
-  if (std::find(queued_outbound_reset_sids_.begin(),
-                queued_outbound_reset_sids_.end(),
-                sid) == queued_outbound_reset_sids_.end()) {
-    queued_outbound_reset_sids_.push_back(sid);
-  }
-  PumpOutboundStreamResetQueue(now);
-}
-
-void SctpDataChannelManager::PumpOutboundStreamResetQueue(Timestamp now) {
-  if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0 ||
-      inflight_outbound_reset_.has_value() ||
-      queued_outbound_reset_sids_.empty()) {
-    return;
-  }
-
-  OutgoingResetReq req;
-  req.req_seq = next_reconfig_seq_++;
-  req.last_assigned_tsn =
-      static_cast<uint32_t>((next_tx_tsn_unwrapped_ - 1) & 0xFFFFFFFFULL);
-  constexpr size_t kMaxSidsPerResetReq = 128;
-  while (!queued_outbound_reset_sids_.empty() &&
-         req.sids.size() < kMaxSidsPerResetReq) {
-    req.sids.push_back(queued_outbound_reset_sids_.front());
-    queued_outbound_reset_sids_.pop_front();
-  }
-  inflight_outbound_reset_ = std::move(req);
-  SendInflightOutboundReset(now);
-}
-
-void SctpDataChannelManager::SendInflightOutboundReset(Timestamp now) {
-  if (!inflight_outbound_reset_.has_value() || peer_vtag_ == 0) {
-    return;
-  }
-  auto& req = *inflight_outbound_reset_;
-  const uint16_t param_len =
-      static_cast<uint16_t>(16 + req.sids.size() * sizeof(uint16_t));
-  const uint16_t chunk_len = static_cast<uint16_t>(4 + param_len);
-
-  std::vector<uint8_t> chunk;
-  chunk.reserve((static_cast<size_t>(chunk_len) + 3u) & ~size_t{3});
-  AppendChunkHeader(kChunkReconfig, 0, chunk_len, &chunk);
-
-  uint8_t hdr[16]{};
-  WriteBigEndian16(hdr, kParamOutgoingSsnResetReq);
-  WriteBigEndian16(hdr + 2, param_len);
-  WriteBigEndian32(hdr + 4, req.req_seq);
-  WriteBigEndian32(hdr + 8, CurrentPeerReconfigRespSeq());
-  WriteBigEndian32(hdr + 12, req.last_assigned_tsn);
-  chunk.insert(chunk.end(), hdr, hdr + sizeof(hdr));
-
-  for (uint16_t sid : req.sids) {
-    uint8_t sid_bytes[2];
-    WriteBigEndian16(sid_bytes, sid);
-    chunk.push_back(sid_bytes[0]);
-    chunk.push_back(sid_bytes[1]);
-  }
-  PadTo4Bytes(&chunk);
-  SendChunksPacket(peer_vtag_, chunk);
-  req.last_sent_at = now;
-  ++req.rtx_count;
-}
-
-void SctpDataChannelManager::SendReconfigResponse(uint32_t resp_seq,
-                                                  uint32_t result) {
-  if (peer_vtag_ == 0) {
-    return;
-  }
-  std::vector<uint8_t> resp;
-  AppendChunkHeader(kChunkReconfig, 0, 16, &resp);
-  uint8_t body[12]{};
-  WriteBigEndian16(body, kParamReconfigResponse);
-  WriteBigEndian16(body + 2, 12);
-  WriteBigEndian32(body + 4, resp_seq);
-  WriteBigEndian32(body + 8, result);
-  resp.insert(resp.end(), body, body + sizeof(body));
-  SendChunksPacket(peer_vtag_, resp);
-}
-
-void SctpDataChannelManager::FinalizeChannelCloseIfReady(int channel_id) {
-  const auto ch_it = channels_.find(channel_id);
-  if (ch_it == channels_.end()) {
-    return;
-  }
-  ChannelEntry& ch = ch_it->second;
-  if (!ch.outbound_reset_done || !ch.inbound_reset_done) {
-    return;
-  }
-
-  const std::string label = ch.config.label;
-  if (ch.sctp_sid.has_value()) {
-    const uint16_t sid = *ch.sctp_sid;
-    outbound_reset_pending_sids_.erase(sid);
-    abandoned_ordered_streams_.erase(sid);
-    const auto sid_it = sid_to_channel_id_.find(sid);
-    if (sid_it != sid_to_channel_id_.end() && sid_it->second == channel_id) {
-      sid_to_channel_id_.erase(sid_it);
-      ClearStreamRxState(sid, /*clear_early_rx=*/true);
+    if (!ch->cfg.negotiated && !ch->open_sent) {
+      const bool ttl = ch->cfg.max_packet_lifetime_ms >= 0, rtx = !ttl
+          && ch->cfg.max_retransmits >= 0;
+      const auto ct = uint8_t((ch->cfg.ordered ? 0u : 0x80u) | (ttl ? 2u : (rtx ? 1u : 0u)));
+      const uint32_t rel = ttl ? uint32_t(ch->cfg.max_packet_lifetime_ms) : (rtx
+          ? uint32_t(ch->cfg.max_retransmits) : 0u);
+      const auto &l = ch->cfg.label, &p = ch->cfg.protocol;
+      ChunkBuilder dcep(kDcepOpen, ct);
+      dcep.buf[2] = 1, dcep.U32(rel).U16(uint16_t(l.size())).U16(uint16_t(p.size()));
+      dcep.Bytes(l.data(), l.size()).Bytes(p.data(), p.size());
+      EnqueueSctp(*ch->sid, true, ch->next_ssn++, kPpidDcep, std::move(dcep.buf), -1, -1, now);
+      ch->open_sent = true;
     }
-  }
-  channels_.erase(ch_it);
-  if (observer_ != nullptr) {
-    observer_->OnSctpDataChannelState(channel_id, label,
-                                      RTC_DATA_CHANNEL_CLOSED);
-  }
-}
-
-std::vector<uint8_t> SctpDataChannelManager::BuildSctpPacketToPort(
-    uint16_t dst_port,
-    uint32_t vtag,
-    ArrayView<const uint8_t> chunks_bytes) const {
-  std::vector<uint8_t> pkt(12 + chunks_bytes.size(), 0);
-  WriteBigEndian16(pkt.data(), local_port_);
-  WriteBigEndian16(pkt.data() + 2, dst_port);
-  WriteBigEndian32(pkt.data() + 4, vtag);
-  if (!chunks_bytes.empty()) {
-    std::memcpy(pkt.data() + 12, chunks_bytes.data(), chunks_bytes.size());
-  }
-  // RFC 4960 第 6.8 节与 RFC 3309：CRC-32c 校验和以小端字节序写入头部偏移 8..11。
-  const uint32_t crc = ComputeSctpPacketCrc32c(pkt);
-  pkt[8] = static_cast<uint8_t>(crc & 0xFFu);
-  pkt[9] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
-  pkt[10] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
-  pkt[11] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
-  return pkt;
-}
-
-std::vector<uint8_t> SctpDataChannelManager::BuildSctpPacket(
-    uint32_t vtag,
-    ArrayView<const uint8_t> chunks_bytes) const {
-  return BuildSctpPacketToPort(remote_port_, vtag, chunks_bytes);
-}
-
-bool SctpDataChannelManager::SendChunksPacketToPort(
-    uint16_t dst_port,
-    uint32_t vtag,
-    ArrayView<const uint8_t> chunks_bytes) {
-  if (observer_ == nullptr || chunks_bytes.empty()) {
-    return false;
-  }
-  const auto wire = BuildSctpPacketToPort(dst_port, vtag, chunks_bytes);
-  return observer_->SendSctpPacketOverDtls(wire);
-}
-
-bool SctpDataChannelManager::SendChunksPacket(
-    uint32_t vtag,
-    ArrayView<const uint8_t> chunks_bytes) {
-  return SendChunksPacketToPort(remote_port_, vtag, chunks_bytes);
-}
-
-void SctpDataChannelManager::SendInitChunk(Timestamp now) {
-  if (local_vtag_ == 0) {
-    InitializeLocalAssociationParams();
-  }
-  std::vector<uint8_t> chunk;
-  // INIT 固定体 16B + Forward-TSN-Supported (4B) + Supported-Extensions (8B, 含对齐) + Chunk 头 (4B) = 32B。
-  AppendChunkHeader(kChunkInit, 0, 32, &chunk);
-  uint8_t body[28]{};
-  WriteBigEndian32(body, local_vtag_);
-  WriteBigEndian32(body + 4, CurrentAdvertisedRwnd());
-  WriteBigEndian16(body + 8, kDefaultMaxStreams);
-  WriteBigEndian16(body + 10, kDefaultMaxStreams);
-  WriteBigEndian32(body + 12, local_initial_tsn_);
-  WriteBigEndian16(body + 16, kParamForwardTsnSupported);
-  WriteBigEndian16(body + 18, 4);
-  WriteBigEndian16(body + 20, kParamSupportedExtensions);
-  WriteBigEndian16(body + 22, 6);
-  body[24] = kChunkReconfig;
-  body[25] = kChunkForwardTsn;
-  chunk.insert(chunk.end(), body, body + sizeof(body));
-  SendChunksPacket(0, chunk);
-  last_handshake_tx_ = now;
-}
-
-void SctpDataChannelManager::HandleInitChunk(
-    uint16_t src_port,
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  if (chunk_body.size() < 16) {
-    return;
-  }
-  const uint32_t init_tag = ReadBigEndian32(chunk_body.data());
-  const uint32_t peer_arwnd = ReadBigEndian32(chunk_body.data() + 4);
-  const uint16_t peer_os = ReadBigEndian16(chunk_body.data() + 8);
-  const uint16_t peer_mis = ReadBigEndian16(chunk_body.data() + 10);
-  const uint32_t peer_init_tsn = ReadBigEndian32(chunk_body.data() + 12);
-  if (init_tag == 0 || peer_os == 0 || peer_mis == 0) {
-    return;
-  }
-
-  bool prsctp = false;
-  size_t off = 16;
-  while (off + 4 <= chunk_body.size()) {
-    const uint16_t ptype = ReadBigEndian16(chunk_body.data() + off);
-    const uint16_t plen = ReadBigEndian16(chunk_body.data() + off + 2);
-    if (plen < 4 || off + plen > chunk_body.size()) {
-      break;
+    const int cid = ch->cid;
+    ch->state = kDcOpen;
+    if (!std::exchange(ch->open_notified, true))
+      obs->OnSctpDataChannelState(cid, ch->cfg.label, kDcOpen);
+    const auto it = chans.find(cid);
+    if (it == chans.end() || it->second.state != kDcOpen || !it->second.sid)
+      return;
+    auto& act = it->second;
+    const size_t max_sz = MaxMsg();
+    while (!act.pend_msgs.empty()) {
+      auto [pl, bin, qat] = std::move(act.pend_msgs.front());
+      act.pend_msgs.pop_front(), SubClamp(&act.pend_bytes, pl.size());
+      if (pl.size() <= max_sz)
+        EnqueueUser(act, std::move(pl), bin, qat.IsFinite() ? qat : now);
     }
-    if (ptype == kParamForwardTsnSupported) {
-      prsctp = true;
-    } else if (ptype == kParamSupportedExtensions && plen > 4) {
-      for (size_t k = 4; k < plen; ++k) {
-        if (chunk_body[off + k] == kChunkForwardTsn) {
-          prsctp = true;
+    FlushTx(now);
+  }
+  void EnqueueSctpView(uint16_t sid, bool ord, uint16_t ssn, uint32_t ppid, ByteView data,
+      int32_t max_rtx, int32_t max_ttl, Timestamp now) {
+    if (tp.out_q.empty())
+      tp.base_tsn = tp.unsent_tsn = next_tsn;
+    std::shared_ptr<std::vector<uint8_t>> slab;
+    uint32_t base_off = 0;
+    if (data.size() > 65536) {
+      slab = AcquireSlab(data.size());
+      slab->assign(data.begin(), data.end());
+    } else {
+      if (!cur_slab || cur_slab->size() + data.size() > 65536) {
+        if (cur_slab && cur_slab.use_count() == 1 && free_slabs.size() < 16) {
+          cur_slab->clear();
+        } else {
+          cur_slab = AcquireSlab(65536);
         }
       }
+      base_off = uint32_t(cur_slab->size());
+      cur_slab->insert(cur_slab->end(), data.begin(), data.end());
+      slab = cur_slab;
     }
-    off += (static_cast<size_t>(plen) + 3u) & ~size_t{3};
-  }
-
-  if (local_vtag_ == 0) {
-    InitializeLocalAssociationParams();
-  }
-
-  // RFC 4960 第 5.2.2 节：若关联已建立，不修改当前 TCB，生成新的临时 VTag/TSN 封入签名 Cookie。
-  uint32_t resp_local_vtag = local_vtag_;
-  uint32_t resp_local_tsn = local_initial_tsn_;
-  if (assoc_state_ == AssocState::kEstablished &&
-      (init_tag != peer_vtag_ || peer_init_tsn != peer_initial_tsn_)) {
-    do {
-      resp_local_vtag = GenerateNonZeroRandom32();
-    } while (resp_local_vtag == local_vtag_);
-    resp_local_tsn = GenerateNonZeroRandom32();
-  }
-
-  const uint16_t ack_os = std::min<uint16_t>(kDefaultMaxStreams, peer_mis);
-  const uint16_t ack_mis = kDefaultMaxStreams;
-
-  // 构造带 HMAC-SHA256 签名与时间戳的状态 Cookie (0x0007, TLV 长度 80B)。
-  constexpr uint16_t kCookieParamLen = static_cast<uint16_t>(4 + kCookieTotalBytes);
-  constexpr uint16_t kInitAckLen = 4 + 16 + kCookieParamLen + 4 + 6;
-  std::vector<uint8_t> chunk;
-  chunk.reserve(112);
-  AppendChunkHeader(kChunkInitAck, 0, kInitAckLen, &chunk);
-
-  uint8_t fixed[16]{};
-  WriteBigEndian32(fixed, resp_local_vtag);
-  WriteBigEndian32(fixed + 4, CurrentAdvertisedRwnd());
-  WriteBigEndian16(fixed + 8, ack_os);
-  WriteBigEndian16(fixed + 10, ack_mis);
-  WriteBigEndian32(fixed + 12, resp_local_tsn);
-  chunk.insert(chunk.end(), fixed, fixed + sizeof(fixed));
-
-  uint8_t cookie_param[4 + kCookieTotalBytes]{};
-  WriteBigEndian16(cookie_param, kParamStateCookie);
-  WriteBigEndian16(cookie_param + 2, kCookieParamLen);
-  uint8_t* cdata = cookie_param + 4;
-  const int64_t cookie_ts_us = now.IsFinite() ? now.us() : 0;
-  WriteBigEndian32(cdata + 0, kStateCookieMagic);
-  WriteBigEndian64(cdata + 4, static_cast<uint64_t>(cookie_ts_us));
-  WriteBigEndian32(cdata + 12, resp_local_vtag);
-  WriteBigEndian32(cdata + 16, resp_local_tsn);
-  WriteBigEndian32(cdata + 20, init_tag);
-  WriteBigEndian32(cdata + 24, peer_init_tsn);
-  WriteBigEndian32(cdata + 28, peer_arwnd);
-  WriteBigEndian16(cdata + 32, peer_os);
-  WriteBigEndian16(cdata + 34, peer_mis);
-  WriteBigEndian16(cdata + 36, local_port_);
-  WriteBigEndian16(cdata + 38, src_port);
-  WriteBigEndian32(cdata + 40, prsctp ? 1u : 0u);
-
-  unsigned int mac_len = 0;
-  HMAC(EVP_sha256(), cookie_hmac_key_.data(),
-       static_cast<int>(cookie_hmac_key_.size()), cdata, kCookieDataBytes,
-       cdata + kCookieDataBytes, &mac_len);
-  chunk.insert(chunk.end(), cookie_param, cookie_param + sizeof(cookie_param));
-
-  uint8_t ext_params[12]{};
-  WriteBigEndian16(ext_params, kParamForwardTsnSupported);
-  WriteBigEndian16(ext_params + 2, 4);
-  WriteBigEndian16(ext_params + 4, kParamSupportedExtensions);
-  WriteBigEndian16(ext_params + 6, 6);
-  ext_params[8] = kChunkReconfig;
-  ext_params[9] = kChunkForwardTsn;
-  chunk.insert(chunk.end(), ext_params, ext_params + sizeof(ext_params));
-
-  SendChunksPacketToPort(src_port, init_tag, chunk);
-}
-
-void SctpDataChannelManager::HandleInitAckChunk(
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  if (assoc_state_ != AssocState::kCookieWait || chunk_body.size() < 16) {
-    return;
-  }
-  const uint32_t init_tag = ReadBigEndian32(chunk_body.data());
-  const uint32_t peer_arwnd = ReadBigEndian32(chunk_body.data() + 4);
-  const uint16_t peer_os = ReadBigEndian16(chunk_body.data() + 8);
-  const uint16_t peer_mis = ReadBigEndian16(chunk_body.data() + 10);
-  const uint32_t peer_init_tsn = ReadBigEndian32(chunk_body.data() + 12);
-  if (init_tag == 0 || peer_os == 0 || peer_mis == 0) {
-    return;
-  }
-
-  std::vector<uint8_t> cookie;
-  bool prsctp = false;
-  size_t off = 16;
-  while (off + 4 <= chunk_body.size()) {
-    const uint16_t ptype = ReadBigEndian16(chunk_body.data() + off);
-    const uint16_t plen = ReadBigEndian16(chunk_body.data() + off + 2);
-    if (plen < 4 || off + plen > chunk_body.size()) {
-      break;
+    const uint64_t mid = next_msg_id++;
+    const size_t tot = data.size(), nf = std::max<size_t>(1, (tot + kMaxFrag - 1) / kMaxFrag);
+    for (size_t i = 0, off = 0; i < nf; ++i) {
+      const size_t len = std::min(kMaxFrag, tot - off);
+      const auto fl = uint8_t((ord ? 0u : kFlagUnord) | (i == 0 ? kFlagBegin : 0u) | (i + 1 == nf
+          ? kFlagEnd : 0u));
+      tp.out_buf += len;
+      tp.pr_cnt += (max_rtx >= 0 || max_ttl >= 0) ? 1 : 0;
+      tp.out_q.push_back({mid, uint32_t(next_tsn++), ppid, 0, 0, uint32_t(base_off + off),
+                          uint32_t(len), sid, uint16_t(ord ? ssn : 0), fl, slab, ord, false, false,
+                          false, false, false, max_rtx, max_ttl, now});
+      off += len;
     }
-    if (ptype == kParamStateCookie && plen > 4 && plen <= 1024) {
-      cookie.assign(chunk_body.data() + off + 4,
-                    chunk_body.data() + off + plen);
-    } else if (ptype == kParamForwardTsnSupported) {
-      prsctp = true;
-    } else if (ptype == kParamSupportedExtensions && plen > 4) {
-      for (size_t k = 4; k < plen; ++k) {
-        if (chunk_body[off + k] == kChunkForwardTsn) {
-          prsctp = true;
+  }
+  void EnqueueSctp(uint16_t sid, bool ord, uint16_t ssn, uint32_t ppid,
+      const std::vector<uint8_t>& data, int32_t max_rtx, int32_t max_ttl, Timestamp now) {
+    EnqueueSctpView(sid, ord, ssn, ppid, ByteView(data.data(), data.size()), max_rtx, max_ttl, now);
+  }
+  void FlushTx(Timestamp now, bool allow_fast = false) {
+    if (state != AS::kEstablished || tp.peer_vtag == 0)
+      return;
+    if (tp.in_flush)
+      return (void)(tp.re_flush = true, tp.re_fast |= allow_fast);
+    tp.in_flush = true;
+    for (bool fast_flag = allow_fast;;) {
+      tp.re_flush = false;
+      CheckAbandoned(now);
+      if (state != AS::kEstablished || tp.peer_vtag == 0)
+        break;
+      bundle_buf.resize(12);
+      const uint32_t vtag = tp.peer_vtag;
+      bool fast_open = std::exchange(fast_flag, false);
+      auto flush_b = [&]() {
+        if (bundle_buf.size() > 12) {
+          SealPacket(lport, rport, vtag, &bundle_buf);
+          obs->SendSctpPacketOverDtls(bundle_buf);
+          bundle_buf.resize(12), fast_open = false;
+        }
+        return state == AS::kEstablished && tp.peer_vtag == vtag;
+      };
+      auto emit = [&](OutChunk& ch) {
+        const size_t wlen = 16 + ch.len, plen = (wlen + 3u) & ~size_t{3};
+        if ((bundle_buf.size() > 12 && bundle_buf.size() + plen > kMaxPkt && !flush_b())
+            || (tp.flt > 0 && (tp.flt + wlen > tp.peer_rwnd || (!(fast_open && ch.need_rtx)
+            && tp.flt + wlen > tp.cwnd))))
+          return false;
+        const size_t off = bundle_buf.size();
+        bundle_buf.resize(off + plen, 0);
+        uint8_t* dst = bundle_buf.data() + off;
+        const bool tail_or_win = (ch.tsn + 1u == uint32_t(next_tsn)) ||
+                                 (tp.flt + wlen + kMaxPkt > std::min(tp.cwnd, size_t{tp.peer_rwnd}));
+        dst[0] = kChunkData;
+        dst[1] = uint8_t(ch.flags | (((ch.flags & kFlagEnd) && tail_or_win) ? kFlagImmSack : 0u));
+        Wr16(dst + 2, uint16_t(wlen)), Wr32(dst + 4, ch.tsn), Wr16(dst + 8, ch.sid);
+        Wr16(dst + 10, ch.ssn), Wr32(dst + 12, ch.ppid);
+        ch.len > 0 ? (void)std::memcpy(dst + 16, ch.slab->data() + ch.off, ch.len) : void();
+        tp.flt += std::exchange(ch.flt, true) ? 0 : wlen;
+        ch.need_rtx = false, ch.sent_at = now, ++ch.tx_cnt, RefreshT3(now, false);
+        return true;
+      };
+      bool blocked = false;
+      if (tp.has_rtx_pend) {
+        bool still = false;
+        for (int64_t t = tp.base_tsn; (t = std::max(t, tp.base_tsn)) < tp.unsent_tsn
+            && t < next_tsn; ++t) {
+          auto& ch = tp.out_q[size_t(t - tp.base_tsn)];
+          (!ch.acked && !ch.abandoned && ch.need_rtx && (blocked || !emit(ch))) ? (void)(still =
+              blocked = true) : void();
+        }
+        tp.has_rtx_pend = still;
+      }
+      while (!blocked && (tp.unsent_tsn = std::max(tp.unsent_tsn, tp.base_tsn)) < next_tsn) {
+        auto& ch = tp.out_q[size_t(tp.unsent_tsn - tp.base_tsn)];
+        const int64_t em = tp.unsent_tsn;
+        if (!ch.acked && !ch.abandoned && ch.tx_cnt == 0 && !emit(ch))
+          break;
+        tp.unsent_tsn += (tp.unsent_tsn == em) ? 1 : 0;
+      }
+      flush_b();
+      fast_flag |= std::exchange(tp.re_fast, false);
+      if (!tp.re_flush || state != AS::kEstablished || tp.peer_vtag == 0)
+        break;
+    }
+    tp.in_flush = false;
+  }
+  void SendFwdTsn(Timestamp now) {
+    if (!tp.prsctp || tp.peer_vtag == 0 || adv_ack <= acked_tsn)
+      return;
+    ChunkBuilder cb(kChunkFwdTsn);
+    cb.U32(uint32_t(adv_ack));
+    size_t n = 0;
+    for (const auto& [sid, rec] : tp.ab_streams)
+      (rec.second > acked_tsn && n++ < 256) ? (void)cb.U16(sid).U16(rec.first) : void();
+    SendPkt(tp.peer_vtag, cb.Finish());
+    tp.ftsn_tx = now, tp.dup_sack_adv = 0, RefreshT3(now, false);
+  }
+  void CheckAbandoned(Timestamp now) {
+    if (!tp.prsctp)
+      return;
+    if (tp.pr_cnt > 0) {
+      std::set<uint64_t> ab;
+      for (const auto& ch : tp.out_q)
+        (!ch.acked && !ch.abandoned && ((ch.max_rtx >= 0 && ch.need_rtx
+            && ch.tx_cnt > uint32_t(ch.max_rtx)) || (ch.max_ttl_ms >= 0 && ch.created_at.IsFinite()
+            && now.IsFinite() && (now - ch.created_at).ms() >= ch.max_ttl_ms)))
+            ? (void)ab.insert(ch.msg_id) : void();
+      for (auto& ch : tp.out_q)
+        (!ch.abandoned && ab.count(ch.msg_id) > 0) ? (ch.abandoned = true, ch.need_rtx = false,
+            Unflight(ch)) : void();
+    }
+    const int64_t prev = adv_ack;
+    while (!tp.out_q.empty()) {
+      const auto& f = tp.out_q.front();
+      if (tp.base_tsn > adv_ack && !f.acked && !f.abandoned)
+        break;
+      if (tp.base_tsn > adv_ack) {
+        adv_ack = tp.base_tsn;
+        if (f.abandoned && f.ordered) {
+          const auto it = tp.ab_streams.find(f.sid);
+          const uint16_t ssn = (it == tp.ab_streams.end() || int16_t(it->second.first
+              - f.ssn) <= 0) ? f.ssn : it->second.first;
+          tp.ab_streams[f.sid] = {ssn, -2};
         }
       }
+      PopOut();
     }
-    off += (static_cast<size_t>(plen) + 3u) & ~size_t{3};
+    if (prev < adv_ack) {
+      for (auto& [_, r] : tp.ab_streams)
+        r.second = (r.second == -2) ? adv_ack : r.second;
+      SendFwdTsn(now);
+    }
   }
-  if (cookie.empty()) {
-    return;
-  }
-
-  peer_vtag_ = init_tag;
-  peer_rwnd_ = peer_arwnd;
-  negotiated_mis_ = std::min<uint16_t>(kDefaultMaxStreams, peer_os);
-  peer_mis_ = std::min<uint16_t>(kDefaultMaxStreams, peer_mis);
-  peer_supports_prsctp_ = prsctp;
-  peer_initial_tsn_ = peer_init_tsn;
-  peer_cum_tsn_ack_unwrapped_ = static_cast<int64_t>(peer_init_tsn) - 1;
-  has_peer_initial_tsn_ = true;
-
-  pending_cookie_ = std::move(cookie);
-  assoc_state_ = AssocState::kCookieEchoed;
-  handshake_rtx_count_ = 0;
-
-  std::vector<uint8_t> echo_chunk;
-  AppendChunkHeader(kChunkCookieEcho, 0,
-                    static_cast<uint16_t>(4 + pending_cookie_.size()),
-                    &echo_chunk);
-  echo_chunk.insert(echo_chunk.end(), pending_cookie_.begin(),
-                    pending_cookie_.end());
-  PadTo4Bytes(&echo_chunk);
-  SendChunksPacket(peer_vtag_, echo_chunk);
-  last_handshake_tx_ = now;
-}
-
-void SctpDataChannelManager::HandleCookieEchoChunk(
-    uint32_t rx_vtag,
-    uint16_t src_port,
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  if (chunk_body.size() != kCookieTotalBytes) {
-    return;
-  }
-
-  unsigned char expected_mac[kCookieHmacBytes]{};
-  unsigned int mac_len = 0;
-  HMAC(EVP_sha256(), cookie_hmac_key_.data(),
-       static_cast<int>(cookie_hmac_key_.size()), chunk_body.data(),
-       kCookieDataBytes, expected_mac, &mac_len);
-  if (mac_len != kCookieHmacBytes ||
-      CRYPTO_memcmp(expected_mac, chunk_body.data() + kCookieDataBytes,
-                    kCookieHmacBytes) != 0) {
-    RTC_LOG(kWarning) << "Dropped SCTP COOKIE-ECHO with invalid HMAC";
-    return;
-  }
-
-  const uint8_t* cdata = chunk_body.data();
-  const uint32_t c_magic = ReadBigEndian32(cdata + 0);
-  const int64_t c_ts_us = static_cast<int64_t>(ReadBigEndian64(cdata + 4));
-  const uint32_t c_local_vtag = ReadBigEndian32(cdata + 12);
-  const uint32_t c_local_tsn = ReadBigEndian32(cdata + 16);
-  const uint32_t c_peer_vtag = ReadBigEndian32(cdata + 20);
-  const uint32_t c_peer_tsn = ReadBigEndian32(cdata + 24);
-  const uint32_t c_peer_rwnd = ReadBigEndian32(cdata + 28);
-  const uint16_t c_peer_os = ReadBigEndian16(cdata + 32);
-  const uint16_t c_peer_mis = ReadBigEndian16(cdata + 34);
-  const uint16_t c_local_port = ReadBigEndian16(cdata + 36);
-  const uint16_t c_remote_port = ReadBigEndian16(cdata + 38);
-  const bool c_prsctp = ReadBigEndian32(cdata + 40) != 0u;
-
-  if (c_magic != kStateCookieMagic || c_local_vtag == 0 || c_peer_vtag == 0 ||
-      c_peer_os == 0 || c_peer_mis == 0 || c_local_vtag != rx_vtag ||
-      c_local_port != local_port_ || c_remote_port != src_port) {
-    return;
-  }
-
-  if (now.IsFinite()) {
-    const TimeDelta age = now - Timestamp::Micros(c_ts_us);
-    if (age < TimeDelta::Zero() || age > kMaxCookieLifetime) {
-      RTC_LOG(kWarning) << "Dropped expired SCTP State Cookie";
+  void SendOutReset(Timestamp now) {
+    if (!tp.inflight_reset || tp.peer_vtag == 0)
       return;
+    auto& r = *tp.inflight_reset;
+    const auto plen = uint16_t(16 + r.sids.size() * 2);
+    ChunkBuilder cb(kChunkReconfig);
+    cb.U16(kParamOutReset).U16(plen).U32(r.seq);
+    cb.U32(tp.last_reconfig_seq.value_or(tp.peer_init_tsn - 1u)).U32(r.last_tsn);
+    for (uint16_t sid : r.sids)
+      cb.U16(sid);
+    SendPkt(tp.peer_vtag, cb.Finish());
+    r.sent_at = now, ++r.rtx_cnt;
+  }
+  void PumpReset(Timestamp now) {
+    if (state != AS::kEstablished || tp.peer_vtag == 0 || tp.inflight_reset || tp.reset_q.empty())
+      return;
+    OutResetReq r{next_reconfig++, uint32_t(next_tsn - 1), 0, {}};
+    while (!tp.reset_q.empty() && r.sids.size() < 128)
+      r.sids.push_back(tp.reset_q.front()), tp.reset_q.pop_front();
+    tp.inflight_reset = std::move(r);
+    SendOutReset(now);
+  }
+  void EraseIfDone(int cid) {
+    const auto i = chans.find(cid);
+    if (i != chans.end() && i->second.out_reset_done && i->second.in_reset_done)
+      EraseChan(cid, true);
+  }
+  void StartOutClose(int cid, Timestamp now) {
+    auto it = chans.find(cid);
+    if (it == chans.end() || !it->second.sid)
+      return;
+    const uint16_t sid = *it->second.sid;
+    const bool notify = (it->second.state != kDcClosing && it->second.state != kDcClosed);
+    it->second.state = kDcClosing, it->second.pend_msgs.clear(), it->second.pend_bytes = 0;
+    const std::string lbl = it->second.cfg.label;
+    notify ? obs->OnSctpDataChannelState(cid, lbl, kDcClosing) : void();
+    if (auto cur = chans.find(cid); cur != chans.end()) {
+      if (!cur->second.out_reset_q && !cur->second.out_reset_done) {
+        cur->second.out_reset_q = true;
+        !IsSidResetPending(sid) ? tp.reset_q.push_back(sid) : void();
+        PumpReset(now);
+      }
+      EraseIfDone(cid);
     }
   }
-
-  remote_port_ = src_port;
-
-  // RFC 4960 第 5.2.4 节：区分重复 COOKIE-ECHO 与对端关联重启（Association Restart）。
-  if (assoc_state_ == AssocState::kEstablished) {
-    if (c_local_vtag == local_vtag_ && c_peer_vtag == peer_vtag_ &&
-        c_peer_tsn == peer_initial_tsn_) {
-      std::vector<uint8_t> ack_chunk;
-      AppendChunkHeader(kChunkCookieAck, 0, 4, &ack_chunk);
-      SendChunksPacket(peer_vtag_, ack_chunk);
-      return;
+  void FinishOutReset(std::vector<uint16_t> sids, bool rst_ssn, bool force_in, Timestamp now) {
+    tp.inflight_reset.reset();
+    std::vector<int> ready;
+    for (uint16_t sid : sids) {
+      tp.ab_streams.erase(sid);
+      for (auto& [cid, ch] : chans)
+        if (ch.sid && *ch.sid == sid && (force_in || !ch.out_reset_done))
+          ch.out_reset_done = true, ch.in_reset_done |= force_in, ch.next_ssn = rst_ssn ? 0
+              : ch.next_ssn, ch.in_reset_done ? ready.push_back(cid) : void();
     }
-
-    std::vector<std::pair<int, std::string>> restarted_channels;
-    for (auto ch_it = channels_.begin(); ch_it != channels_.end();) {
-      if (ch_it->second.open_notified ||
-          ch_it->second.state != RTC_DATA_CHANNEL_CONNECTING) {
-        if (ch_it->second.state != RTC_DATA_CHANNEL_CLOSED) {
-          restarted_channels.emplace_back(ch_it->first,
-                                          ch_it->second.config.label);
+    for (int cid : ready)
+      EraseChan(cid, true);
+    PumpReset(now);
+  }
+  void SendReconfigResp(uint32_t seq, uint32_t res) {
+    tp.peer_vtag != 0 ? (void)SendPkt(tp.peer_vtag,
+        ChunkBuilder(kChunkReconfig).U16(kParamReconfigResp).U16(12).U32(seq).U32(res).Finish())
+        : void();
+  }
+  void ExecInReset(const std::vector<uint16_t>& sids, Timestamp now) {
+    for (uint16_t sid : sids) {
+      if (sid >= tp.neg_mis)
+        continue;
+      int cid = -1;
+      if (auto sit = tp.streams.find(sid); sit != tp.streams.end())
+        cid = std::exchange(sit->second.cid, -1);
+      ClearStreamRx(sid, true);
+      if (const auto cit = cid >= 0 ? chans.find(cid) : chans.end(); cit != chans.end()) {
+        cit->second.in_reset_done = true;
+        (!cit->second.out_reset_q && !cit->second.out_reset_done) ? StartOutClose(cid, now)
+            : EraseIfDone(cid);
+      }
+    }
+  }
+  void CheckPendInReset(Timestamp now) {
+    if (!tp.pend_in_reset || !tp.has_peer_tsn || tp.cum_ack < std::get<1>(*tp.pend_in_reset))
+      return;
+    auto [seq, _, sids] = std::move(*tp.pend_in_reset);
+    tp.pend_in_reset.reset(), tp.last_reconfig_seq = seq;
+    SendReconfigResp(seq, kReconfigDone), ExecInReset(sids, now);
+  }
+  void HandleReconfig(ByteView body, Timestamp now) {
+    if (state != AS::kEstablished || !tp.has_peer_tsn)
+      return;
+    for (size_t off = 0; off + 4 <= body.size();) {
+      const uint16_t pt = Rd16(body.data() + off), pl = Rd16(body.data() + off + 2);
+      if (pl < 4 || off + pl > body.size())
+        break;
+      if (pt == kParamOutReset && pl >= 16) {
+        const uint32_t seq = Rd32(body.data() + off + 4), rtsn = Rd32(body.data() + off + 12);
+        std::vector<uint16_t> sids;
+        if (pl == 16)
+          for (const auto& [sk, _] : tp.streams)
+            sk < tp.neg_mis ? sids.push_back(sk) : void();
+        for (size_t s = off + 16; s + 2 <= off + pl; s += 2)
+          if (const uint16_t sid = Rd16(body.data() + s); sid < tp.neg_mis)
+            sids.push_back(sid);
+        if (tp.pend_in_reset && seq == std::get<0>(*tp.pend_in_reset))
+          tp.cum_ack >= std::get<1>(*tp.pend_in_reset) ? CheckPendInReset(now)
+              : SendReconfigResp(seq, kReconfigInProg);
+        else if (tp.last_reconfig_seq && seq == *tp.last_reconfig_seq)
+          SendReconfigResp(seq, kReconfigDone);
+        else if (!tp.last_reconfig_seq || int32_t(seq - *tp.last_reconfig_seq) > 0) {
+          if (const auto d = int32_t(rtsn - uint32_t(tp.cum_ack)); d <= 1048576)
+            tp.pend_in_reset = {seq, tp.cum_ack + std::max<int32_t>(0, d), std::move(sids)}, d > 0
+                ? SendReconfigResp(seq, kReconfigInProg) : CheckPendInReset(now);
         }
-        ch_it = channels_.erase(ch_it);
-      } else {
-        ch_it->second.sctp_sid.reset();
-        ch_it->second.open_sent = false;
-        ch_it->second.next_tx_ssn = 0;
-        ++ch_it;
+      } else if (pt == kParamReconfigResp && pl >= 12 && tp.inflight_reset && Rd32(body.data()
+          + off + 4) == tp.inflight_reset->seq) {
+        const uint32_t res = Rd32(body.data() + off + 8);
+        res == kReconfigInProg ? (void)(tp.inflight_reset->sent_at = now,
+            tp.inflight_reset->rtx_cnt = 1) : FinishOutReset(std::move(tp.inflight_reset->sids),
+            res == kReconfigNoop || res == kReconfigDone, false, now);
       }
-    }
-
-    ResetAssociationTransportState();
-    local_vtag_ = c_local_vtag;
-    local_initial_tsn_ = c_local_tsn;
-    next_tx_tsn_unwrapped_ = static_cast<int64_t>(local_initial_tsn_);
-    last_acked_tx_tsn_unwrapped_ = next_tx_tsn_unwrapped_ - 1;
-    advanced_peer_ack_point_unwrapped_ = last_acked_tx_tsn_unwrapped_;
-    next_reconfig_seq_ = local_initial_tsn_;
-
-    for (auto& [cid, ch] : channels_) {
-      if (ch.config.negotiated && ch.config.id >= 0) {
-        const uint16_t sid = static_cast<uint16_t>(ch.config.id);
-        ch.sctp_sid = sid;
-        sid_to_channel_id_[sid] = cid;
-      }
-    }
-
-    if (observer_ != nullptr) {
-      for (const auto& [cid, label] : restarted_channels) {
-        observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSED);
-      }
-    }
-  } else if (c_local_vtag != local_vtag_) {
-    return;
-  }
-
-  peer_vtag_ = c_peer_vtag;
-  peer_rwnd_ = c_peer_rwnd;
-  negotiated_mis_ = std::min<uint16_t>(kDefaultMaxStreams, c_peer_os);
-  peer_mis_ = std::min<uint16_t>(kDefaultMaxStreams, c_peer_mis);
-  peer_supports_prsctp_ = c_prsctp;
-  peer_initial_tsn_ = c_peer_tsn;
-  peer_cum_tsn_ack_unwrapped_ = static_cast<int64_t>(c_peer_tsn) - 1;
-  has_peer_initial_tsn_ = true;
-  pending_cookie_.clear();
-
-  std::vector<uint8_t> ack_chunk;
-  AppendChunkHeader(kChunkCookieAck, 0, 4, &ack_chunk);
-  SendChunksPacket(peer_vtag_, ack_chunk);
-
-  OnAssociationEstablished(now);
-}
-
-void SctpDataChannelManager::HandleCookieAckChunk(Timestamp now) {
-  if (assoc_state_ == AssocState::kCookieEchoed) {
-    pending_cookie_.clear();
-    OnAssociationEstablished(now);
-  }
-}
-
-void SctpDataChannelManager::OnAssociationEstablished(Timestamp now) {
-  assoc_state_ = AssocState::kEstablished;
-  RTC_LOG(kInfo) << "SCTP association established (local_port=" << local_port_
-                 << ", remote_port=" << remote_port_
-                 << ", role="
-                 << (dtls_role_ == DtlsRole::kClient ? "client" : "server")
-                 << ", pr_sctp=" << (peer_supports_prsctp_ ? "on" : "off")
-                 << ")";
-
-  std::vector<int> existing_cids;
-  existing_cids.reserve(channels_.size());
-  for (const auto& [cid, ch] : channels_) {
-    (void)ch;
-    existing_cids.push_back(cid);
-  }
-  for (int cid : existing_cids) {
-    const auto it = channels_.find(cid);
-    if (it != channels_.end()) {
-      ActivateChannelIfReady(&it->second, now);
+      off += (size_t{pl} + 3u) & ~size_t{3};
     }
   }
-  FlushTransmitQueue(now);
-}
-
-void SctpDataChannelManager::ActivateChannelIfReady(ChannelEntry* ch,
-                                                    Timestamp now) {
-  if (ch == nullptr || ch->state == RTC_DATA_CHANNEL_CLOSING ||
-      ch->state == RTC_DATA_CHANNEL_CLOSED ||
-      assoc_state_ != AssocState::kEstablished) {
-    return;
+  void AdvSeenCumAck() {
+    while (!tp.seen_tsns.empty() && *tp.seen_tsns.begin() <= tp.cum_ack + 1)
+      tp.cum_ack = std::max(tp.cum_ack, *tp.seen_tsns.begin()),
+          tp.seen_tsns.erase(tp.seen_tsns.begin());
   }
-  if (ch->sctp_sid.has_value() && *ch->sctp_sid >= peer_mis_) {
-    const int cid = ch->channel_id;
-    const std::string label = ch->config.label;
-    sid_to_channel_id_.erase(*ch->sctp_sid);
-    channels_.erase(cid);
-    if (observer_ != nullptr) {
-      observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSED);
+  void HandleData(uint8_t flags, ByteView body, Timestamp now) {
+    if (state != AS::kEstablished || body.size() <= 12)
+      return;
+    const uint32_t tsn = Rd32(body.data()), ppid = Rd32(body.data() + 8);
+    const uint16_t sid = Rd16(body.data() + 4), ssn = Rd16(body.data() + 6);
+    if (sid >= tp.neg_mis)
+      return;
+    const auto user = body.subview(12, body.size() - 12);
+    const int64_t base = tp.has_peer_tsn ? tp.cum_ack : (int64_t{tsn} - 1);
+    const auto td = int32_t(tsn - uint32_t(base));
+    const int64_t uw = base + td;
+    const bool unord = (flags & kFlagUnord) != 0u;
+    const auto sit = tp.streams.find(sid);
+    const auto sd = int16_t(ssn - uint16_t(sit != tp.streams.end() ? sit->second.next_ssn : 0));
+    if ((tp.has_peer_tsn && (td <= 0 || tp.seen_tsns.count(uw) > 0)) || td > 32768 || (!(td == 1
+        && tp.rx_bytes == 0 && user.size() <= kDefRwnd) && (tp.rx_bytes + user.size()
+        + 64 > kDefRwnd || tp.seen_tsns.size() >= 16384 || tp.rx_frags.size() >= 8192)) || (!unord
+        && (sd >= 16384 || (sd > 0 && sit != tp.streams.end()
+        && sit->second.ord_ready.size() >= 1024))) || (ppid != kPpidDcep && sit != tp.streams.end()
+        && sit->second.cid < 0 && sit->second.early_rx.size() >= 32))
+      return tp.has_peer_tsn ? (void)(tp.sack_needed = true, tp.pkts_since_sack = 2) : void();
+    if (!tp.has_peer_tsn)
+      tp.peer_init_tsn = tsn, tp.cum_ack = base, tp.has_peer_tsn = true;
+    tp.sack_needed = true, ++tp.pkts_since_sack;
+    if (td == 1 && tp.seen_tsns.empty() && tp.rx_frags.empty() && (flags & kFlagBE) == kFlagBE) {
+      tp.cum_ack = uw;
+      std::vector<uint8_t> out;
+      if (ppid != kPpidStrEmpty && ppid != kPpidBinEmpty)
+        out.assign(user.begin(), user.end());
+      return DeliverReassembled(sid, ssn, ppid, unord, std::move(out)), CheckPendInReset(now);
     }
-    return;
+    uw == tp.cum_ack + 1 ? (void)(tp.cum_ack = uw) : (void)tp.seen_tsns.insert(uw);
+    AdvSeenCumAck();
+    auto next = tp.rx_frags.lower_bound(uw);
+    if ((next != tp.rx_frags.end() && next->first == uw) || (next != tp.rx_frags.begin()
+        && std::prev(next)->second.end_tsn >= uw))
+      return CheckPendInReset(now);
+    auto try_join = [](InFrag& a, int64_t bs, int64_t be, uint16_t bsid, uint16_t bssn, uint8_t bfl,
+        ByteView bd) {
+      const bool un = (a.flags & kFlagUnord) != 0u;
+      if (a.end_tsn + 1 != bs || (a.flags & kFlagEnd) || (bfl & kFlagBegin) || a.sid != bsid
+          || un != ((bfl & kFlagUnord) != 0u) || (!un && a.ssn != bssn) || a.data.size()
+          + bd.size() > kDefRwnd)
+        return false;
+      return a.end_tsn = be, a.flags |= (bfl & kFlagEnd), a.data.insert(a.data.end(), bd.begin(),
+          bd.end()), true;
+    };
+    std::map<int64_t, InFrag>::iterator cur;
+    if (next != tp.rx_frags.begin() && try_join(std::prev(next)->second, uw, uw, sid, ssn, flags,
+        user))
+      cur = std::prev(next), tp.rx_bytes += user.size();
+    else {
+      cur = tp.rx_frags.emplace(uw, InFrag{uw, sid, ssn, ppid, flags, {}}).first;
+      if ((flags & kFlagBE) == kFlagBegin)
+        cur->second.data.reserve(std::min<size_t>(64 * 1024, MaxMsg()));
+      cur->second.data.assign(user.begin(), user.end()), tp.rx_bytes += user.size() + 64;
+    }
+    if (next != tp.rx_frags.end() && try_join(cur->second, next->first, next->second.end_tsn,
+        next->second.sid, next->second.ssn, next->second.flags, next->second.data))
+      SubClamp(&tp.rx_bytes, 64), tp.rx_frags.erase(next);
+    if ((cur->second.flags & kFlagBE) == kFlagBE) {
+      const auto f = std::move(cur->second);
+      SubClamp(&tp.rx_bytes, f.data.size() + 64), tp.rx_frags.erase(cur);
+      DeliverReassembled(f.sid, f.ssn, f.ppid, (f.flags & kFlagUnord) != 0u, std::move(f.data));
+    }
+    CheckPendInReset(now);
   }
-  if (!ch->sctp_sid.has_value()) {
-    const auto sid_opt = AllocateNextLocalStreamId();
-    if (!sid_opt.has_value()) {
+  void DeliverReassembled(uint16_t sid, uint16_t ssn, uint32_t ppid, bool unord,
+      std::vector<uint8_t> data) {
+    if (unord)
+      return ppid != kPpidDcep ? DeliverUser(sid, ppid, std::move(data)) : void();
+    auto& st = tp.streams[sid];
+    const auto sd = int16_t(ssn - uint16_t(st.next_ssn));
+    if (sd < 0 || sd >= 16384)
+      return;
+    if (sd == 0)
+      return ++st.next_ssn, DeliverUser(sid, ppid, std::move(data)), DrainOrdered(sid);
+    const size_t sz = data.size() + 64;
+    if (st.ord_ready.emplace(st.next_ssn + sd, std::make_pair(ppid, std::move(data))).second)
+      AddStreamRx(st, sz);
+  }
+  void DrainOrdered(uint16_t sid) {
+    for (auto it = tp.streams.find(sid);
+         it != tp.streams.end() && !it->second.ord_ready.empty()
+             && it->second.ord_ready.begin()->first <= it->second.next_ssn;
+         it = tp.streams.find(sid)) {
+      auto& st = it->second;
+      auto mit = st.ord_ready.begin();
+      const bool deliv = (mit->first == st.next_ssn);
+      st.next_ssn += deliv ? 1 : 0, SubRx(st, mit->second.second.size() + 64);
+      auto msg = std::move(mit->second);
+      st.ord_ready.erase(mit);
+      deliv ? DeliverUser(sid, msg.first, std::move(msg.second)) : void();
+    }
+  }
+  void DeliverUser(uint16_t sid, uint32_t ppid, std::vector<uint8_t> data) {
+    if (ppid == kPpidDcep) {
+    if (data.size() < 12 || data[0] != kDcepOpen)
+      return;
+    auto& st = tp.streams[sid];
+    const uint8_t ct = data[1], rk = uint8_t(ct & 0x7Fu);
+    const uint32_t rp = Rd32(data.data() + 4);
+    const uint16_t ll = Rd16(data.data() + 8), pl = Rd16(data.data() + 10);
+    if (st.cid >= 0 || chans.size() >= 2048 || 12u + ll + pl > data.size() || rk > 0x02u)
+      return;
+    std::string lbl(reinterpret_cast<const char*>(data.data() + 12), ll);
+    std::string pr(reinterpret_cast<const char*>(data.data() + 12 + ll), pl);
+    if (!IsValidUtf8(lbl) || !IsValidUtf8(pr))
+      return;
+    const int cid = next_cid++;
+    const auto cl = int32_t(std::min<uint32_t>(rp, INT32_MAX));
+    chans.emplace(cid, ChannelEntry{cid, {lbl, pr, (ct & 0x80u) == 0u, rk == 1 ? cl : -1, rk == 2
+        ? cl : -1}, sid, kDcOpen, true, true});
+    st.cid = cid, obs->OnSctpDataChannelState(cid, lbl, kDcOpen);
+    const Timestamp now = clock->CurrentTime();
+    const auto cit = chans.find(cid);
+    EnqueueSctp(sid, true, cit != chans.end() ? cit->second.next_ssn++ : 0, kPpidDcep, {kDcepAck},
+        -1, -1, now);
+    FlushTx(now);
+    if (auto re = tp.streams.find(sid); re != tp.streams.end() && !re->second.early_rx.empty()) {
+      auto q = std::exchange(re->second.early_rx, {});
+      for (const auto& [_, m] : q)
+        SubRx(re->second, m.size() + 64);
+      for (auto& [bin, m] : q)
+        obs->OnSctpDataChannelMessage(cid, bin, std::move(m));
+    }
       return;
     }
-    ch->sctp_sid = *sid_opt;
-    sid_to_channel_id_[*sid_opt] = ch->channel_id;
-  }
-  if (!ch->config.negotiated && !ch->open_sent) {
-    SendDcepOpen(*ch, now);
-    ch->open_sent = true;
-  }
-  const int cid = ch->channel_id;
-  ch->state = RTC_DATA_CHANNEL_OPEN;
-  if (!ch->open_notified && observer_ != nullptr) {
-    ch->open_notified = true;
-    const std::string label = ch->config.label;
-    observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_OPEN);
-  }
-
-  const auto ch_it = channels_.find(cid);
-  if (ch_it == channels_.end() ||
-      ch_it->second.state != RTC_DATA_CHANNEL_OPEN ||
-      !ch_it->second.sctp_sid.has_value()) {
-    return;
-  }
-  ChannelEntry& active_ch = ch_it->second;
-
-  // 按入队顺序冲刷在握手完成前预先缓存的应用消息，保留原始入队时间戳供 PR-SCTP 生存期判定。
-  const size_t max_msg_sz = EffectiveMaxMessageSize();
-  while (!active_ch.pending_messages.empty()) {
-    PendingUserMessage msg = std::move(active_ch.pending_messages.front());
-    active_ch.pending_messages.pop_front();
-    active_ch.pending_bytes =
-        (active_ch.pending_bytes >= msg.payload.size())
-            ? (active_ch.pending_bytes - msg.payload.size())
-            : 0;
-    if (msg.payload.size() > max_msg_sz) {
-      RTC_LOG(kWarning) << "Dropped pre-queued SCTP message exceeding remote "
-                           "max-message-size ("
-                        << msg.payload.size() << " > " << max_msg_sz << ")";
-      continue;
+    auto& st = tp.streams[sid];
+    if (ppid == kPpidBinPart || ppid == kPpidStrPart) {
+      const bool bin = (ppid == kPpidBinPart);
+      if (st.has_part && st.part_bin != bin)
+        ResetPart(st);
+      if (st.part_data.size() + data.size() + 64 > kDefRwnd)
+        return ResetPart(st);
+      AddStreamRx(st, (std::exchange(st.has_part, true) ? 0 : 64) + data.size());
+      st.part_bin = bin, st.part_data.insert(st.part_data.end(), data.begin(), data.end());
+      return;
     }
-
-    uint32_t ppid = msg.is_binary ? kPpidWebRtcBinary : kPpidWebRtcString;
-    std::vector<uint8_t> empty_placeholder(1, 0);
-    ArrayView<const uint8_t> wire_payload = msg.payload;
-    if (msg.payload.empty()) {
-      ppid = msg.is_binary ? kPpidWebRtcBinaryEmpty : kPpidWebRtcStringEmpty;
-      wire_payload = empty_placeholder;
+    if (ppid != kPpidStr && ppid != kPpidStrEmpty && ppid != kPpidBin && ppid != kPpidBinEmpty)
+      return;
+    const bool bin = (ppid == kPpidBin || ppid == kPpidBinEmpty);
+    if (ppid == kPpidStrEmpty || ppid == kPpidBinEmpty)
+      data.clear();
+    if (st.has_part) {
+      const bool same = (st.part_bin == bin);
+      auto m = std::move(st.part_data);
+      ResetPart(st);
+      if (same)
+        m.insert(m.end(), data.begin(), data.end()), data = std::move(m);
     }
-    const uint16_t ssn = active_ch.config.ordered ? active_ch.next_tx_ssn++ : 0;
-    const Timestamp created_at = msg.queued_at.IsFinite() ? msg.queued_at : now;
-    EnqueueSctpMessage(*active_ch.sctp_sid, active_ch.config.ordered, ssn, ppid,
-                       wire_payload, active_ch.config.max_retransmits,
-                       active_ch.config.max_packet_lifetime_ms, created_at);
-  }
-  FlushTransmitQueue(now);
-}
-
-void SctpDataChannelManager::SendDcepOpen(const ChannelEntry& ch,
-                                          Timestamp now) {
-  uint8_t chan_type = ch.config.ordered ? 0x00u : 0x80u;
-  uint32_t rel_param = 0;
-  if (ch.config.max_packet_lifetime_ms >= 0) {
-    chan_type |= 0x02u;
-    rel_param = static_cast<uint32_t>(ch.config.max_packet_lifetime_ms);
-  } else if (ch.config.max_retransmits >= 0) {
-    chan_type |= 0x01u;
-    rel_param = static_cast<uint32_t>(ch.config.max_retransmits);
-  }
-
-  const std::string& label = ch.config.label;
-  const std::string& proto = ch.config.protocol;
-  std::vector<uint8_t> dcep(12 + label.size() + proto.size(), 0);
-  dcep[0] = kDcepMsgOpen;
-  dcep[1] = chan_type;
-  WriteBigEndian16(dcep.data() + 2, 256);
-  WriteBigEndian32(dcep.data() + 4, rel_param);
-  WriteBigEndian16(dcep.data() + 8, static_cast<uint16_t>(label.size()));
-  WriteBigEndian16(dcep.data() + 10, static_cast<uint16_t>(proto.size()));
-  if (!label.empty()) {
-    std::memcpy(dcep.data() + 12, label.data(), label.size());
-  }
-  if (!proto.empty()) {
-    std::memcpy(dcep.data() + 12 + label.size(), proto.data(), proto.size());
-  }
-
-  // RFC 8832 第 5.1 节：DATA_CHANNEL_OPEN 必须按序可靠发送；占用该流首个有序 SSN。
-  auto it = channels_.find(ch.channel_id);
-  const uint16_t open_ssn =
-      (it != channels_.end()) ? it->second.next_tx_ssn++ : 0;
-  EnqueueSctpMessage(*ch.sctp_sid, /*ordered=*/true, open_ssn, kPpidDcep, dcep,
-                     /*max_retransmits=*/-1, /*max_lifetime_ms=*/-1, now);
-}
-
-void SctpDataChannelManager::SendDcepAck(uint16_t sid, Timestamp now) {
-  const uint8_t ack_byte = kDcepMsgAck;
-  uint16_t ssn = 0;
-  const auto cid_it = sid_to_channel_id_.find(sid);
-  if (cid_it != sid_to_channel_id_.end()) {
-    const auto ch_it = channels_.find(cid_it->second);
-    if (ch_it != channels_.end()) {
-      ssn = ch_it->second.next_tx_ssn++;
+    if (!bin && !IsValidUtf8(std::string_view(reinterpret_cast<const char*>(data.data()),
+        data.size())))
+      return;
+    if (st.cid < 0) {
+      if (st.early_rx.size() < 32)
+        AddStreamRx(st, data.size() + 64), st.early_rx.emplace_back(bin, std::move(data));
+      return;
     }
+    obs->OnSctpDataChannelMessage(st.cid, bin, std::move(data));
   }
-  EnqueueSctpMessage(sid, /*ordered=*/true, ssn, kPpidDcep,
-                     MakeArrayView(&ack_byte, 1), /*max_retransmits=*/-1,
-                     /*max_lifetime_ms=*/-1, now);
-  FlushTransmitQueue(now);
-}
-
-void SctpDataChannelManager::EnqueueSctpMessage(
-    uint16_t sid,
-    bool ordered,
-    uint16_t ssn,
-    uint32_t ppid,
-    ArrayView<const uint8_t> payload,
-    int32_t max_retransmits,
-    int32_t max_lifetime_ms,
-    Timestamp created_at) {
-  const uint64_t msg_seq = next_msg_seq_id_++;
-  const size_t total = payload.size();
-  const size_t frag_count =
-      std::max<size_t>(1, (total + kMaxSctpFragmentPayload - 1) /
-                              kMaxSctpFragmentPayload);
-
-  size_t offset = 0;
-  for (size_t i = 0; i < frag_count; ++i) {
-    const size_t len = std::min(kMaxSctpFragmentPayload, total - offset);
-    const int64_t uw_tsn = next_tx_tsn_unwrapped_++;
-    OutboundDataChunk chunk;
-    chunk.msg_seq_id = msg_seq;
-    chunk.tsn = static_cast<uint32_t>(uw_tsn & 0xFFFFFFFFULL);
-    chunk.sid = sid;
-    chunk.ssn = ordered ? ssn : 0;
-    chunk.ppid = ppid;
-    chunk.flags = ordered ? 0u : kDataFlagUnordered;
-    if (i == 0) {
-      chunk.flags |= kDataFlagBegin;
+  void HandleFwdTsn(ByteView body, Timestamp now) {
+    if (state != AS::kEstablished || body.size() < 4 || !tp.has_peer_tsn)
+      return;
+    const auto fd = int32_t(Rd32(body.data()) - uint32_t(tp.cum_ack));
+    if (fd > 65536)
+      return;
+    tp.cum_ack += std::max<int32_t>(0, fd);
+    AdvSeenCumAck();
+    while (!tp.rx_frags.empty() && (tp.rx_frags.begin()->first <= tp.cum_ack
+        || (tp.rx_frags.begin()->first == tp.cum_ack + 1
+        && (tp.rx_frags.begin()->second.flags & kFlagBegin) == 0u))) {
+      SubClamp(&tp.rx_bytes, tp.rx_frags.begin()->second.data.size() + 64);
+      tp.rx_frags.erase(tp.rx_frags.begin());
     }
-    if (i + 1 == frag_count) {
-      chunk.flags |= kDataFlagEnd;
-    }
-    if (len > 0) {
-      chunk.payload.assign(payload.data() + offset,
-                           payload.data() + offset + len);
-    }
-    chunk.ordered = ordered;
-    chunk.max_retransmits = max_retransmits;
-    chunk.max_lifetime_ms = max_lifetime_ms;
-    chunk.created_at = created_at;
-    outbound_buffered_bytes_ += len;
-    outbound_chunks_.emplace(uw_tsn, std::move(chunk));
-    offset += len;
+    for (size_t off = 4; off + 4 <= body.size(); off += 4)
+      if (const uint16_t sid = Rd16(body.data() + off); sid < tp.neg_mis) {
+        auto& exp = tp.streams[sid].next_ssn;
+        const auto sk = int16_t(Rd16(body.data() + off + 2) - uint16_t(exp));
+        exp += (sk >= 0 && sk < 16384) ? (int64_t{sk} + 1) : 0, DrainOrdered(sid);
+      }
+    CheckPendInReset(now), tp.sack_needed = true;
   }
-}
-
-void SctpDataChannelManager::FlushTransmitQueue(
-    Timestamp now,
-    bool allow_one_fast_rtx_packet) {
-  if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0) {
-    return;
-  }
-  if (in_flush_transmit_) {
-    pending_reentrant_flush_ = true;
-    pending_reentrant_fast_rtx_ =
-        pending_reentrant_fast_rtx_ || allow_one_fast_rtx_packet;
-    return;
-  }
-  in_flush_transmit_ = true;
-  bool fast_rtx_flag = allow_one_fast_rtx_packet;
-
-  do {
-    pending_reentrant_flush_ = false;
-    CheckAbandonedAndSendForwardTsn(now);
-    if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0) {
-      break;
+  void SendSack() {
+    if (!tp.has_peer_tsn || tp.peer_vtag == 0)
+      return;
+    std::pair<uint16_t, uint16_t> gaps[32];
+    size_t ng = 0;
+    if (!tp.seen_tsns.empty()) {
+      int64_t rs = *tp.seen_tsns.begin(), re = rs;
+      auto push = [&](int64_t s, int64_t e) {
+        const int64_t so = s - tp.cum_ack, eo = e - tp.cum_ack;
+        if (so > 0 && so <= 65535 && eo >= so && eo <= 65535 && ng < 32)
+          gaps[ng++] = {uint16_t(so), uint16_t(eo)};
+      };
+      for (auto it = std::next(tp.seen_tsns.begin()); it != tp.seen_tsns.end(); ++it)
+        *it == re + 1 ? (void)(re = *it) : (push(rs, re), rs = re = *it, void());
+      push(rs, re);
     }
-
-    std::vector<std::vector<uint8_t>> packets_to_send;
-    std::vector<uint8_t> bundle;
-    bundle.reserve(kMaxSctpPacketBytes);
-    bool fast_rtx_packet_open = fast_rtx_flag;
-    fast_rtx_flag = false;
-
-    auto seal_bundle = [&]() {
-      if (!bundle.empty()) {
-        packets_to_send.push_back(std::move(bundle));
-        bundle.clear();
-        bundle.reserve(kMaxSctpPacketBytes);
-        fast_rtx_packet_open = false;
+    ChunkBuilder cb(kChunkSack);
+    cb.U32(uint32_t(tp.cum_ack)).U32(Arwnd()).U16(uint16_t(ng)).U16(0);
+    for (size_t i = 0; i < ng; ++i)
+      cb.U16(gaps[i].first).U16(gaps[i].second);
+    SendPkt(tp.peer_vtag, cb.Finish());
+    tp.sack_needed = false, tp.pkts_since_sack = 0, tp.sack_dl = kPosInf;
+  }
+  void HandleSack(ByteView body, Timestamp now) {
+    if (state != AS::kEstablished || body.size() < 12)
+      return;
+    const uint32_t cum = Rd32(body.data()), rwnd = Rd32(body.data() + 4);
+    const uint16_t ng = Rd16(body.data() + 8);
+    const auto cd = int32_t(cum - uint32_t(acked_tsn));
+    const int64_t cum_uw = acked_tsn + cd, max_sent = next_tsn - 1;
+    if (12u + size_t{ng} * 4u > body.size() || cd < 0 || cum_uw > max_sent)
+      return;
+    std::vector<std::pair<int64_t, int64_t>> gaps;
+    for (uint16_t i = 0; i < ng; ++i) {
+      const uint16_t so = Rd16(body.data() + 12 + i * 4), eo = Rd16(body.data() + 14 + i * 4);
+      if (so > 0 && eo >= so && cum_uw + eo > max_sent)
+        return;
+      if (so > 0 && eo >= so)
+        gaps.emplace_back(cum_uw + so, cum_uw + eo);
+    }
+    tp.peer_rwnd = rwnd;
+    const int64_t prev_ack = acked_tsn, prev_adv = adv_ack;
+    const bool adv = (cum_uw > acked_tsn);
+    if (adv) {
+      acked_tsn = cum_uw, adv_ack = std::max(adv_ack, cum_uw);
+      tp.fast_exit = (cum_uw >= tp.fast_exit) ? -1 : tp.fast_exit;
+      tp.dup_sack_adv = (acked_tsn >= adv_ack) ? 0 : tp.dup_sack_adv;
+      for (auto it = tp.ab_streams.begin(); it != tp.ab_streams.end();)
+        it = (it->second.second <= acked_tsn) ? tp.ab_streams.erase(it) : std::next(it);
+    }
+    size_t acked_b = 0;
+    bool sampled = false;
+    auto mark = [&](OutChunk& ch) {
+      if (std::exchange(ch.acked, true))
+        return;
+      ch.need_rtx = false, acked_b += 16 + ch.len, Unflight(ch);
+      if (!sampled && ch.tx_cnt == 1 && ch.sent_at.IsFinite() && now.IsFinite()) {
+        const int64_t rtt = std::max<int64_t>(1000, (now - ch.sent_at).us());
+        tp.rttvar_us = tp.has_rtt ? (3 * tp.rttvar_us + std::abs(tp.srtt_us - rtt)) / 4 : rtt / 2;
+        tp.srtt_us = tp.has_rtt ? (7 * tp.srtt_us + rtt) / 8 : rtt;
+        sampled = tp.has_rtt = true;
+        tp.rto_us = std::clamp<int64_t>(tp.srtt_us + 4 * tp.rttvar_us, 60'000, 2'000'000);
       }
     };
-
-    for (auto& [tsn, ch] : outbound_chunks_) {
-      (void)tsn;
-      if (ch.acked || ch.abandoned) {
-        continue;
+    while (!tp.out_q.empty() && tp.base_tsn <= cum_uw)
+      mark(tp.out_q.front()), PopOut();
+    while (!tp.out_q.empty() && tp.base_tsn <= adv_ack)
+      PopOut();
+    bool fast = false;
+    if (!gaps.empty() && !tp.out_q.empty()) {
+      int64_t hi = cum_uw;
+      for (const auto& [gs, ge] : gaps) {
+        hi = std::max(hi, ge);
+        for (int64_t t = std::max(gs, tp.base_tsn); t <= std::min(ge, next_tsn - 1); ++t)
+          mark(tp.out_q[size_t(t - tp.base_tsn)]);
       }
-      if (ch.tx_count > 0 && !ch.needs_retransmit) {
-        continue;
-      }
-
-      const size_t chunk_wire_len = 16 + ch.payload.size();
-      const size_t padded_len = (chunk_wire_len + 3u) & ~size_t{3};
-      const bool bypass_cwnd_for_fast_rtx =
-          fast_rtx_packet_open && ch.needs_retransmit &&
-          (bundle.empty() ||
-           12 + bundle.size() + padded_len <= kMaxSctpPacketBytes);
-
-      // RFC 4960 第 6.1 / 7.2 节：同时遵守 cwnd 与对端 a_rwnd（flight_bytes_ == 0 时允许 1 个零窗口探测块）。
-      if (flight_bytes_ > 0) {
-        if (flight_bytes_ + chunk_wire_len > peer_rwnd_) {
-          break;
-        }
-        if (!bypass_cwnd_for_fast_rtx &&
-            flight_bytes_ + chunk_wire_len > cwnd_bytes_) {
-          break;
-        }
-      }
-
-      if (!bundle.empty() &&
-          12 + bundle.size() + padded_len > kMaxSctpPacketBytes) {
-        seal_bundle();
-        if (flight_bytes_ > 0 && flight_bytes_ + chunk_wire_len > cwnd_bytes_) {
-          break;
-        }
-      }
-
-      uint8_t flags = ch.flags;
-      if ((flags & kDataFlagEnd) != 0u) {
-        flags |= kDataFlagImmediateSack;
-      }
-      AppendChunkHeader(kChunkData, flags,
-                        static_cast<uint16_t>(chunk_wire_len), &bundle);
-      uint8_t meta[12]{};
-      WriteBigEndian32(meta, ch.tsn);
-      WriteBigEndian16(meta + 4, ch.sid);
-      WriteBigEndian16(meta + 6, ch.ssn);
-      WriteBigEndian32(meta + 8, ch.ppid);
-      bundle.insert(bundle.end(), meta, meta + sizeof(meta));
-      bundle.insert(bundle.end(), ch.payload.begin(), ch.payload.end());
-      PadTo4Bytes(&bundle);
-
-      if (!ch.in_flight) {
-        ch.in_flight = true;
-        flight_bytes_ += chunk_wire_len;
-      }
-      ch.needs_retransmit = false;
-      ch.last_sent_at = now;
-      ++ch.tx_count;
-      if (!t3_rtx_deadline_.IsFinite()) {
-        t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
+      for (int64_t t = tp.base_tsn; t < std::min(hi, next_tsn); ++t) {
+        auto& c = tp.out_q[size_t(t - tp.base_tsn)];
+        if (!c.acked && !c.abandoned && c.tx_cnt > 0 && !c.fast_rtx && !c.need_rtx
+            && ++c.gap_cnt >= 3)
+          c.need_rtx = tp.has_rtx_pend = c.fast_rtx = true, c.gap_cnt = 0, Unflight(c),
+              fast |= (c.max_rtx < 0 || c.tx_cnt <= uint32_t(c.max_rtx));
       }
     }
-
-    seal_bundle();
-
-    const uint32_t vtag = peer_vtag_;
-    for (const auto& pkt_chunks : packets_to_send) {
-      if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0 ||
-          peer_vtag_ != vtag) {
-        break;
-      }
-      SendChunksPacket(vtag, pkt_chunks);
+    tp.assoc_rtx = (acked_b > 0 || adv) ? 0 : tp.assoc_rtx;
+    if (fast && tp.fast_exit < 0) {
+      tp.ssthresh = tp.cwnd = std::max<size_t>(tp.cwnd / 2, 4 * kMaxPkt);
+      tp.pba = 0, tp.fast_exit = max_sent;
+    } else if (!fast && adv && acked_b > 0 && tp.fast_exit < 0) {
+      const size_t inc = tp.cwnd <= tp.ssthresh ? std::min<size_t>(acked_b, 2400)
+          : ((tp.pba += acked_b) >= tp.cwnd ? (tp.pba -= tp.cwnd, kMaxPkt) : 0);
+      tp.cwnd = std::min(tp.cwnd + inc, kMaxCwnd);
     }
-
-    if (pending_reentrant_fast_rtx_) {
-      fast_rtx_flag = true;
-      pending_reentrant_fast_rtx_ = false;
-    }
-  } while (pending_reentrant_flush_ &&
-           assoc_state_ == AssocState::kEstablished && peer_vtag_ != 0);
-
-  in_flush_transmit_ = false;
-}
-
-void SctpDataChannelManager::SendForwardTsnChunk(Timestamp now) {
-  if (!peer_supports_prsctp_ || peer_vtag_ == 0 ||
-      advanced_peer_ack_point_unwrapped_ <= last_acked_tx_tsn_unwrapped_) {
-    return;
+    const bool re_ftsn = tp.prsctp && acked_tsn < prev_adv && (!gaps.empty() || cum_uw == prev_ack)
+        && (++tp.dup_sack_adv >= 2 || !tp.ftsn_tx.IsFinite() || !now.IsFinite() || (now
+        - tp.ftsn_tx) >= TdMs(20));
+    const int64_t adv_pre = adv_ack;
+    FlushTx(now, fast);
+    if (re_ftsn && adv_ack == adv_pre && acked_tsn < adv_ack)
+      SendFwdTsn(now);
+    RefreshT3(now, acked_b > 0 || adv);
   }
-
-  std::vector<std::pair<uint16_t, uint16_t>> stream_entries;
-  stream_entries.reserve(abandoned_ordered_streams_.size());
-  for (const auto& [sid, rec] : abandoned_ordered_streams_) {
-    if (rec.adv_tsn_unwrapped > last_acked_tx_tsn_unwrapped_) {
-      stream_entries.emplace_back(sid, rec.ssn);
-      if (stream_entries.size() >= 256) {
-        break;
-      }
+  int Create(const DataChannelConfig& cfg) {
+    if (cfg.label.size() > 65535 || cfg.protocol.size() > 65535 || (cfg.max_retransmits >= 0
+        && cfg.max_packet_lifetime_ms >= 0) || chans.size() >= 2048)
+      return RTC_ERR_INVALID_ARG;
+    std::optional<uint16_t> sid;
+    if (cfg.negotiated) {
+      if (cfg.id < 0 || cfg.id > 65534 || uint16_t(cfg.id) >= tp.peer_mis)
+        return RTC_ERR_INVALID_ARG;
+      const auto s = uint16_t(cfg.id);
+      const auto it = tp.streams.find(s);
+      if ((it != tp.streams.end() && it->second.cid >= 0) || IsSidResetPending(s))
+        return RTC_ERR_INVALID_ARG;
+      sid = s;
+    } else if (state == AS::kEstablished && !(sid = AllocSid()))
+      return RTC_ERR_NO_MEMORY;
+    const int cid = next_cid++;
+    DataChannelConfig c = cfg;
+    c.label = OrStr(c.label, "data_" + Ts(cid));
+    if (sid)
+      tp.streams[*sid].cid = cid;
+    auto [it, _] = chans.emplace(cid, ChannelEntry{cid, std::move(c), sid});
+    if (state == AS::kEstablished)
+      ActivateChan(&it->second, clock->CurrentTime());
+    return cid;
+  }
+  int SendView(int cid, ByteView data, bool bin, bool flush) {
+    const auto it = chans.find(cid);
+    if (data.size() > MaxMsg() || it == chans.end())
+      return RTC_ERR_INVALID_ARG;
+    auto& ch = it->second;
+    if (ch.state == kDcClosing || ch.state == kDcClosed)
+      return RTC_ERR_NOT_CONNECTED;
+    const Timestamp now = clock->CurrentTime();
+    if (state != AS::kEstablished || !ch.sid) {
+      if (ch.pend_msgs.size() >= 4096 || ch.pend_bytes > kMaxOutBuf - data.size())
+        return RTC_ERR_NO_MEMORY;
+      return ch.pend_bytes += data.size(),
+             ch.pend_msgs.push_back({{data.begin(), data.end()}, bin, now}), RTC_OK;
     }
+    if (tp.out_buf > kMaxOutBuf - data.size())
+      return RTC_ERR_NO_MEMORY;
+    return EnqueueUserView(ch, data, bin, now), flush ? FlushTx(now) : void(), RTC_OK;
   }
-
-  std::vector<uint8_t> ftsn;
-  const uint16_t chunk_len =
-      static_cast<uint16_t>(8 + stream_entries.size() * 4);
-  AppendChunkHeader(kChunkForwardTsn, 0, chunk_len, &ftsn);
-  uint8_t cum_bytes[4];
-  WriteBigEndian32(cum_bytes,
-                   static_cast<uint32_t>(advanced_peer_ack_point_unwrapped_ &
-                                         0xFFFFFFFFULL));
-  ftsn.insert(ftsn.end(), cum_bytes, cum_bytes + 4);
-  for (const auto& [sid, ssn] : stream_entries) {
-    uint8_t entry[4];
-    WriteBigEndian16(entry, sid);
-    WriteBigEndian16(entry + 2, ssn);
-    ftsn.insert(ftsn.end(), entry, entry + 4);
-  }
-  SendChunksPacket(peer_vtag_, ftsn);
-  last_forward_tsn_tx_ = now;
-  dup_sack_below_adv_count_ = 0;
-
-  if (!t3_rtx_deadline_.IsFinite()) {
-    t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
-  }
-}
-
-void SctpDataChannelManager::CheckAbandonedAndSendForwardTsn(Timestamp now) {
-  if (!peer_supports_prsctp_) {
-    return;
-  }
-
-  std::set<uint64_t> newly_abandoned_msgs;
-  for (const auto& [tsn, ch] : outbound_chunks_) {
-    (void)tsn;
-    if (ch.acked || ch.abandoned) {
-      continue;
+  void OnPacket(ByteView pkt, Timestamp now) {
+    if (pkt.size() < 12)
+      return;
+    const uint32_t rx_crc = uint32_t{pkt[8]} | (uint32_t{pkt[9]} << 8) | (uint32_t{pkt[10]} << 16)
+        | (uint32_t{pkt[11]} << 24);
+    const uint16_t sport = Rd16(pkt.data()), dport = Rd16(pkt.data() + 2);
+    const uint32_t vtag = Rd32(pkt.data() + 4);
+    if (sport == 0 || dport != lport || ComputeSctpPacketCrc32c(pkt) != rx_crc)
+      return;
+    rport = (lvtag != 0 && vtag == lvtag) ? sport : rport;
+    const bool had_gaps = !tp.seen_tsns.empty();
+    bool imm = false;
+    for (size_t off = 12; off + 4 <= pkt.size();) {
+      const uint8_t ct = pkt[off], cf = pkt[off + 1];
+      const uint16_t cl = Rd16(pkt.data() + off + 2);
+      const bool tag_ok = ct == kChunkInit ? (vtag == 0 && off == 12) : (ct == kChunkCookieEcho
+          ? (vtag != 0 && (vtag == lvtag || state == AS::kEstablished)) : (ct == kChunkAbort
+          ? (vtag == lvtag || ((cf & 1u) != 0u && tp.peer_vtag != 0 && vtag == tp.peer_vtag))
+          : (lvtag != 0 && vtag == lvtag)));
+      if (cl < 4 || off + cl > pkt.size() || !tag_ok)
+        break;
+      const auto body = pkt.subview(off + 4, cl - 4);
+      if (ct == kChunkInit) {
+    InitParsed p;
+    if (!ParseInit(body, false, &p))
+      return;
+    lvtag == 0 ? InitLocal() : void();
+    uint32_t rvtag = lvtag, rtsn = linit_tsn;
+    if (state == AS::kEstablished && (p.tag != tp.peer_vtag || p.tsn != tp.peer_init_tsn)) {
+      while (rvtag == lvtag)
+        rvtag = RandNonZero32();
+      rtsn = RandNonZero32();
     }
-    // RFC 3758：仅当分片真正需要重传且已耗尽允许重传次数时才视为超过重传预算。
-    const bool rtx_exceeded =
-        (ch.max_retransmits >= 0) && ch.needs_retransmit &&
-        (ch.tx_count > static_cast<uint32_t>(ch.max_retransmits));
-    const bool ttl_expired =
-        (ch.max_lifetime_ms >= 0) && ch.created_at.IsFinite() &&
-        now.IsFinite() && ((now - ch.created_at).ms() >= ch.max_lifetime_ms);
-    if (rtx_exceeded || ttl_expired) {
-      newly_abandoned_msgs.insert(ch.msg_seq_id);
-    }
-  }
-
-  if (!newly_abandoned_msgs.empty()) {
-    for (auto& [tsn, ch] : outbound_chunks_) {
-      (void)tsn;
-      if (!ch.abandoned &&
-          newly_abandoned_msgs.find(ch.msg_seq_id) !=
-              newly_abandoned_msgs.end()) {
-        ch.abandoned = true;
-        ch.needs_retransmit = false;
-        if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
-          flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
-          ch.in_flight = false;
-        }
-      }
-    }
-  }
-
-  // 推进 advanced_peer_ack_point_unwrapped_ 并持久化被跳过有序流的最大 SSN（RFC 3758 第 3.5 节）。
-  const int64_t prev_adv = advanced_peer_ack_point_unwrapped_;
-  std::set<uint16_t> updated_sids;
-  for (auto it = outbound_chunks_.begin(); it != outbound_chunks_.end();) {
-    if (it->first <= advanced_peer_ack_point_unwrapped_) {
-      if (it->first <= last_acked_tx_tsn_unwrapped_ ||
-          it->second.abandoned || it->second.acked) {
-        const size_t p_sz = it->second.payload.size();
-        outbound_buffered_bytes_ = (outbound_buffered_bytes_ >= p_sz)
-                                       ? (outbound_buffered_bytes_ - p_sz)
-                                       : 0;
-        it = outbound_chunks_.erase(it);
-        continue;
-      }
-      ++it;
-      continue;
-    }
-    if (it->first != advanced_peer_ack_point_unwrapped_ + 1) {
-      break;
-    }
-    if (!it->second.acked && !it->second.abandoned) {
-      break;
-    }
-    advanced_peer_ack_point_unwrapped_ = it->first;
-    if (it->second.abandoned && it->second.ordered) {
-      auto st_it = abandoned_ordered_streams_.find(it->second.sid);
-      if (st_it == abandoned_ordered_streams_.end() ||
-          IsSsnBeforeOrEqual(st_it->second.ssn, it->second.ssn)) {
-        abandoned_ordered_streams_[it->second.sid] =
-            AbandonedStreamRecord{it->second.ssn, it->first};
-      }
-      updated_sids.insert(it->second.sid);
-    }
-    const size_t p_sz = it->second.payload.size();
-    outbound_buffered_bytes_ = (outbound_buffered_bytes_ >= p_sz)
-                                   ? (outbound_buffered_bytes_ - p_sz)
-                                   : 0;
-    it = outbound_chunks_.erase(it);
-  }
-
-  if (prev_adv < advanced_peer_ack_point_unwrapped_) {
-    for (uint16_t sid : updated_sids) {
-      auto st_it = abandoned_ordered_streams_.find(sid);
-      if (st_it != abandoned_ordered_streams_.end()) {
-        st_it->second.adv_tsn_unwrapped = advanced_peer_ack_point_unwrapped_;
-      }
-    }
-    SendForwardTsnChunk(now);
-  }
-}
-
-void SctpDataChannelManager::OnInboundSctpPacket(
-    ArrayView<const uint8_t> packet,
-    Timestamp now) {
-  if (packet.size() < 12) {
-    return;
-  }
-
-  // 校验 SCTP CRC-32c 完整性（RFC 4960 第 6.8 节）。
-  const uint32_t rx_crc = static_cast<uint32_t>(packet[8]) |
-                          (static_cast<uint32_t>(packet[9]) << 8) |
-                          (static_cast<uint32_t>(packet[10]) << 16) |
-                          (static_cast<uint32_t>(packet[11]) << 24);
-  if (ComputeSctpPacketCrc32c(packet) != rx_crc) {
-    RTC_LOG(kWarning) << "Dropped inbound SCTP packet with invalid CRC-32c";
-    return;
-  }
-
-  const uint16_t src_port = ReadBigEndian16(packet.data());
-  const uint16_t dst_port = ReadBigEndian16(packet.data() + 2);
-  const uint32_t rx_vtag = ReadBigEndian32(packet.data() + 4);
-  if (src_port == 0 || dst_port != local_port_) {
-    return;
-  }
-  if (local_vtag_ != 0 && rx_vtag == local_vtag_) {
-    remote_port_ = src_port;
-  }
-
-  const bool had_rx_gaps_before = !rx_seen_tsns_.empty();
-  size_t off = 12;
-  bool immediate_sack = false;
-  while (off + 4 <= packet.size()) {
-    const uint8_t ctype = packet[off];
-    const uint8_t cflags = packet[off + 1];
-    const uint16_t clen = ReadBigEndian16(packet.data() + off + 2);
-    if (clen < 4 || off + clen > packet.size()) {
-      break;
-    }
-
-    if (ctype == kChunkInit) {
-      if (rx_vtag != 0 || off != 12) {
-        break;
-      }
-    } else if (ctype == kChunkCookieEcho) {
-      if (rx_vtag == 0 ||
-          (rx_vtag != local_vtag_ && assoc_state_ != AssocState::kEstablished)) {
-        break;
-      }
-    } else if (ctype == kChunkAbort) {
-      const bool valid_t_vtag =
-          ((cflags & 0x01u) != 0u) && peer_vtag_ != 0 && rx_vtag == peer_vtag_;
-      if (rx_vtag != local_vtag_ && !valid_t_vtag) {
-        break;
-      }
-    } else if (local_vtag_ == 0 || rx_vtag != local_vtag_) {
-      break;
-    }
-
-    const ArrayView<const uint8_t> body =
-        packet.subview(off + 4, static_cast<size_t>(clen - 4));
-    switch (ctype) {
-      case kChunkInit:
-        HandleInitChunk(src_port, body, now);
-        return;
-      case kChunkInitAck:
-        HandleInitAckChunk(body, now);
-        break;
-      case kChunkCookieEcho:
-        HandleCookieEchoChunk(rx_vtag, src_port, body, now);
-        break;
-      case kChunkCookieAck:
-        HandleCookieAckChunk(now);
-        break;
-      case kChunkData:
-        if (body.size() > 12 && (cflags & kDataFlagImmediateSack) != 0u) {
-          immediate_sack = true;
-        }
-        HandleDataChunk(cflags, body, now);
-        break;
-      case kChunkSack:
-        HandleSackChunk(body, now);
-        break;
-      case kChunkHeartbeat:
-        HandleHeartbeatChunk(body);
-        break;
-      case kChunkForwardTsn:
-        HandleForwardTsnChunk(body, now);
-        immediate_sack = true;
-        break;
-      case kChunkReconfig:
-        HandleReconfigChunk(body, now);
-        break;
-      case kChunkShutdown: {
-        if (assoc_state_ == AssocState::kEstablished && peer_vtag_ != 0) {
-          std::vector<uint8_t> sack;
-          AppendChunkHeader(kChunkShutdownAck, 0, 4, &sack);
-          SendChunksPacket(peer_vtag_, sack);
-        }
-        break;
-      }
-      case kChunkAbort: {
-        std::vector<std::pair<int, std::string>> to_close;
-        for (const auto& [cid, ch] : channels_) {
-          if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
-            to_close.emplace_back(cid, ch.config.label);
-          }
-        }
-        Shutdown();
-        if (observer_ != nullptr) {
-          for (const auto& [cid, label] : to_close) {
-            observer_->OnSctpDataChannelState(cid, label,
-                                              RTC_DATA_CHANNEL_CLOSED);
-          }
-        }
+    SignedCookie ck{{now.IsFinite() ? now.us() : 0, kCookieMagic, rvtag, rtsn, p.tag, p.tsn, p.rwnd,
+        p.prsctp ? 1u : 0u, p.os, p.mis, lport, sport}};
+    SignCookie(ck.d, ck.mac);
+    SendToPort(sport, p.tag, ChunkBuilder(kChunkInitAck).InitBody(rvtag, Arwnd(),
+        std::min<uint16_t>(kDefStreams, p.mis), rtsn, &ck, sizeof(ck)).Finish(sizeof(ck) & 3u));
         return;
       }
-      default:
-        break;
+      if (ct == kChunkAbort)
+        return Shutdown(true);
+      if (ct == kChunkInitAck) {
+        if (InitParsed p; state == AS::kCookieWait && ParseInit(body, true, &p))
+          AdoptPeer(p), tp.cookie = std::move(p.cookie), state = AS::kCookieEchoed, tp.hs_rtx = 0,
+              SendCookieEcho(now);
+      } else if (ct == kChunkCookieEcho)
+        HandleCookieEcho(vtag, sport, body, now);
+      else if (ct == kChunkCookieAck && state == AS::kCookieEchoed)
+        tp.cookie.clear(), OnEstablished(now);
+      else if (ct == kChunkData)
+        imm |= (body.size() > 12 && (cf & kFlagImmSack) != 0u), HandleData(cf, body, now);
+      else if (ct == kChunkSack)
+        HandleSack(body, now);
+      else if (ct == kChunkHb && state == AS::kEstablished && body.size() <= 1100)
+        SendPkt(tp.peer_vtag, ChunkBuilder(kChunkHbAck).Bytes(body.data(), body.size()).Finish());
+      else if (ct == kChunkFwdTsn)
+        HandleFwdTsn(body, now), imm = true;
+      else if (ct == kChunkReconfig)
+        HandleReconfig(body, now);
+      else if (ct == kChunkShut && state == AS::kEstablished && tp.peer_vtag != 0)
+        SendPkt(tp.peer_vtag, ChunkBuilder(kChunkShutAck).Finish());
+      off += (size_t{cl} + 3u) & ~size_t{3};
     }
-
-    off += (static_cast<size_t>(clen) + 3u) & ~size_t{3};
-  }
-
-  if (sack_needed_) {
-    if (immediate_sack || packets_since_sack_ >= 2 || had_rx_gaps_before ||
-        !rx_seen_tsns_.empty()) {
-      SendSackChunk(now);
-    } else if (!sack_deadline_.IsFinite()) {
-      sack_deadline_ = now + TimeDelta::Millis(40);
+    if (tp.sack_needed) {
+      const uint32_t sack_thresh = (tp.cwnd >= 65536) ? 8u : 2u;
+      if (imm || tp.pkts_since_sack >= sack_thresh || had_gaps || !tp.seen_tsns.empty())
+        SendSack();
+      else if (!tp.sack_dl.IsFinite())
+        tp.sack_dl = now + TdMs(40);
     }
   }
-}
-
-void SctpDataChannelManager::HandleHeartbeatChunk(
-    ArrayView<const uint8_t> chunk_body) {
-  if (assoc_state_ != AssocState::kEstablished || chunk_body.size() > 1100) {
-    return;
-  }
-  std::vector<uint8_t> ack;
-  AppendChunkHeader(kChunkHeartbeatAck, 0,
-                    static_cast<uint16_t>(4 + chunk_body.size()), &ack);
-  ack.insert(ack.end(), chunk_body.begin(), chunk_body.end());
-  PadTo4Bytes(&ack);
-  SendChunksPacket(peer_vtag_, ack);
-}
-
-void SctpDataChannelManager::HandleDataChunk(
-    uint8_t chunk_flags,
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  // RFC 4960 第 6.2 节：严禁接收 0 字节负载 DATA 块（chunk_body.size() <= 12）。
-  if (assoc_state_ != AssocState::kEstablished || chunk_body.size() <= 12) {
-    return;
-  }
-  const uint32_t tsn = ReadBigEndian32(chunk_body.data());
-  const uint16_t sid = ReadBigEndian16(chunk_body.data() + 4);
-  const uint16_t ssn = ReadBigEndian16(chunk_body.data() + 6);
-  const uint32_t ppid = ReadBigEndian32(chunk_body.data() + 8);
-  if (sid >= negotiated_mis_) {
-    return;
-  }
-
-  const ArrayView<const uint8_t> user_data =
-      chunk_body.subview(12, chunk_body.size() - 12);
-  const int64_t base_cum_tsn = has_peer_initial_tsn_
-                                   ? peer_cum_tsn_ack_unwrapped_
-                                   : (static_cast<int64_t>(tsn) - 1);
-  const int32_t tsn_delta = static_cast<int32_t>(
-      tsn - static_cast<uint32_t>(base_cum_tsn & 0xFFFFFFFFULL));
-  const int64_t uw_tsn = base_cum_tsn + tsn_delta;
-
-  if (has_peer_initial_tsn_ &&
-      (tsn_delta <= 0 || rx_seen_tsns_.find(uw_tsn) != rx_seen_tsns_.end())) {
-    // 收到重复 TSN，立即通过 SACK 通知发送端更新确认点。
-    sack_needed_ = true;
-    packets_since_sack_ = 2;
-    return;
-  }
-
-  auto drop_before_sack = [&]() {
-    if (has_peer_initial_tsn_) {
-      sack_needed_ = true;
-      packets_since_sack_ = 2;
-    }
-  };
-
-  if (tsn_delta > 32768) {
-    drop_before_sack();
-    return;
-  }
-
-  // 在将 TSN 计入 SACK 确认集合之前执行所有接收缓冲区与队列容量准入检查，严禁先 SACK 后丢包！
-  const size_t cur_buffered = ComputeBufferedRxBytes();
-  const size_t new_chunk_cost = user_data.size() + kRxEntryOverheadBytes;
-  const bool zero_win_probe_ok =
-      (tsn_delta == 1 && cur_buffered == 0 &&
-       user_data.size() <= kDefaultAdvertisedRwnd);
-  if (!zero_win_probe_ok &&
-      (cur_buffered + new_chunk_cost > kDefaultAdvertisedRwnd ||
-       rx_seen_tsns_.size() >= kMaxSeenTsns ||
-       rx_fragments_.size() >= kMaxRxFragments)) {
-    drop_before_sack();
-    return;
-  }
-
-  const bool unordered = (chunk_flags & kDataFlagUnordered) != 0u;
-  int16_t ssn_delta = 0;
-  int64_t expected_ssn = 0;
-  if (!unordered) {
-    const auto exp_it = next_expected_ssn_.find(sid);
-    expected_ssn = (exp_it != next_expected_ssn_.end()) ? exp_it->second : 0;
-    ssn_delta = static_cast<int16_t>(
-        ssn - static_cast<uint16_t>(expected_ssn & 0xFFFFLL));
-    if (ssn_delta >= 16384) {
-      drop_before_sack();
+  void OnTick(Timestamp now) {
+    if (!started)
+      return;
+    if (state != AS::kEstablished) {
+      if (state == AS::kClosed && tp.hs_start.IsFinite() && (now - tp.hs_start) >= TdMs(1000))
+        return state = AS::kCookieWait, SendInit(now);
+      const int64_t bo = std::min<int64_t>(1000, 100LL << std::min<uint32_t>(tp.hs_rtx, 4));
+      if (tp.hs_tx.IsFinite() && (now - tp.hs_tx) >= TdMs(bo)) {
+        if (tp.hs_rtx++ >= 10)
+          return Shutdown(true);
+        state == AS::kCookieWait ? SendInit(now) : (state == AS::kCookieEchoed
+            && !tp.cookie.empty() ? SendCookieEcho(now) : void());
+      }
       return;
     }
-    if (ssn_delta > 0) {
-      const int64_t uw_ssn = expected_ssn + ssn_delta;
-      const auto ord_it = ordered_ready_.find(sid);
-      const bool already_has_ssn =
-          (ord_it != ordered_ready_.end() &&
-           ord_it->second.find(uw_ssn) != ord_it->second.end());
-      if (!already_has_ssn) {
-        if (ordered_ready_count_ >= kMaxTotalOrderedBufferedMsgs ||
-            (ord_it != ordered_ready_.end() &&
-             ord_it->second.size() >= kMaxStreamOrderedBufferedMsgs)) {
-          drop_before_sack();
-          return;
-        }
+    if (tp.sack_needed && tp.sack_dl.IsFinite() && now >= tp.sack_dl)
+      SendSack();
+    CheckAbandoned(now);
+    if (tp.inflight_reset) {
+      auto& r = *tp.inflight_reset;
+      const uint32_t sh = r.rtx_cnt > 0 ? std::min<uint32_t>(r.rtx_cnt - 1, 4) : 0;
+      if (!r.sent_at.IsFinite() || (now - r.sent_at) >= TdUs(std::min<int64_t>(2'000'000, tp.rto_us
+          << sh)))
+        r.rtx_cnt >= 10 ? FinishOutReset(std::move(r.sids), false, true, now) : SendOutReset(now);
+    } else if (!tp.reset_q.empty())
+      PumpReset(now);
+    if (tp.t3_dl.IsFinite() && now >= tp.t3_dl) {
+      if (++tp.assoc_rtx > 10)
+        return Shutdown(true);
+      bool marked = false;
+      for (int64_t t = tp.base_tsn; t < tp.unsent_tsn; ++t) {
+        auto& c = tp.out_q[size_t(t - tp.base_tsn)];
+        (!c.acked && !c.abandoned && c.tx_cnt > 0) ? (c.need_rtx = marked = true, Unflight(c))
+            : void();
       }
+      tp.has_rtx_pend |= marked;
+      if (marked || (tp.prsctp && acked_tsn < adv_ack)) {
+        tp.fast_exit = -1, tp.pba = 0;
+        if (marked)
+          tp.ssthresh = std::max<size_t>(tp.cwnd / 2, 4 * kMaxPkt), tp.cwnd = 2 * kMaxPkt;
+        tp.rto_us = std::min<int64_t>(tp.rto_us * 2, 2'000'000), tp.t3_dl = now + TdUs(tp.rto_us);
+        const int64_t adv_pre = adv_ack;
+        CheckAbandoned(now);
+        if (tp.prsctp && adv_ack == adv_pre && acked_tsn < adv_ack)
+          SendFwdTsn(now);
+        FlushTx(now), RefreshT3(now, false);
+      } else
+        tp.t3_dl = kPosInf;
     }
   }
-
-  if (ppid != kPpidDcep &&
-      sid_to_channel_id_.find(sid) == sid_to_channel_id_.end()) {
-    const auto early_it = early_rx_messages_.find(sid);
-    if (early_it == early_rx_messages_.end() &&
-        early_rx_messages_.size() >= kMaxEarlyRxStreams) {
-      drop_before_sack();
-      return;
-    }
-    const size_t cur_early =
-        (early_it != early_rx_messages_.end()) ? early_it->second.size() : 0;
-    const auto ord_it = ordered_ready_.find(sid);
-    const size_t cur_ord =
-        (ord_it != ordered_ready_.end()) ? ord_it->second.size() : 0;
-    if (cur_early + cur_ord >= kMaxEarlyRxMsgsPerStream) {
-      drop_before_sack();
-      return;
-    }
-  }
-
-  if (!has_peer_initial_tsn_) {
-    peer_initial_tsn_ = tsn;
-    peer_cum_tsn_ack_unwrapped_ = base_cum_tsn;
-    has_peer_initial_tsn_ = true;
-  }
-
-  sack_needed_ = true;
-  ++packets_since_sack_;
-
-  rx_seen_tsns_.insert(uw_tsn);
-  while (true) {
-    const auto next_it = rx_seen_tsns_.find(peer_cum_tsn_ack_unwrapped_ + 1);
-    if (next_it == rx_seen_tsns_.end()) {
-      break;
-    }
-    peer_cum_tsn_ack_unwrapped_ = *next_it;
-    rx_seen_tsns_.erase(next_it);
-  }
-
-  InboundDataFragment frag;
-  frag.tsn = tsn;
-  frag.sid = sid;
-  frag.ssn = ssn;
-  frag.ppid = ppid;
-  frag.flags = chunk_flags;
-  frag.payload.assign(user_data.begin(), user_data.end());
-  const size_t frag_sz = frag.payload.size();
-  auto [ins_it, inserted] = rx_fragments_.emplace(uw_tsn, std::move(frag));
-  (void)ins_it;
-  if (inserted) {
-    rx_frag_bytes_ += frag_sz;
-  }
-
-  TryReassembleAround(uw_tsn);
-  ProcessPendingInboundResetIfReady(now);
+};
+SctpDataChannelManager::SctpDataChannelManager(Clock* c, SctpDataChannelObserver* o)
+    : impl_(std::make_unique<Impl>(c, o)) {}
+SctpDataChannelManager::~SctpDataChannelManager() = default;
+void SctpDataChannelManager::ConfigureAndStart(DtlsRole role, uint16_t lport, uint16_t rport) {
+  impl_->role = role, impl_->lport = lport ? lport : 5000, impl_->rport = rport ? rport : 5000;
+  if (std::exchange(impl_->started, true))
+    return;
+  impl_->lvtag == 0 ? impl_->InitLocal() : void();
+  const Timestamp now = (impl_->tp.hs_start = impl_->clock->CurrentTime());
+  if (role == DtlsRole::kClient)
+    impl_->state = AS::kCookieWait, impl_->SendInit(now);
 }
-
-void SctpDataChannelManager::TryReassembleAround(int64_t pivot_tsn) {
-  auto pivot_it = rx_fragments_.find(pivot_tsn);
-  if (pivot_it == rx_fragments_.end()) {
-    return;
-  }
-
-  // 向回查找连续 TSN 直至定位起始分片（B=1）。
-  int64_t start_tsn = pivot_tsn;
-  while ((rx_fragments_[start_tsn].flags & kDataFlagBegin) == 0u) {
-    const auto prev_it = rx_fragments_.find(start_tsn - 1);
-    if (prev_it == rx_fragments_.end() ||
-        (prev_it->second.flags & kDataFlagEnd) != 0u) {
-      return;
-    }
-    start_tsn = prev_it->first;
-  }
-
-  // 向前查找连续 TSN 直至定位结束分片（E=1）。
-  int64_t end_tsn = pivot_tsn;
-  while ((rx_fragments_[end_tsn].flags & kDataFlagEnd) == 0u) {
-    const auto next_it = rx_fragments_.find(end_tsn + 1);
-    if (next_it == rx_fragments_.end() ||
-        (next_it->second.flags & kDataFlagBegin) != 0u) {
-      return;
-    }
-    end_tsn = next_it->first;
-  }
-
-  const auto first_it = rx_fragments_.find(start_tsn);
-  const uint16_t sid = first_it->second.sid;
-  const uint16_t ssn = first_it->second.ssn;
-  const uint32_t ppid = first_it->second.ppid;
-  const bool unordered = (first_it->second.flags & kDataFlagUnordered) != 0u;
-
-  size_t total_bytes = 0;
-  bool valid_chain = true;
-  for (int64_t cur = start_tsn; cur <= end_tsn; ++cur) {
-    const auto& f = rx_fragments_[cur];
-    const bool f_unordered = (f.flags & kDataFlagUnordered) != 0u;
-    if (f.sid != sid || f_unordered != unordered ||
-        (!unordered && f.ssn != ssn)) {
-      valid_chain = false;
-      break;
-    }
-    total_bytes += f.payload.size();
-    if (total_bytes > kDefaultAdvertisedRwnd) {
-      valid_chain = false;
-      break;
-    }
-  }
-
-  std::vector<uint8_t> full_payload;
-  if (valid_chain) {
-    full_payload.reserve(total_bytes);
-  }
-  for (int64_t cur = start_tsn; cur <= end_tsn; ++cur) {
-    const auto it = rx_fragments_.find(cur);
-    const size_t piece_sz = it->second.payload.size();
-    if (valid_chain) {
-      full_payload.insert(full_payload.end(), it->second.payload.begin(),
-                          it->second.payload.end());
-    }
-    rx_frag_bytes_ =
-        (rx_frag_bytes_ >= piece_sz) ? (rx_frag_bytes_ - piece_sz) : 0;
-    rx_fragments_.erase(it);
-  }
-  if (!valid_chain) {
-    return;
-  }
-
-  DeliverReassembledMessage(sid, ssn, ppid, unordered, std::move(full_payload));
+void SctpDataChannelManager::Shutdown(bool notify) {
+  impl_->Shutdown(notify);
 }
-
-void SctpDataChannelManager::DeliverReassembledMessage(
-    uint16_t sid,
-    uint16_t ssn,
-    uint32_t ppid,
-    bool unordered,
-    std::vector<uint8_t> payload) {
-  if (unordered) {
-    // RFC 8832 第 5.1 节：DCEP 控制报文（OPEN/ACK）必须使用有序模式发送，拒绝无序 DCEP 注入。
-    if (ppid == kPpidDcep) {
-      RTC_LOG(kWarning) << "Rejected unordered DCEP message on sid=" << sid;
-      return;
-    }
-    DeliverUserPayloadOnStream(sid, ppid, std::move(payload));
-    return;
-  }
-
-  auto& expected = next_expected_ssn_[sid];
-  const int16_t ssn_delta =
-      static_cast<int16_t>(ssn - static_cast<uint16_t>(expected & 0xFFFFLL));
-  if (ssn_delta < 0 || ssn_delta >= 16384) {
-    return;
-  }
-  const int64_t uw_ssn = expected + ssn_delta;
-  auto& stream_map = ordered_ready_[sid];
-  const size_t msg_sz = payload.size();
-  auto [it, inserted] =
-      stream_map.emplace(uw_ssn, ReassembledMessage{ppid, std::move(payload)});
-  (void)it;
-  if (inserted) {
-    ordered_ready_bytes_ += msg_sz;
-    ++ordered_ready_count_;
-  }
-  DrainOrderedStream(sid);
+void SctpDataChannelManager::set_remote_max_message_size(uint32_t m) {
+  impl_->rem_max_msg = m;
 }
-
-void SctpDataChannelManager::DrainOrderedStream(uint16_t sid) {
-  auto exp_it = next_expected_ssn_.find(sid);
-  if (exp_it == next_expected_ssn_.end()) {
-    exp_it = next_expected_ssn_.emplace(sid, 0).first;
-  }
-  auto ord_it = ordered_ready_.find(sid);
-  if (ord_it == ordered_ready_.end()) {
-    return;
-  }
-
-  while (!ord_it->second.empty()) {
-    auto msg_it = ord_it->second.begin();
-    if (msg_it->first < exp_it->second) {
-      const size_t drop_sz = msg_it->second.payload.size();
-      ordered_ready_bytes_ = (ordered_ready_bytes_ >= drop_sz)
-                                 ? (ordered_ready_bytes_ - drop_sz)
-                                 : 0;
-      ordered_ready_count_ =
-          (ordered_ready_count_ > 0) ? (ordered_ready_count_ - 1) : 0;
-      ord_it->second.erase(msg_it);
-      continue;
-    }
-    if (msg_it->first != exp_it->second) {
-      break;
-    }
-    ++exp_it->second;
-    const size_t msg_sz = msg_it->second.payload.size();
-    ordered_ready_bytes_ =
-        (ordered_ready_bytes_ >= msg_sz) ? (ordered_ready_bytes_ - msg_sz) : 0;
-    ordered_ready_count_ =
-        (ordered_ready_count_ > 0) ? (ordered_ready_count_ - 1) : 0;
-    ReassembledMessage msg = std::move(msg_it->second);
-    ord_it->second.erase(msg_it);
-
-    if (msg.ppid == kPpidDcep) {
-      HandleDcepMessage(sid, msg.payload);
-    } else {
-      DeliverUserPayloadOnStream(sid, msg.ppid, std::move(msg.payload));
-    }
-
-    // 回调期间通道可能被关闭或流被重置，重新校验迭代器有效性。
-    exp_it = next_expected_ssn_.find(sid);
-    ord_it = ordered_ready_.find(sid);
-    if (exp_it == next_expected_ssn_.end() || ord_it == ordered_ready_.end()) {
-      return;
-    }
-  }
-  if (ord_it->second.empty()) {
-    ordered_ready_.erase(ord_it);
-  }
+uint32_t SctpDataChannelManager::remote_max_message_size() const {
+  return impl_->rem_max_msg;
 }
-
-void SctpDataChannelManager::HandleDcepMessage(
-    uint16_t sid,
-    ArrayView<const uint8_t> payload) {
-  if (payload.empty()) {
-    return;
-  }
-  const uint8_t msg_type = payload[0];
-  if (msg_type == kDcepMsgAck) {
-    return;
-  }
-  if (msg_type != kDcepMsgOpen || payload.size() < 12) {
-    return;
-  }
-
-  // RFC 8832 第 5.1 节：拒绝在已打开本地流上的 DCEP OPEN 冲突（Glare），禁止静默合并。
-  if (sid_to_channel_id_.find(sid) != sid_to_channel_id_.end()) {
-    RTC_LOG(kWarning) << "Rejected DCEP OPEN glare on already-open stream sid="
-                      << sid;
-    return;
-  }
-  if (channels_.size() >= 2048) {
-    return;
-  }
-
-  const uint8_t chan_type = payload[1];
-  const uint32_t rel_param = ReadBigEndian32(payload.data() + 4);
-  const uint16_t label_len = ReadBigEndian16(payload.data() + 8);
-  const uint16_t proto_len = ReadBigEndian16(payload.data() + 10);
-  if (12u + label_len + proto_len > payload.size()) {
-    return;
-  }
-
-  const uint8_t rel_kind = static_cast<uint8_t>(chan_type & 0x7Fu);
-  if (rel_kind > 0x02u) {
-    RTC_LOG(kWarning) << "Rejected DCEP OPEN with unsupported channel_type="
-                      << static_cast<int>(chan_type);
-    return;
-  }
-  const int32_t clamped_rel = static_cast<int32_t>(
-      std::min<uint32_t>(rel_param, static_cast<uint32_t>(INT32_MAX)));
-
-  std::string label(reinterpret_cast<const char*>(payload.data() + 12),
-                    label_len);
-  std::string proto(
-      reinterpret_cast<const char*>(payload.data() + 12 + label_len),
-      proto_len);
-  // RFC 8832 第 5.1 节：Label 与 Protocol 字段必须为合法的 UTF-8 字符串。
-  if (!IsValidUtf8(label) || !IsValidUtf8(proto)) {
-    RTC_LOG(kWarning) << "Rejected DCEP OPEN with invalid UTF-8 label/protocol";
-    return;
-  }
-
-  const int channel_id = next_channel_id_++;
-  ChannelEntry entry;
-  entry.channel_id = channel_id;
-  entry.config.label = label;
-  entry.config.protocol = proto;
-  entry.config.ordered = (chan_type & 0x80u) == 0u;
-  if (rel_kind == 0x01u) {
-    entry.config.max_retransmits = clamped_rel;
-  } else if (rel_kind == 0x02u) {
-    entry.config.max_packet_lifetime_ms = clamped_rel;
-  }
-  entry.sctp_sid = sid;
-  entry.state = RTC_DATA_CHANNEL_OPEN;
-  entry.open_sent = true;
-  entry.open_notified = true;
-  channels_.emplace(channel_id, std::move(entry));
-  sid_to_channel_id_[sid] = channel_id;
-
-  if (observer_ != nullptr) {
-    observer_->OnSctpDataChannelState(channel_id, label, RTC_DATA_CHANNEL_OPEN);
-  }
-
-  SendDcepAck(sid, clock_->CurrentTime());
-
-  // 冲刷可能在无序模式下先于 DATA_CHANNEL_OPEN 到达的应用消息并归还接收缓冲计数。
-  const auto early_it = early_rx_messages_.find(sid);
-  if (early_it != early_rx_messages_.end()) {
-    auto queue = std::move(early_it->second);
-    early_rx_messages_.erase(early_it);
-    for (const auto& [is_bin, msg_data] : queue) {
-      (void)is_bin;
-      early_rx_bytes_ = (early_rx_bytes_ >= msg_data.size())
-                            ? (early_rx_bytes_ - msg_data.size())
-                            : 0;
-    }
-    early_rx_count_ =
-        (early_rx_count_ >= queue.size()) ? (early_rx_count_ - queue.size()) : 0;
-    for (auto& [is_bin, msg_data] : queue) {
-      if (observer_ != nullptr) {
-        observer_->OnSctpDataChannelMessage(channel_id, is_bin,
-                                            std::move(msg_data));
-      }
-    }
-  }
+bool SctpDataChannelManager::IsAssociationEstablished() const {
+  return impl_->state == AS::kEstablished;
 }
-
-void SctpDataChannelManager::DeliverUserPayloadOnStream(
-    uint16_t sid,
-    uint32_t ppid,
-    std::vector<uint8_t> payload) {
-  // RFC 8831 第 6.6 节：PPID 52/54 为旧式非 EOR 分块消息，须按流累积至收到终止 PPID 53/51 后再合并投递。
-  if (ppid == kPpidWebRtcBinaryPartial || ppid == kPpidWebRtcStringPartial) {
-    const bool partial_is_bin = (ppid == kPpidWebRtcBinaryPartial);
-    auto& part = partial_rx_messages_[sid];
-    if (!part.data.empty() && part.is_binary != partial_is_bin) {
-      partial_rx_bytes_ = (partial_rx_bytes_ >= part.data.size())
-                              ? (partial_rx_bytes_ - part.data.size())
-                              : 0;
-      part.data.clear();
-    }
-    part.is_binary = partial_is_bin;
-    if (part.data.size() + payload.size() + kRxEntryOverheadBytes >
-        kDefaultAdvertisedRwnd) {
-      partial_rx_bytes_ = (partial_rx_bytes_ >= part.data.size())
-                              ? (partial_rx_bytes_ - part.data.size())
-                              : 0;
-      partial_rx_messages_.erase(sid);
-      return;
-    }
-    part.data.insert(part.data.end(), payload.begin(), payload.end());
-    partial_rx_bytes_ += payload.size();
-    return;
-  }
-
-  bool is_binary = true;
-  if (ppid == kPpidWebRtcString) {
-    is_binary = false;
-  } else if (ppid == kPpidWebRtcStringEmpty) {
-    is_binary = false;
-    payload.clear();
-  } else if (ppid == kPpidWebRtcBinaryEmpty) {
-    is_binary = true;
-    payload.clear();
-  } else if (ppid == kPpidWebRtcBinary) {
-    is_binary = true;
-  } else {
-    RTC_LOG(kWarning) << "Rejected SCTP user message with unknown PPID=" << ppid;
-    return;
-  }
-
-  const auto part_it = partial_rx_messages_.find(sid);
-  if (part_it != partial_rx_messages_.end()) {
-    const bool same_mode = (part_it->second.is_binary == is_binary);
-    partial_rx_bytes_ =
-        (partial_rx_bytes_ >= part_it->second.data.size())
-            ? (partial_rx_bytes_ - part_it->second.data.size())
-            : 0;
-    std::vector<uint8_t> merged = std::move(part_it->second.data);
-    partial_rx_messages_.erase(part_it);
-    if (!same_mode) {
-      RTC_LOG(kWarning) << "Dropped mismatched partial PPID prefix on sid="
-                        << sid;
-    } else {
-      merged.insert(merged.end(), payload.begin(), payload.end());
-      payload = std::move(merged);
-    }
-  }
-  if (!is_binary &&
-      !IsValidUtf8(std::string_view(
-          reinterpret_cast<const char*>(payload.data()), payload.size()))) {
-    RTC_LOG(kWarning) << "Dropped SCTP WebRTC string message with invalid UTF-8";
-    return;
-  }
-
-  const auto cid_it = sid_to_channel_id_.find(sid);
-  if (cid_it == sid_to_channel_id_.end()) {
-    if (early_rx_messages_.find(sid) == early_rx_messages_.end() &&
-        early_rx_messages_.size() >= kMaxEarlyRxStreams) {
-      return;
-    }
-    auto& q = early_rx_messages_[sid];
-    if (q.size() < kMaxEarlyRxMsgsPerStream) {
-      early_rx_bytes_ += payload.size();
-      ++early_rx_count_;
-      q.emplace_back(is_binary, std::move(payload));
-    } else if (q.empty()) {
-      early_rx_messages_.erase(sid);
-    }
-    return;
-  }
-  if (observer_ != nullptr) {
-    observer_->OnSctpDataChannelMessage(cid_it->second, is_binary,
-                                        std::move(payload));
-  }
+int SctpDataChannelManager::CreateDataChannel(const DataChannelConfig& c) {
+  return impl_->Create(c);
 }
-
-void SctpDataChannelManager::HandleForwardTsnChunk(
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  if (assoc_state_ != AssocState::kEstablished || chunk_body.size() < 4 ||
-       !has_peer_initial_tsn_) {
-    return;
-  }
-  const uint32_t new_cum_tsn = ReadBigEndian32(chunk_body.data());
-  const int32_t fwd_delta = static_cast<int32_t>(
-      new_cum_tsn -
-      static_cast<uint32_t>(peer_cum_tsn_ack_unwrapped_ & 0xFFFFFFFFULL));
-  if (fwd_delta > 0 && fwd_delta <= 65536) {
-    peer_cum_tsn_ack_unwrapped_ += fwd_delta;
-  } else if (fwd_delta > 65536) {
-    return;
-  }
-
-  for (auto it = rx_seen_tsns_.begin(); it != rx_seen_tsns_.end();) {
-    if (*it <= peer_cum_tsn_ack_unwrapped_) {
-      it = rx_seen_tsns_.erase(it);
-    } else {
-      break;
-    }
-  }
-  while (true) {
-    const auto next_it = rx_seen_tsns_.find(peer_cum_tsn_ack_unwrapped_ + 1);
-    if (next_it == rx_seen_tsns_.end()) {
-      break;
-    }
-    peer_cum_tsn_ack_unwrapped_ = *next_it;
-    rx_seen_tsns_.erase(next_it);
-  }
-  for (auto it = rx_fragments_.begin(); it != rx_fragments_.end();) {
-    if (it->first <= peer_cum_tsn_ack_unwrapped_) {
-      const size_t fsz = it->second.payload.size();
-      rx_frag_bytes_ = (rx_frag_bytes_ >= fsz) ? (rx_frag_bytes_ - fsz) : 0;
-      it = rx_fragments_.erase(it);
-    } else {
-      break;
-    }
-  }
-
-  // RFC 3758 第 3.6 节：推进被跳过的有序流 SSN 并立即投递后续已就绪消息。
-  for (size_t off = 4; off + 4 <= chunk_body.size(); off += 4) {
-    const uint16_t sid = ReadBigEndian16(chunk_body.data() + off);
-    if (sid >= negotiated_mis_) {
-      continue;
-    }
-    const uint16_t skipped_ssn = ReadBigEndian16(chunk_body.data() + off + 2);
-    auto& expected = next_expected_ssn_[sid];
-    const int16_t skip_delta = static_cast<int16_t>(
-        skipped_ssn - static_cast<uint16_t>(expected & 0xFFFFLL));
-    if (skip_delta >= 0 && skip_delta < 16384) {
-      expected += static_cast<int64_t>(skip_delta) + 1;
-    }
-    DrainOrderedStream(sid);
-  }
-  ProcessPendingInboundResetIfReady(now);
-  sack_needed_ = true;
+int SctpDataChannelManager::SendData(int cid, ByteView data, bool bin, bool fl) {
+  return impl_->SendView(cid, data, bin, fl);
 }
-
-void SctpDataChannelManager::ExecuteInboundStreamReset(
-    const std::vector<uint16_t>& sids,
-    Timestamp now) {
-  for (uint16_t sid : sids) {
-    if (sid >= negotiated_mis_) {
-      continue;
-    }
-    ClearStreamRxState(sid, /*clear_early_rx=*/true);
-
-    const auto cid_it = sid_to_channel_id_.find(sid);
-    if (cid_it == sid_to_channel_id_.end()) {
-      continue;
-    }
-    const int cid = cid_it->second;
-    sid_to_channel_id_.erase(cid_it);
-
-    const auto ch_it = channels_.find(cid);
-    if (ch_it == channels_.end()) {
-      continue;
-    }
-    ch_it->second.inbound_reset_done = true;
-
-    // RFC 8831 第 6.7 节：收到对端 Outgoing SSN Reset Request 后自动回发本端流重置请求以完成双向关闭。
-    if (!ch_it->second.outbound_reset_queued &&
-        !ch_it->second.outbound_reset_done) {
-      const bool notify_closing =
-          (ch_it->second.state != RTC_DATA_CHANNEL_CLOSING &&
-           ch_it->second.state != RTC_DATA_CHANNEL_CLOSED);
-      ch_it->second.state = RTC_DATA_CHANNEL_CLOSING;
-      ch_it->second.pending_messages.clear();
-      ch_it->second.pending_bytes = 0;
-      const std::string label = ch_it->second.config.label;
-      if (notify_closing && observer_ != nullptr) {
-        observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSING);
-      }
-      const auto recheck_it = channels_.find(cid);
-      if (recheck_it != channels_.end() &&
-          !recheck_it->second.outbound_reset_queued &&
-          !recheck_it->second.outbound_reset_done) {
-        recheck_it->second.outbound_reset_queued = true;
-        EnqueueOutgoingStreamReset(sid, now);
-      }
-    }
-    FinalizeChannelCloseIfReady(cid);
-  }
+int SctpDataChannelManager::SendDataVector(int cid, std::vector<uint8_t> data, bool bin, bool fl) {
+  return impl_->SendView(cid, ByteView(data.data(), data.size()), bin, fl);
 }
-
-void SctpDataChannelManager::ProcessPendingInboundResetIfReady(Timestamp now) {
-  if (!pending_inbound_reset_.has_value() || !has_peer_initial_tsn_) {
-    return;
-  }
-  if (peer_cum_tsn_ack_unwrapped_ <
-      pending_inbound_reset_->req_last_tsn_unwrapped) {
-    return;
-  }
-
-  DeferredInboundReset ready = std::move(*pending_inbound_reset_);
-  pending_inbound_reset_.reset();
-  last_peer_reconfig_seq_ = ready.req_seq;
-  SendReconfigResponse(ready.req_seq, kReconfigResultSuccessPerformed);
-  ExecuteInboundStreamReset(ready.sids, now);
+void SctpDataChannelManager::FlushPendingData() {
+  impl_->FlushTx(impl_->clock->CurrentTime());
 }
-
-void SctpDataChannelManager::HandleReconfigChunk(
-    ArrayView<const uint8_t> chunk_body,
-    Timestamp now) {
-  if (assoc_state_ != AssocState::kEstablished || !has_peer_initial_tsn_) {
-    return;
-  }
-  size_t off = 0;
-  while (off + 4 <= chunk_body.size()) {
-    const uint16_t ptype = ReadBigEndian16(chunk_body.data() + off);
-    const uint16_t plen = ReadBigEndian16(chunk_body.data() + off + 2);
-    if (plen < 4 || off + plen > chunk_body.size()) {
-      break;
-    }
-    if (ptype == kParamOutgoingSsnResetReq && plen >= 16) {
-      const uint32_t req_seq = ReadBigEndian32(chunk_body.data() + off + 4);
-      const uint32_t req_last_tsn =
-          ReadBigEndian32(chunk_body.data() + off + 12);
-
-      std::vector<uint16_t> sids;
-      if (plen == 16) {
-        // RFC 6525 第 4.1 节：当 Outgoing SSN Reset Request 未列出任何流号时，重置所有活跃入站流。
-        std::set<uint16_t> all_sids;
-        for (const auto& [sid_k, cid_v] : sid_to_channel_id_) {
-          (void)cid_v;
-          if (sid_k < negotiated_mis_) {
-            all_sids.insert(sid_k);
-          }
-        }
-        for (const auto& [sid_k, exp_v] : next_expected_ssn_) {
-          (void)exp_v;
-          if (sid_k < negotiated_mis_) {
-            all_sids.insert(sid_k);
-          }
-        }
-        sids.assign(all_sids.begin(), all_sids.end());
-      } else {
-        for (size_t s_off = off + 16; s_off + 2 <= off + plen; s_off += 2) {
-          const uint16_t sid = ReadBigEndian16(chunk_body.data() + s_off);
-          if (sid < negotiated_mis_) {
-            sids.push_back(sid);
-          }
-        }
-      }
-
-      if (pending_inbound_reset_.has_value() &&
-          req_seq == pending_inbound_reset_->req_seq) {
-        if (peer_cum_tsn_ack_unwrapped_ >=
-            pending_inbound_reset_->req_last_tsn_unwrapped) {
-          ProcessPendingInboundResetIfReady(now);
-        } else {
-          SendReconfigResponse(req_seq, kReconfigResultInProgress);
-        }
-      } else if (last_peer_reconfig_seq_.has_value() &&
-                 req_seq == *last_peer_reconfig_seq_) {
-        SendReconfigResponse(req_seq, kReconfigResultSuccessPerformed);
-      } else if (!last_peer_reconfig_seq_.has_value() ||
-                 static_cast<int32_t>(req_seq - *last_peer_reconfig_seq_) > 0) {
-        const int32_t last_tsn_delta = static_cast<int32_t>(
-            req_last_tsn - static_cast<uint32_t>(peer_cum_tsn_ack_unwrapped_ &
-                                                 0xFFFFFFFFULL));
-        if (last_tsn_delta <= 1048576) {
-          const int64_t req_last_tsn_uw =
-              peer_cum_tsn_ack_unwrapped_ + last_tsn_delta;
-          if (peer_cum_tsn_ack_unwrapped_ < req_last_tsn_uw) {
-            pending_inbound_reset_ =
-                DeferredInboundReset{req_seq, req_last_tsn_uw, std::move(sids)};
-            SendReconfigResponse(req_seq, kReconfigResultInProgress);
-          } else {
-            pending_inbound_reset_.reset();
-            last_peer_reconfig_seq_ = req_seq;
-            SendReconfigResponse(req_seq, kReconfigResultSuccessPerformed);
-            ExecuteInboundStreamReset(sids, now);
-          }
-        }
-      }
-    } else if (ptype == kParamReconfigResponse && plen >= 12) {
-      const uint32_t resp_seq = ReadBigEndian32(chunk_body.data() + off + 4);
-      const uint32_t result = ReadBigEndian32(chunk_body.data() + off + 8);
-      if (inflight_outbound_reset_.has_value() &&
-          resp_seq == inflight_outbound_reset_->req_seq) {
-        if (result == kReconfigResultInProgress) {
-          inflight_outbound_reset_->last_sent_at = now;
-          inflight_outbound_reset_->rtx_count = 1;
-        } else {
-          const bool reset_succeeded =
-              (result == kReconfigResultSuccessNothingToDo ||
-               result == kReconfigResultSuccessPerformed);
-          const std::vector<uint16_t> reset_sids =
-              std::move(inflight_outbound_reset_->sids);
-          inflight_outbound_reset_.reset();
-
-          std::vector<int> affected_cids;
-          for (uint16_t sid : reset_sids) {
-            outbound_reset_pending_sids_.erase(sid);
-            abandoned_ordered_streams_.erase(sid);
-            for (auto& [cid, ch] : channels_) {
-              if (ch.sctp_sid.has_value() && *ch.sctp_sid == sid &&
-                  !ch.outbound_reset_done) {
-                ch.outbound_reset_done = true;
-                if (reset_succeeded) {
-                  ch.next_tx_ssn = 0;
-                }
-                affected_cids.push_back(cid);
-              }
-            }
-          }
-          for (int cid : affected_cids) {
-            FinalizeChannelCloseIfReady(cid);
-          }
-          PumpOutboundStreamResetQueue(now);
-        }
-      }
-    }
-    off += (static_cast<size_t>(plen) + 3u) & ~size_t{3};
-  }
+int SctpDataChannelManager::CloseDataChannel(int cid) {
+  const auto it = impl_->chans.find(cid);
+  if (it == impl_->chans.end())
+    return RTC_ERR_INVALID_ARG;
+  if (it->second.state != kDcClosed)
+    it->second.pend_msgs.clear(), it->second.pend_bytes = 0, (impl_->state != AS::kEstablished
+        || !it->second.sid) ? impl_->EraseChan(cid, true) : impl_->StartOutClose(cid,
+        impl_->clock->CurrentTime());
+  return RTC_OK;
 }
-
-void SctpDataChannelManager::SendSackChunk(Timestamp /*now*/) {
-  if (!has_peer_initial_tsn_ || peer_vtag_ == 0) {
-    return;
-  }
-
-  std::vector<std::pair<uint16_t, uint16_t>> gaps;
-  if (!rx_seen_tsns_.empty()) {
-    int64_t range_start = *rx_seen_tsns_.begin();
-    int64_t range_end = range_start;
-    for (auto it = std::next(rx_seen_tsns_.begin()); it != rx_seen_tsns_.end();
-         ++it) {
-      if (*it == range_end + 1) {
-        range_end = *it;
-      } else {
-        const int64_t s_off = range_start - peer_cum_tsn_ack_unwrapped_;
-        const int64_t e_off = range_end - peer_cum_tsn_ack_unwrapped_;
-        if (s_off > 0 && s_off <= 65535 && e_off >= s_off && e_off <= 65535 &&
-            gaps.size() < 32) {
-          gaps.emplace_back(static_cast<uint16_t>(s_off),
-                            static_cast<uint16_t>(e_off));
-        }
-        range_start = *it;
-        range_end = *it;
-      }
-    }
-    const int64_t s_off = range_start - peer_cum_tsn_ack_unwrapped_;
-    const int64_t e_off = range_end - peer_cum_tsn_ack_unwrapped_;
-    if (s_off > 0 && s_off <= 65535 && e_off >= s_off && e_off <= 65535 &&
-        gaps.size() < 32) {
-      gaps.emplace_back(static_cast<uint16_t>(s_off),
-                        static_cast<uint16_t>(e_off));
-    }
-  }
-
-  std::vector<uint8_t> sack;
-  const uint16_t len = static_cast<uint16_t>(16 + gaps.size() * 4);
-  AppendChunkHeader(kChunkSack, 0, len, &sack);
-  uint8_t fixed[12]{};
-  WriteBigEndian32(fixed,
-                   static_cast<uint32_t>(peer_cum_tsn_ack_unwrapped_ &
-                                         0xFFFFFFFFULL));
-  WriteBigEndian32(fixed + 4, CurrentAdvertisedRwnd());
-  WriteBigEndian16(fixed + 8, static_cast<uint16_t>(gaps.size()));
-  WriteBigEndian16(fixed + 10, 0);
-  sack.insert(sack.end(), fixed, fixed + sizeof(fixed));
-  for (const auto& [g_start, g_end] : gaps) {
-    uint8_t gbuf[4];
-    WriteBigEndian16(gbuf, g_start);
-    WriteBigEndian16(gbuf + 2, g_end);
-    sack.insert(sack.end(), gbuf, gbuf + 4);
-  }
-
-  SendChunksPacket(peer_vtag_, sack);
-  sack_needed_ = false;
-  packets_since_sack_ = 0;
-  sack_deadline_ = Timestamp::PlusInfinity();
+void SctpDataChannelManager::OnInboundSctpPacket(ByteView pkt, Timestamp now) {
+  impl_->OnPacket(pkt, now);
 }
-
-void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body,
-                                             Timestamp now) {
-  if (assoc_state_ != AssocState::kEstablished || chunk_body.size() < 12) {
-    return;
-  }
-  const uint32_t cum_ack = ReadBigEndian32(chunk_body.data());
-  const uint32_t sack_arwnd = ReadBigEndian32(chunk_body.data() + 4);
-  const uint16_t num_gaps = ReadBigEndian16(chunk_body.data() + 8);
-  if (12u + static_cast<size_t>(num_gaps) * 4u > chunk_body.size()) {
-    return;
-  }
-
-  // RFC 4960 第 6.2.1 节：丢弃乱序旧 SACK（cum_delta < 0）及越界伪造 SACK（cum_ack > max_sent_tsn）。
-  const int32_t cum_delta = static_cast<int32_t>(
-      cum_ack -
-      static_cast<uint32_t>(last_acked_tx_tsn_unwrapped_ & 0xFFFFFFFFULL));
-  if (cum_delta < 0) {
-    return;
-  }
-  const int64_t cum_ack_uw = last_acked_tx_tsn_unwrapped_ + cum_delta;
-  const int64_t max_sent_tsn_uw = next_tx_tsn_unwrapped_ - 1;
-  if (cum_ack_uw > max_sent_tsn_uw) {
-    RTC_LOG(kWarning) << "Dropped SCTP SACK acknowledging unsent cum_ack="
-                      << cum_ack << " > max_sent_tsn="
-                      << static_cast<uint32_t>(max_sent_tsn_uw & 0xFFFFFFFFULL);
-    return;
-  }
-
-  std::vector<std::pair<int64_t, int64_t>> gap_ranges;
-  gap_ranges.reserve(num_gaps);
-  for (uint16_t i = 0; i < num_gaps; ++i) {
-    const uint16_t s_off = ReadBigEndian16(chunk_body.data() + 12 + i * 4);
-    const uint16_t e_off = ReadBigEndian16(chunk_body.data() + 14 + i * 4);
-    if (s_off > 0 && e_off >= s_off) {
-      const int64_t gs = cum_ack_uw + s_off;
-      const int64_t ge = cum_ack_uw + e_off;
-      if (ge > max_sent_tsn_uw) {
-        RTC_LOG(kWarning) << "Dropped SCTP SACK with unsent gap_end=" << ge;
-        return;
-      }
-      gap_ranges.emplace_back(gs, ge);
-    }
-  }
-
-  peer_rwnd_ = sack_arwnd;
-
-  const int64_t prev_last_acked = last_acked_tx_tsn_unwrapped_;
-  const int64_t prev_adv_ack = advanced_peer_ack_point_unwrapped_;
-  const bool cum_ack_advanced = (cum_ack_uw > last_acked_tx_tsn_unwrapped_);
-  if (cum_ack_advanced) {
-    last_acked_tx_tsn_unwrapped_ = cum_ack_uw;
-    if (cum_ack_uw > advanced_peer_ack_point_unwrapped_) {
-      advanced_peer_ack_point_unwrapped_ = cum_ack_uw;
-    }
-    if (in_fast_recovery_ && cum_ack_uw >= fast_recovery_exit_point_) {
-      in_fast_recovery_ = false;
-      fast_recovery_exit_point_ = -1;
-    }
-    if (last_acked_tx_tsn_unwrapped_ >= advanced_peer_ack_point_unwrapped_) {
-      abandoned_ordered_streams_.clear();
-      dup_sack_below_adv_count_ = 0;
-    } else {
-      for (auto st_it = abandoned_ordered_streams_.begin();
-           st_it != abandoned_ordered_streams_.end();) {
-        if (st_it->second.adv_tsn_unwrapped <= last_acked_tx_tsn_unwrapped_) {
-          st_it = abandoned_ordered_streams_.erase(st_it);
-        } else {
-          ++st_it;
-        }
-      }
-    }
-  }
-
-  int64_t highest_sacked_tsn_uw = cum_ack_uw;
-  if (!gap_ranges.empty()) {
-    highest_sacked_tsn_uw =
-        std::max(highest_sacked_tsn_uw, gap_ranges.back().second);
-  }
-
-  auto in_any_gap = [&gap_ranges](int64_t tsn_uw) {
-    for (const auto& [gs, ge] : gap_ranges) {
-      if (gs <= tsn_uw && tsn_uw <= ge) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  size_t newly_acked_bytes = 0;
-  bool fast_rtx_triggered = false;
-  bool rtt_sampled_in_sack = false;
-  for (auto it = outbound_chunks_.begin(); it != outbound_chunks_.end();) {
-    const int64_t tsn_uw = it->first;
-    OutboundDataChunk& ch = it->second;
-    const bool acked_now = (tsn_uw <= cum_ack_uw) || in_any_gap(tsn_uw);
-    if (acked_now && !ch.acked) {
-      ch.acked = true;
-      ch.needs_retransmit = false;
-      const size_t sz = 16 + ch.payload.size();
-      newly_acked_bytes += sz;
-      if (ch.in_flight) {
-        flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
-        ch.in_flight = false;
-      }
-      // RFC 9260 第 6.3.1 节：每个 SACK 最多更新一次 RTT 样本，避免批量确认多分片时过度偏置 SRTT。
-      if (!rtt_sampled_in_sack && ch.tx_count == 1 &&
-          ch.last_sent_at.IsFinite() && now.IsFinite()) {
-        rtt_sampled_in_sack = true;
-        const int64_t rtt =
-            std::max<int64_t>(1000, (now - ch.last_sent_at).us());
-        if (!has_rtt_sample_) {
-          srtt_us_ = rtt;
-          rttvar_us_ = rtt / 2;
-          has_rtt_sample_ = true;
-        } else {
-          const int64_t diff = std::abs(srtt_us_ - rtt);
-          rttvar_us_ = (3 * rttvar_us_ + diff) / 4;
-          srtt_us_ = (7 * srtt_us_ + rtt) / 8;
-        }
-        rto_us_ = std::clamp<int64_t>(srtt_us_ + 4 * rttvar_us_, 60'000,
-                                      2'000'000);
-      }
-    } else if (!ch.acked && !ch.abandoned && ch.tx_count > 0 &&
-               !ch.fast_retransmitted && !ch.needs_retransmit &&
-               tsn_uw < highest_sacked_tsn_uw) {
-      // RFC 4960 第 7.2.4 节：累计 3 次 Gap Ack 缺失报告触发单次快速重传。
-      ++ch.gap_reports;
-      if (ch.gap_reports >= 3) {
-        ch.needs_retransmit = true;
-        ch.fast_retransmitted = true;
-        ch.gap_reports = 0;
-        if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
-          flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
-          ch.in_flight = false;
-        }
-        if (ch.max_retransmits < 0 ||
-            ch.tx_count <= static_cast<uint32_t>(ch.max_retransmits)) {
-          fast_rtx_triggered = true;
-        }
-      }
-    }
-
-    if (tsn_uw <= last_acked_tx_tsn_unwrapped_) {
-      if (tsn_uw == advanced_peer_ack_point_unwrapped_ + 1) {
-        advanced_peer_ack_point_unwrapped_ = tsn_uw;
-      }
-      const size_t p_sz = ch.payload.size();
-      outbound_buffered_bytes_ = (outbound_buffered_bytes_ >= p_sz)
-                                     ? (outbound_buffered_bytes_ - p_sz)
-                                     : 0;
-      it = outbound_chunks_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  if (newly_acked_bytes > 0 || cum_ack_advanced) {
-    assoc_rtx_count_ = 0;
-  }
-
-  // RFC 4960 第 7.2.4 节：Fast Recovery 期间每个 RTT 最多减半一次 cwnd。
-  if (fast_rtx_triggered) {
-    if (!in_fast_recovery_) {
-      ssthresh_bytes_ = std::max<size_t>(cwnd_bytes_ / 2, 4 * 1200);
-      cwnd_bytes_ = ssthresh_bytes_;
-      partial_bytes_acked_ = 0;
-      in_fast_recovery_ = true;
-      fast_recovery_exit_point_ = max_sent_tsn_uw;
-    }
-  } else if (cum_ack_advanced && newly_acked_bytes > 0 && !in_fast_recovery_) {
-    if (cwnd_bytes_ <= ssthresh_bytes_) {
-      cwnd_bytes_ = std::min<size_t>(
-          cwnd_bytes_ + std::min<size_t>(newly_acked_bytes, 1200), 1024 * 1024);
-    } else {
-      partial_bytes_acked_ += newly_acked_bytes;
-      if (partial_bytes_acked_ >= cwnd_bytes_) {
-        partial_bytes_acked_ -= cwnd_bytes_;
-        cwnd_bytes_ = std::min<size_t>(cwnd_bytes_ + 1200, 1024 * 1024);
-      }
-    }
-  }
-
-  // RFC 3758 第 3.5 节：当 SACK 指示 cum_ack 仍落后于已发送的 advanced_peer_ack_point 时驱动重发。
-  bool need_reemit_ftsn = false;
-  if (peer_supports_prsctp_ && last_acked_tx_tsn_unwrapped_ < prev_adv_ack &&
-      (!gap_ranges.empty() || cum_ack_uw == prev_last_acked)) {
-    ++dup_sack_below_adv_count_;
-    const bool cooldown_ok =
-        !last_forward_tsn_tx_.IsFinite() || !now.IsFinite() ||
-        (now - last_forward_tsn_tx_) >= TimeDelta::Millis(20);
-    if (dup_sack_below_adv_count_ >= 2 || cooldown_ok) {
-      need_reemit_ftsn = true;
-    }
-  }
-
-  const int64_t adv_before_flush = advanced_peer_ack_point_unwrapped_;
-  FlushTransmitQueue(now, fast_rtx_triggered);
-  if (need_reemit_ftsn &&
-      advanced_peer_ack_point_unwrapped_ == adv_before_flush &&
-      last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_) {
-    SendForwardTsnChunk(now);
-  }
-
-  const bool has_unacked_ftsn =
-      peer_supports_prsctp_ &&
-      (last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_);
-  if (flight_bytes_ == 0 && !has_unacked_ftsn) {
-    t3_rtx_deadline_ = Timestamp::PlusInfinity();
-  } else if (newly_acked_bytes > 0 || cum_ack_advanced ||
-             !t3_rtx_deadline_.IsFinite()) {
-    t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
-  }
-}
-
 void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
-  if (!started_) {
-    return;
-  }
-
-  // 1. 驱动 SCTP 四次握手重传（以及被动端超时兜底主动握手）。
-  if (assoc_state_ != AssocState::kEstablished) {
-    if (assoc_state_ == AssocState::kClosed &&
-        handshake_started_at_.IsFinite() &&
-        (now - handshake_started_at_) >= TimeDelta::Millis(1000)) {
-      assoc_state_ = AssocState::kCookieWait;
-      SendInitChunk(now);
-      return;
-    }
-    const int64_t backoff_ms = std::min<int64_t>(
-        1000, 100LL << std::min<uint32_t>(handshake_rtx_count_, 4));
-    if (last_handshake_tx_.IsFinite() &&
-        (now - last_handshake_tx_) >= TimeDelta::Millis(backoff_ms)) {
-      if (handshake_rtx_count_ >= 10) {
-        // RFC 9260 第 8.1 节：超过 Association.Max.Retrans（10 次）仍无响应时中止挂起偶联并回收待发通道内存。
-        RTC_LOG(kWarning)
-            << "SCTP handshake exceeded max retransmissions, closing channels";
-        std::vector<std::pair<int, std::string>> to_close;
-        for (auto& [cid, ch] : channels_) {
-          if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
-            ch.state = RTC_DATA_CHANNEL_CLOSED;
-            to_close.emplace_back(cid, ch.config.label);
-          }
-        }
-        Shutdown();
-        for (const auto& [cid, label] : to_close) {
-          if (observer_ != nullptr) {
-            observer_->OnSctpDataChannelState(cid, label,
-                                              RTC_DATA_CHANNEL_CLOSED);
-          }
-        }
-        return;
-      }
-      ++handshake_rtx_count_;
-      if (assoc_state_ == AssocState::kCookieWait) {
-        SendInitChunk(now);
-      } else if (assoc_state_ == AssocState::kCookieEchoed &&
-                 !pending_cookie_.empty()) {
-        std::vector<uint8_t> echo_chunk;
-        AppendChunkHeader(kChunkCookieEcho, 0,
-                          static_cast<uint16_t>(4 + pending_cookie_.size()),
-                          &echo_chunk);
-        echo_chunk.insert(echo_chunk.end(), pending_cookie_.begin(),
-                          pending_cookie_.end());
-        PadTo4Bytes(&echo_chunk);
-        SendChunksPacket(peer_vtag_, echo_chunk);
-        last_handshake_tx_ = now;
-      }
-    }
-    return;
-  }
-
-  // 2. 驱动延迟 SACK 定时器（40ms 上限）。
-  if (sack_needed_ && sack_deadline_.IsFinite() && now >= sack_deadline_) {
-    SendSackChunk(now);
-  }
-
-  // 3. 检查 PR-SCTP 报文生存期超时并推进 FORWARD-TSN。
-  CheckAbandonedAndSendForwardTsn(now);
-
-  // 4. 驱动未确认 RE-CONFIG Outgoing SSN Reset Request 重传定时器（RFC 6525 第 5.1.1 节，设最大 10 次上限防泄漏）。
-  if (inflight_outbound_reset_.has_value()) {
-    const uint32_t shift =
-        (inflight_outbound_reset_->rtx_count > 0)
-            ? std::min<uint32_t>(inflight_outbound_reset_->rtx_count - 1, 4)
-            : 0;
-    const int64_t reconfig_timeout_us =
-        std::min<int64_t>(2'000'000, rto_us_ << shift);
-    if (!inflight_outbound_reset_->last_sent_at.IsFinite() ||
-        (now - inflight_outbound_reset_->last_sent_at) >=
-            TimeDelta::Micros(reconfig_timeout_us)) {
-      if (inflight_outbound_reset_->rtx_count >= 10) {
-        const std::vector<uint16_t> timed_out_sids =
-            std::move(inflight_outbound_reset_->sids);
-        inflight_outbound_reset_.reset();
-        std::vector<int> affected_cids;
-        for (uint16_t sid : timed_out_sids) {
-          outbound_reset_pending_sids_.erase(sid);
-          abandoned_ordered_streams_.erase(sid);
-          for (auto& [cid, ch] : channels_) {
-            if (ch.sctp_sid.has_value() && *ch.sctp_sid == sid) {
-              ch.outbound_reset_done = true;
-              ch.inbound_reset_done = true;
-              affected_cids.push_back(cid);
-            }
-          }
-        }
-        for (int cid : affected_cids) {
-          FinalizeChannelCloseIfReady(cid);
-        }
-        PumpOutboundStreamResetQueue(now);
-      } else {
-        SendInflightOutboundReset(now);
-      }
-    }
-  } else if (!queued_outbound_reset_sids_.empty()) {
-    PumpOutboundStreamResetQueue(now);
-  }
-
-  // 5. 驱动 T3-rtx 超时重传定时器（同时覆盖 DATA 重传与未确认 FORWARD-TSN 重传）。
-  if (t3_rtx_deadline_.IsFinite() && now >= t3_rtx_deadline_) {
-    if (++assoc_rtx_count_ > 10) {
-      RTC_LOG(kWarning) << "SCTP association exceeded T3-rtx max retransmits, "
-                           "aborting association";
-      std::vector<std::pair<int, std::string>> to_close;
-      for (auto& [cid, ch] : channels_) {
-        if (ch.state != RTC_DATA_CHANNEL_CLOSED) {
-          ch.state = RTC_DATA_CHANNEL_CLOSED;
-          to_close.emplace_back(cid, ch.config.label);
-        }
-      }
-      Shutdown();
-      for (const auto& [cid, label] : to_close) {
-        if (observer_ != nullptr) {
-          observer_->OnSctpDataChannelState(cid, label,
-                                            RTC_DATA_CHANNEL_CLOSED);
-        }
-      }
-      return;
-    }
-    bool marked_any = false;
-    for (auto& [tsn, ch] : outbound_chunks_) {
-      (void)tsn;
-      if (!ch.acked && !ch.abandoned && ch.tx_count > 0) {
-        ch.needs_retransmit = true;
-        if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
-          flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
-          ch.in_flight = false;
-        }
-        marked_any = true;
-      }
-    }
-    const bool has_unacked_ftsn =
-        peer_supports_prsctp_ &&
-        (last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_);
-    if (marked_any || has_unacked_ftsn) {
-      in_fast_recovery_ = false;
-      fast_recovery_exit_point_ = -1;
-      partial_bytes_acked_ = 0;
-      if (marked_any) {
-        ssthresh_bytes_ = std::max<size_t>(cwnd_bytes_ / 2, 4 * 1200);
-        cwnd_bytes_ = 2 * 1200;
-      }
-      rto_us_ = std::min<int64_t>(rto_us_ * 2, 2'000'000);
-      t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
-
-      const int64_t adv_before = advanced_peer_ack_point_unwrapped_;
-      CheckAbandonedAndSendForwardTsn(now);
-      if (peer_supports_prsctp_ &&
-          advanced_peer_ack_point_unwrapped_ == adv_before &&
-          last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_) {
-        SendForwardTsnChunk(now);
-      }
-      FlushTransmitQueue(now);
-
-      const bool still_unacked_ftsn =
-          peer_supports_prsctp_ &&
-          (last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_);
-      if (flight_bytes_ == 0 && !still_unacked_ftsn) {
-        t3_rtx_deadline_ = Timestamp::PlusInfinity();
-      }
-    } else {
-      t3_rtx_deadline_ = Timestamp::PlusInfinity();
-    }
-  }
+  impl_->OnTick(now);
 }
 
 }  // namespace rtc

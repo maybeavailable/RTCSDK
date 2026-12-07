@@ -1,15 +1,15 @@
 #ifndef SRC_RTC_BASE_TASK_QUEUE_H_
 #define SRC_RTC_BASE_TASK_QUEUE_H_
 
-// 1:1 对标 libwebrtc/api/task_queue/task_queue_base.h、queued_task.h 与
-// pc/proxy.h 实现。采用仅支持移动语义的 QueuedTask，底层基于 Boost.Asio
-// io_context + strand + steady_timer 实现确定性的串行任务调度。
-
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,7 +21,6 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/strand.hpp>
 
 #include "api/units.h"
 #include "rtc_base/sequence_checker.h"
@@ -37,9 +36,7 @@ class QueuedTask {
 template <typename Closure>
 class ClosureTask final : public QueuedTask {
  public:
-  explicit ClosureTask(Closure&& closure)
-      : closure_(std::forward<Closure>(closure)) {}
-
+  explicit ClosureTask(Closure&& closure) : closure_(std::forward<Closure>(closure)) {}
   void Run() override { closure_(); }
 
  private:
@@ -51,56 +48,43 @@ std::unique_ptr<QueuedTask> ToQueuedTask(Closure&& closure) {
   return std::make_unique<ClosureTask<Closure>>(std::forward<Closure>(closure));
 }
 
-enum class TaskQueuePriority {
-  kNormal = 0,
-  kHigh = 1,
-};
+enum class TaskQueuePriority { kNormal = 0, kHigh = 1 };
 
 class TaskQueueBase {
  public:
   TaskQueueBase() = default;
   virtual ~TaskQueueBase() = default;
-
   TaskQueueBase(const TaskQueueBase&) = delete;
   TaskQueueBase& operator=(const TaskQueueBase&) = delete;
 
-  static TaskQueueBase* Current();
-
-  bool IsCurrent() const { return Current() == this; }
+  static TaskQueueBase* Current() noexcept;
+  bool IsCurrent() const noexcept { return Current() == this; }
   virtual bool IsStopped() const = 0;
   virtual bool IsShutdownComplete() const { return IsStopped(); }
-  virtual std::shared_ptr<const std::atomic<bool>> ShutdownToken() const {
-    return nullptr;
-  }
+  virtual std::shared_ptr<const std::atomic<bool>> ShutdownToken() const { return nullptr; }
   virtual std::string_view name() const = 0;
 
   virtual void PostTaskImpl(std::unique_ptr<QueuedTask> task) = 0;
-  virtual void PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task,
-                                   TimeDelta delay) = 0;
-  virtual void PostDelayedHighPrecisionTaskImpl(
-      std::unique_ptr<QueuedTask> task,
-      TimeDelta delay) = 0;
-  virtual void InvokeImpl(QueuedTask* task);
+  virtual void PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task, TimeDelta delay) = 0;
+  virtual void PostDelayedHighPrecisionTaskImpl(std::unique_ptr<QueuedTask> task,
+                                                TimeDelta delay) {
+    PostDelayedTaskImpl(std::move(task), delay);
+  }
+  virtual void InvokeImpl(QueuedTask* task) = 0;
 
   template <typename Closure>
   void PostTask(Closure&& closure) {
     PostTaskImpl(ToQueuedTask(std::forward<Closure>(closure)));
   }
-
   template <typename Closure>
   void PostDelayedTask(Closure&& closure, TimeDelta delay) {
     PostDelayedTaskImpl(ToQueuedTask(std::forward<Closure>(closure)), delay);
   }
-
   template <typename Closure>
   void PostDelayedHighPrecisionTask(Closure&& closure, TimeDelta delay) {
-    PostDelayedHighPrecisionTaskImpl(
-        ToQueuedTask(std::forward<Closure>(closure)), delay);
+    PostDelayedHighPrecisionTaskImpl(ToQueuedTask(std::forward<Closure>(closure)), delay);
   }
 
-  // 在目标队列上同步阻塞执行 `fn` 并返回结果。
-  // 调用约束：必须严格遵循单向有向无环图顺序（外部线程 -> signaling -> worker -> network/pacer，
-  // 严禁两个 TaskQueue 互相跨队列 Invoke，否则会形成循环等待死锁；开启 DCHECK 时会自动断言检测环路）。
   template <typename Functor>
   auto Invoke(Functor&& fn) -> decltype(fn()) {
     using ReturnT = decltype(fn());
@@ -124,7 +108,6 @@ class TaskQueueBase {
    public:
     InvokeWaitGuard(TaskQueueBase* caller, const TaskQueueBase* target);
     ~InvokeWaitGuard();
-
     InvokeWaitGuard(const InvokeWaitGuard&) = delete;
     InvokeWaitGuard& operator=(const InvokeWaitGuard&) = delete;
 
@@ -134,9 +117,8 @@ class TaskQueueBase {
 
   class CurrentTaskQueueSetter {
    public:
-    explicit CurrentTaskQueueSetter(TaskQueueBase* task_queue);
+    explicit CurrentTaskQueueSetter(TaskQueueBase* task_queue) noexcept;
     ~CurrentTaskQueueSetter();
-
     CurrentTaskQueueSetter(const CurrentTaskQueueSetter&) = delete;
     CurrentTaskQueueSetter& operator=(const CurrentTaskQueueSetter&) = delete;
 
@@ -148,6 +130,17 @@ class TaskQueueBase {
   std::atomic<const TaskQueueBase*> blocked_on_{nullptr};
 };
 
+// 64-byte cache-line inline SBO node for lock-free MPSC batching dispatch.
+struct alignas(64) FastTaskNode {
+  static constexpr size_t kInlineBytes = 48;
+  FastTaskNode* next = nullptr;
+  void (*dispatch)(FastTaskNode*, bool run) = nullptr;
+  alignas(8) unsigned char storage[kInlineBytes];
+
+  static FastTaskNode* Allocate() noexcept;
+  static void Free(FastTaskNode* node) noexcept;
+};
+
 class TaskQueueBoost final : public TaskQueueBase {
  public:
   explicit TaskQueueBoost(std::string queue_name,
@@ -157,9 +150,7 @@ class TaskQueueBoost final : public TaskQueueBase {
   TaskQueueBoost(const TaskQueueBoost&) = delete;
   TaskQueueBoost& operator=(const TaskQueueBoost&) = delete;
 
-  bool IsStopped() const override {
-    return state_->stopped.load(std::memory_order_acquire);
-  }
+  bool IsStopped() const override { return state_->stopped.load(std::memory_order_acquire); }
   bool IsShutdownComplete() const override {
     return state_->shutdown_complete.load(std::memory_order_acquire);
   }
@@ -168,55 +159,89 @@ class TaskQueueBoost final : public TaskQueueBase {
   }
   std::string_view name() const override { return state_->name; }
 
+  // Zero-malloc inline SBO fast path for direct TaskQueueBoost::PostTask calls.
+  template <typename Closure>
+  void PostTask(Closure&& closure) {
+    using Decayed = std::decay_t<Closure>;
+    if constexpr (sizeof(Decayed) <= FastTaskNode::kInlineBytes &&
+                  alignof(Decayed) <= 8 && std::is_nothrow_move_constructible_v<Decayed>) {
+      if (state_->stopped.load(std::memory_order_acquire)) {
+        return;
+      }
+      FastTaskNode* node = FastTaskNode::Allocate();
+      new (node->storage) Decayed(std::forward<Closure>(closure));
+      node->dispatch = [](FastTaskNode* n, bool run) {
+        auto* fn = std::launder(reinterpret_cast<Decayed*>(n->storage));
+        if (run) {
+          (*fn)();
+        }
+        fn->~Decayed();
+      };
+      EnqueueNode(node);
+    } else {
+      PostTaskImpl(ToQueuedTask(std::forward<Closure>(closure)));
+    }
+  }
+
   void PostTaskImpl(std::unique_ptr<QueuedTask> task) override;
-  void PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task,
-                           TimeDelta delay) override;
+  void PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task, TimeDelta delay) override;
   void PostDelayedHighPrecisionTaskImpl(std::unique_ptr<QueuedTask> task,
-                                        TimeDelta delay) override;
+                                        TimeDelta delay) override {
+    PostDelayedTaskImpl(std::move(task), delay);
+  }
   void InvokeImpl(QueuedTask* task) override;
 
   void Shutdown();
-
   boost::asio::io_context& io_context() { return state_->io_ctx; }
 
  private:
-  using WorkGuard =
-      boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
+  using WorkGuard = boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
 
-  struct InvokeWaitSlot {
-    explicit InvokeWaitSlot(QueuedTask* t) : task(t) {}
-    std::mutex mu;
-    std::condition_variable cv;
-    QueuedTask* task = nullptr;
-    bool finished = false;
+  struct DelayedItem {
+    std::chrono::steady_clock::time_point deadline;
+    uint64_t seq = 0;
+    mutable std::unique_ptr<QueuedTask> task;
+    bool operator>(const DelayedItem& o) const {
+      return deadline != o.deadline ? deadline > o.deadline : seq > o.seq;
+    }
   };
 
-  struct CoreState {
+  struct CoreState : public std::enable_shared_from_this<CoreState> {
     explicit CoreState(std::string queue_name)
         : name(std::move(queue_name)),
           io_ctx(1),
-          work_guard(
-              std::make_unique<WorkGuard>(boost::asio::make_work_guard(io_ctx))),
-          strand(boost::asio::make_strand(io_ctx)),
+          work_guard(std::make_unique<WorkGuard>(boost::asio::make_work_guard(io_ctx))),
+          timer(io_ctx),
           checker_shutdown_flag(std::make_shared<std::atomic<bool>>(false)) {}
+
+    void DrainTasks();
+    void RunDrainLoop();
+    void ArmTimerOnIoThread();
 
     const std::string name;
     boost::asio::io_context io_ctx;
     std::unique_ptr<WorkGuard> work_guard;
-    boost::asio::strand<boost::asio::io_context::executor_type> strand;
+    boost::asio::steady_timer timer;
+    alignas(64) std::atomic<FastTaskNode*> mpsc_head{nullptr};
+    alignas(64) std::atomic<bool> consumer_active{false};
     std::atomic<bool> stopped{false};
     std::atomic<bool> shutdown_complete{false};
     std::shared_ptr<std::atomic<bool>> checker_shutdown_flag;
+
     std::mutex lifecycle_mu;
     std::condition_variable lifecycle_cv;
     std::thread::id worker_tid{};
     bool worker_detached = false;
     std::mutex post_shutdown_exec_mu;
-    std::vector<std::shared_ptr<InvokeWaitSlot>> pending_invokes;
-    std::vector<std::weak_ptr<boost::asio::steady_timer>> active_timers;
+
+    std::priority_queue<DelayedItem, std::vector<DelayedItem>, std::greater<DelayedItem>>
+        delayed_heap;
+    uint64_t next_delayed_seq = 0;
+    std::chrono::steady_clock::time_point armed_deadline =
+        std::chrono::steady_clock::time_point::max();
   };
 
-  void ScheduleTimerTask(std::unique_ptr<QueuedTask> task, TimeDelta delay);
+  void EnqueueNode(FastTaskNode* node);
 
   const TaskQueuePriority priority_;
   std::shared_ptr<CoreState> state_;
@@ -224,17 +249,14 @@ class TaskQueueBoost final : public TaskQueueBase {
   std::thread thread_;
 };
 
-// 持有并管理 SDK 的 5 个隔离执行域队列。
 class SdkTaskQueues {
  public:
   SdkTaskQueues();
   ~SdkTaskQueues();
-
   SdkTaskQueues(const SdkTaskQueues&) = delete;
   SdkTaskQueues& operator=(const SdkTaskQueues&) = delete;
 
   void ShutdownAll();
-
   TaskQueueBoost* signaling() { return signaling_queue_.get(); }
   TaskQueueBoost* worker() { return worker_queue_.get(); }
   TaskQueueBoost* pacer() { return pacer_queue_.get(); }

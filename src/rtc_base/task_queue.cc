@@ -7,19 +7,201 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 
 #include "rtc_base/logging.h"
+#include "rtc_base/pending_task_safety_flag.h"
 
 namespace rtc {
 
 namespace {
+
 thread_local TaskQueueBase* g_current_task_queue = nullptr;
+
+uintptr_t CurrentThreadAnchor() noexcept {
+  alignas(8) static thread_local uint64_t tls_anchor = 0;
+  return reinterpret_cast<uintptr_t>(&tls_anchor);
+}
+
+constexpr uint64_t kRefBatch = 512;
+constexpr uint64_t kRefMax = 1024;
+
+struct TlsRefCache {
+  struct Slot {
+    PendingTaskSafetyFlag* ptr = nullptr;
+    uint64_t credits = 0;
+  };
+  Slot slots[4]{};
+  uint32_t hand = 0;
+  bool dead = false;
+  ~TlsRefCache() {
+    dead = true;
+    for (auto& s : slots) {
+      if (s.ptr != nullptr && s.credits > 0) {
+        PendingTaskSafetyFlag::ReleaseBatch(s.ptr, s.credits);
+        s = {};
+      }
+    }
+  }
+};
+
+thread_local TlsRefCache g_tls_refs;
+
+// Contiguous slab arena + batch-chained Treiber pool for 64B FastTaskNodes.
+constexpr size_t kSlabNodes = 512;
+constexpr size_t kBatchSize = 1024;
+constexpr size_t kTlsMaxNodes = 2048;
+
+struct FastNodeArena {
+  std::mutex mu;
+  std::vector<std::unique_ptr<FastTaskNode[]>> slabs;
+  FastTaskNode* NewSlab() {
+    auto slab = std::make_unique<FastTaskNode[]>(kSlabNodes);
+    FastTaskNode* base = slab.get();
+    for (size_t i = 0; i + 1 < kSlabNodes; ++i) {
+      base[i].next = &base[i + 1];
+    }
+    base[kSlabNodes - 1].next = nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    slabs.push_back(std::move(slab));
+    return base;
+  }
+};
+
+FastNodeArena& NodeArena() {
+  static FastNodeArena* arena = new FastNodeArena();
+  return *arena;
+}
+
+std::atomic<FastTaskNode*> g_free_batches{nullptr};
+
+FastTaskNode*& BatchLink(FastTaskNode* head) noexcept {
+  return *reinterpret_cast<FastTaskNode**>(head->storage);
+}
+
+struct ThreadTaskNodeCache {
+  FastTaskNode* head = nullptr;
+  size_t count = 0;
+  ~ThreadTaskNodeCache() {
+    if (head != nullptr) {
+      FastTaskNode* old_b = g_free_batches.load(std::memory_order_relaxed);
+      do {
+        BatchLink(head) = old_b;
+      } while (!g_free_batches.compare_exchange_weak(
+          old_b, head, std::memory_order_release, std::memory_order_relaxed));
+      head = nullptr;
+      count = 0;
+    }
+  }
+};
+
+thread_local ThreadTaskNodeCache g_tls_node_cache;
+
 }  // namespace
 
-TaskQueueBase* TaskQueueBase::Current() { return g_current_task_queue; }
+void PendingTaskSafetyFlag::ReleaseBatch(PendingTaskSafetyFlag* p, uint64_t n) noexcept {
+  if (p != nullptr && n > 0 && p->refs_.fetch_sub(n, std::memory_order_acq_rel) == n) {
+    delete p;
+  }
+}
 
-TaskQueueBase::CurrentTaskQueueSetter::CurrentTaskQueueSetter(
-    TaskQueueBase* task_queue)
+void PendingTaskSafetyFlag::RetainRef(PendingTaskSafetyFlag* p) noexcept {
+  if (__builtin_expect(g_tls_refs.dead, 0)) {
+    p->refs_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  for (auto& s : g_tls_refs.slots) {
+    if (s.ptr == p) {
+      if (__builtin_expect(s.credits > 0, 1)) {
+        --s.credits;
+      } else {
+        p->refs_.fetch_add(kRefBatch, std::memory_order_relaxed);
+        s.credits = kRefBatch - 1;
+      }
+      return;
+    }
+  }
+  auto& v = g_tls_refs.slots[g_tls_refs.hand++ & 3u];
+  ReleaseBatch(v.ptr, v.credits);
+  p->refs_.fetch_add(kRefBatch, std::memory_order_relaxed);
+  v = {p, kRefBatch - 1};
+}
+
+void PendingTaskSafetyFlag::ReleaseRef(PendingTaskSafetyFlag* p) noexcept {
+  if (__builtin_expect(g_tls_refs.dead, 0)) {
+    ReleaseBatch(p, 1);
+    return;
+  }
+  for (auto& s : g_tls_refs.slots) {
+    if (s.ptr == p) {
+      if (__builtin_expect(++s.credits >= kRefMax, 0)) {
+        s.credits -= kRefBatch;
+        if (p->refs_.fetch_sub(kRefBatch, std::memory_order_acq_rel) == kRefBatch) {
+          s = {};
+          delete p;
+        }
+      }
+      return;
+    }
+  }
+  auto& v = g_tls_refs.slots[g_tls_refs.hand++ & 3u];
+  ReleaseBatch(v.ptr, v.credits);
+  v = {p, 1};
+}
+
+FastTaskNode* FastTaskNode::Allocate() noexcept {
+  if (__builtin_expect(g_tls_node_cache.head != nullptr, 1)) {
+    FastTaskNode* n = g_tls_node_cache.head;
+    g_tls_node_cache.head = n->next;
+    --g_tls_node_cache.count;
+    n->next = nullptr;
+    return n;
+  }
+  FastTaskNode* batch = g_free_batches.load(std::memory_order_acquire);
+  while (batch != nullptr && !g_free_batches.compare_exchange_weak(
+                                 batch, BatchLink(batch), std::memory_order_acquire,
+                                 std::memory_order_relaxed)) {
+  }
+  if (batch == nullptr) {
+    batch = NodeArena().NewSlab();
+  }
+  size_t n_rest = 0;
+  for (FastTaskNode* cur = batch->next; cur != nullptr; cur = cur->next) {
+    ++n_rest;
+  }
+  g_tls_node_cache.head = batch->next;
+  g_tls_node_cache.count = n_rest;
+  batch->next = nullptr;
+  return batch;
+}
+
+void FastTaskNode::Free(FastTaskNode* node) noexcept {
+  if (node == nullptr) {
+    return;
+  }
+  node->next = g_tls_node_cache.head;
+  g_tls_node_cache.head = node;
+  if (__builtin_expect(++g_tls_node_cache.count >= kTlsMaxNodes, 0)) {
+    FastTaskNode* split = g_tls_node_cache.head;
+    for (size_t i = 1; i < kBatchSize && split->next != nullptr; ++i) {
+      split = split->next;
+    }
+    FastTaskNode* keep = split->next;
+    split->next = nullptr;
+    FastTaskNode* batch_head = g_tls_node_cache.head;
+    g_tls_node_cache.head = keep;
+    g_tls_node_cache.count -= kBatchSize;
+    FastTaskNode* old_b = g_free_batches.load(std::memory_order_relaxed);
+    do {
+      BatchLink(batch_head) = old_b;
+    } while (!g_free_batches.compare_exchange_weak(
+        old_b, batch_head, std::memory_order_release, std::memory_order_relaxed));
+  }
+}
+
+TaskQueueBase* TaskQueueBase::Current() noexcept { return g_current_task_queue; }
+
+TaskQueueBase::CurrentTaskQueueSetter::CurrentTaskQueueSetter(TaskQueueBase* task_queue) noexcept
     : previous_(g_current_task_queue) {
   g_current_task_queue = task_queue;
 }
@@ -49,80 +231,115 @@ TaskQueueBase::InvokeWaitGuard::~InvokeWaitGuard() {
   }
 }
 
-void TaskQueueBase::InvokeImpl(QueuedTask* task) {
-  if (task == nullptr) {
+SequenceChecker::SequenceChecker() {
+  TaskQueueBase* cur_q = TaskQueueBase::Current();
+  if (cur_q != nullptr) {
+    valid_queue_shutdown_ = cur_q->ShutdownToken();
+    token_.store(reinterpret_cast<uintptr_t>(cur_q) | uintptr_t{1}, std::memory_order_relaxed);
+  } else {
+    token_.store(CurrentThreadAnchor(), std::memory_order_relaxed);
+  }
+}
+
+SequenceChecker::SequenceChecker(TaskQueueBase* attached_queue) {
+  if (attached_queue != nullptr) {
+    valid_queue_shutdown_ = attached_queue->ShutdownToken();
+    token_.store(reinterpret_cast<uintptr_t>(attached_queue) | uintptr_t{1},
+                 std::memory_order_relaxed);
+  }
+}
+
+bool SequenceChecker::IsCurrent() const noexcept {
+  uintptr_t tok = token_.load(std::memory_order_acquire);
+  TaskQueueBase* cur_q = TaskQueueBase::Current();
+  if (__builtin_expect(tok == 0, 0)) {
+    uintptr_t desired = cur_q != nullptr
+                            ? (reinterpret_cast<uintptr_t>(cur_q) | uintptr_t{1})
+                            : CurrentThreadAnchor();
+    if (cur_q != nullptr && !valid_queue_shutdown_) {
+      valid_queue_shutdown_ = cur_q->ShutdownToken();
+    }
+    if (token_.compare_exchange_strong(tok, desired, std::memory_order_acq_rel)) {
+      return true;
+    }
+  }
+  if ((tok & uintptr_t{1}) != 0) {
+    if ((tok & ~uintptr_t{1}) == reinterpret_cast<uintptr_t>(cur_q)) {
+      return true;
+    }
+    return valid_queue_shutdown_ && valid_queue_shutdown_->load(std::memory_order_acquire);
+  }
+  return cur_q == nullptr && tok == CurrentThreadAnchor();
+}
+
+void SequenceChecker::Detach() noexcept { token_.store(0, std::memory_order_release); }
+
+void TaskQueueBoost::CoreState::DrainTasks() {
+  for (;;) {
+    FastTaskNode* raw = mpsc_head.exchange(nullptr, std::memory_order_acquire);
+    if (raw == nullptr) {
+      return;
+    }
+    FastTaskNode* rev = nullptr;
+    while (raw != nullptr) {
+      FastTaskNode* nxt = raw->next;
+      raw->next = rev;
+      rev = raw;
+      raw = nxt;
+    }
+    while (rev != nullptr) {
+      FastTaskNode* cur = rev;
+      rev = rev->next;
+      const bool run = !stopped.load(std::memory_order_acquire);
+      cur->dispatch(cur, run);
+      FastTaskNode::Free(cur);
+    }
+  }
+}
+
+void TaskQueueBoost::CoreState::RunDrainLoop() {
+  for (;;) {
+    DrainTasks();
+    consumer_active.store(false, std::memory_order_seq_cst);
+    if (mpsc_head.load(std::memory_order_acquire) == nullptr ||
+        consumer_active.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+  }
+}
+
+void TaskQueueBoost::CoreState::ArmTimerOnIoThread() {
+  if (stopped.load(std::memory_order_acquire) || delayed_heap.empty()) {
+    armed_deadline = std::chrono::steady_clock::time_point::max();
     return;
   }
-  if (IsCurrent() || IsShutdownComplete()) {
-    task->Run();
+  const auto next_dl = delayed_heap.top().deadline;
+  if (next_dl >= armed_deadline) {
     return;
   }
-  InvokeWaitGuard wait_guard(Current(), this);
-  std::mutex mu;
-  std::condition_variable cv;
-  bool done = false;
-  PostTask([task, &mu, &cv, &done]() {
-    task->Run();
-    std::lock_guard<std::mutex> lk(mu);
-    done = true;
-    cv.notify_all();
+  armed_deadline = next_dl;
+  timer.expires_at(next_dl);
+  auto self = shared_from_this();
+  timer.async_wait([self](const boost::system::error_code& ec) {
+    if (ec || self->stopped.load(std::memory_order_acquire)) {
+      return;
+    }
+    self->armed_deadline = std::chrono::steady_clock::time_point::max();
+    const auto now = std::chrono::steady_clock::now();
+    while (!self->delayed_heap.empty() && self->delayed_heap.top().deadline <= now) {
+      auto t = std::move(self->delayed_heap.top().task);
+      self->delayed_heap.pop();
+      if (t && !self->stopped.load(std::memory_order_acquire)) {
+        t->Run();
+      }
+    }
+    self->ArmTimerOnIoThread();
   });
-  std::unique_lock<std::mutex> lk(mu);
-  cv.wait(lk, [&done, this]() { return done || IsShutdownComplete(); });
-  if (!done) {
-    task->Run();
-  }
 }
 
-SequenceChecker::SequenceChecker()
-    : attached_(true),
-      valid_queue_(TaskQueueBase::Current()),
-      valid_queue_shutdown_(TaskQueueBase::Current() != nullptr
-                                ? TaskQueueBase::Current()->ShutdownToken()
-                                : nullptr),
-      valid_system_thread_(std::this_thread::get_id()) {}
-
-SequenceChecker::SequenceChecker(TaskQueueBase* attached_queue)
-    : attached_(attached_queue != nullptr),
-      valid_queue_(attached_queue),
-      valid_queue_shutdown_(attached_queue != nullptr
-                                ? attached_queue->ShutdownToken()
-                                : nullptr),
-      valid_system_thread_{} {}
-
-bool SequenceChecker::IsCurrent() const {
-  TaskQueueBase* current_queue = TaskQueueBase::Current();
-  const std::thread::id current_thread = std::this_thread::get_id();
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!attached_) {
-    attached_ = true;
-    valid_queue_ = current_queue;
-    valid_queue_shutdown_ =
-        (current_queue != nullptr) ? current_queue->ShutdownToken() : nullptr;
-    valid_system_thread_ = current_thread;
-    return true;
-  }
-  if (valid_queue_ != nullptr) {
-    return valid_queue_ == static_cast<const void*>(current_queue) ||
-           (valid_queue_shutdown_ &&
-            valid_queue_shutdown_->load(std::memory_order_acquire));
-  }
-  return valid_system_thread_ == current_thread;
-}
-
-void SequenceChecker::Detach() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  attached_ = false;
-  valid_queue_ = nullptr;
-  valid_queue_shutdown_.reset();
-  valid_system_thread_ = std::thread::id{};
-}
-
-TaskQueueBoost::TaskQueueBoost(std::string queue_name,
-                               TaskQueuePriority priority)
-    : priority_(priority),
-      state_(std::make_shared<CoreState>(std::move(queue_name))) {
-  std::shared_ptr<CoreState> state = state_;
+TaskQueueBoost::TaskQueueBoost(std::string queue_name, TaskQueuePriority priority)
+    : priority_(priority), state_(std::make_shared<CoreState>(std::move(queue_name))) {
+  auto state = state_;
   const TaskQueuePriority prio = priority_;
   thread_ = std::thread([this, state, prio]() {
     {
@@ -140,63 +357,95 @@ TaskQueueBoost::TaskQueueBoost(std::string queue_name,
         pthread_setschedparam(pthread_self(), SCHED_RR, &param);
       }
 #endif
-      RTC_LOG(kVerbose) << "TaskQueue started (priority="
-                        << (prio == TaskQueuePriority::kHigh ? "kHigh"
-                                                             : "kNormal")
-                        << ")";
       state->io_ctx.run();
+      state->DrainTasks();
     }
-    std::vector<std::shared_ptr<InvokeWaitSlot>> waiters;
-    {
-      std::lock_guard<std::mutex> lk(state->lifecycle_mu);
-      state->worker_tid = std::thread::id{};
-      state->shutdown_complete.store(true, std::memory_order_release);
-      state->checker_shutdown_flag->store(true, std::memory_order_release);
-      state->active_timers.clear();
-      waiters.swap(state->pending_invokes);
-      state->lifecycle_cv.notify_all();
+    std::lock_guard<std::mutex> lk(state->lifecycle_mu);
+    state->worker_tid = std::thread::id{};
+    state->shutdown_complete.store(true, std::memory_order_release);
+    state->checker_shutdown_flag->store(true, std::memory_order_release);
+    while (!state->delayed_heap.empty()) {
+      state->delayed_heap.pop();
     }
-    for (const auto& slot : waiters) {
-      std::lock_guard<std::mutex> slk(slot->mu);
-      slot->cv.notify_all();
-    }
+    state->lifecycle_cv.notify_all();
   });
 }
 
 TaskQueueBoost::~TaskQueueBoost() { Shutdown(); }
 
+void TaskQueueBoost::EnqueueNode(FastTaskNode* node) {
+  FastTaskNode* old_head = state_->mpsc_head.load(std::memory_order_relaxed);
+  do {
+    node->next = old_head;
+  } while (!state_->mpsc_head.compare_exchange_weak(
+      old_head, node, std::memory_order_release, std::memory_order_relaxed));
+  if (__builtin_expect(old_head == nullptr, 0)) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!state_->consumer_active.load(std::memory_order_relaxed) &&
+        !state_->consumer_active.exchange(true, std::memory_order_acq_rel)) {
+      auto state = state_;
+      boost::asio::post(state->io_ctx, [state]() { state->RunDrainLoop(); });
+    }
+  }
+}
+
+void TaskQueueBoost::PostTaskImpl(std::unique_ptr<QueuedTask> task) {
+  if (!task || state_->stopped.load(std::memory_order_acquire)) {
+    return;
+  }
+  QueuedTask* raw_ptr = task.release();
+  FastTaskNode* node = FastTaskNode::Allocate();
+  new (node->storage) QueuedTask*(raw_ptr);
+  node->dispatch = [](FastTaskNode* n, bool run) {
+    QueuedTask* p = *std::launder(reinterpret_cast<QueuedTask**>(n->storage));
+    if (run && p != nullptr) {
+      p->Run();
+    }
+    delete p;
+  };
+  EnqueueNode(node);
+}
+
+void TaskQueueBoost::PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task, TimeDelta delay) {
+  if (!task) {
+    return;
+  }
+  if (delay <= TimeDelta::Zero()) {
+    PostTaskImpl(std::move(task));
+    return;
+  }
+  if (state_->stopped.load(std::memory_order_acquire)) {
+    return;
+  }
+  constexpr int64_t kMaxSafeTimerUs = 365LL * 24 * 3600 * 1'000'000;
+  const int64_t safe_us = std::clamp<int64_t>(delay.us(), 1, kMaxSafeTimerUs);
+  const auto dl = std::chrono::steady_clock::now() + std::chrono::microseconds(safe_us);
+  auto state = state_;
+  QueuedTask* raw_ptr = task.release();
+  PostTask([state, dl, raw_ptr]() {
+    std::unique_ptr<QueuedTask> owned(raw_ptr);
+    if (state->stopped.load(std::memory_order_acquire)) {
+      return;
+    }
+    state->delayed_heap.push(DelayedItem{dl, ++state->next_delayed_seq, std::move(owned)});
+    state->ArmTimerOnIoThread();
+  });
+}
+
 void TaskQueueBoost::Shutdown() {
-  std::vector<std::shared_ptr<boost::asio::steady_timer>> timers_to_cancel;
-  bool first_caller = false;
   {
     std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
     if (!state_->stopped.exchange(true, std::memory_order_acq_rel)) {
-      first_caller = true;
-      for (const auto& wt : state_->active_timers) {
-        if (auto locked = wt.lock()) {
-          timers_to_cancel.push_back(std::move(locked));
-        }
-      }
-      state_->active_timers.clear();
+      boost::system::error_code ec;
+      state_->timer.cancel(ec);
       state_->work_guard.reset();
       state_->io_ctx.stop();
     }
   }
-  if (first_caller) {
-    for (const auto& timer : timers_to_cancel) {
-      boost::system::error_code ec;
-      timer->cancel(ec);
-    }
-    timers_to_cancel.clear();
-  }
 
-  // 使用独立互斥锁串行化多线程并发调用 Shutdown() 与 ~TaskQueueBoost() 时的 join/detach，
-  // 彻底杜绝第二个调用者提前退回析构 std::thread 引发 std::terminate()。
   std::lock_guard<std::mutex> join_lk(thread_join_mu_);
   if (thread_.joinable()) {
     if (thread_.get_id() == std::this_thread::get_id()) {
-      // 当在回调线程自身内部销毁客户端时，提前清空 TLS 中的 TaskQueueBase* 悬垂指针，
-      // 置位 checker_shutdown_flag 防止后续析构链触发虚调用，并由值捕获的 CoreState 保障安全退栈。
       if (g_current_task_queue == this) {
         g_current_task_queue = nullptr;
       }
@@ -206,10 +455,12 @@ void TaskQueueBoost::Shutdown() {
         state_->checker_shutdown_flag->store(true, std::memory_order_release);
         state_->lifecycle_cv.notify_all();
       }
+      state_->DrainTasks();
       thread_.detach();
       return;
     }
     thread_.join();
+    state_->DrainTasks();
     std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
     state_->worker_tid = std::thread::id{};
     state_->shutdown_complete.store(true, std::memory_order_release);
@@ -219,8 +470,7 @@ void TaskQueueBoost::Shutdown() {
     std::unique_lock<std::mutex> lk(state_->lifecycle_mu);
     if (state_->worker_tid != std::this_thread::get_id()) {
       state_->lifecycle_cv.wait(lk, [this]() {
-        return state_->shutdown_complete.load(std::memory_order_acquire) ||
-               state_->worker_detached;
+        return state_->shutdown_complete.load(std::memory_order_acquire) || state_->worker_detached;
       });
     }
   }
@@ -234,24 +484,16 @@ void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
     task->Run();
     return;
   }
-  std::shared_ptr<CoreState> state = state_;
+  auto state = state_;
   {
-    std::lock_guard<std::mutex> lk(state->lifecycle_mu);
+    std::unique_lock<std::mutex> lk(state->lifecycle_mu);
     if (state->worker_tid == std::this_thread::get_id()) {
-      // 回调线程自析构窗口（g_current_task_queue 已置空但 io_ctx.run() 尚未退栈）：
-      // 直接在当前线程内联执行，避免等待自身线程退栈造成自死锁。
       task->Run();
       return;
     }
-  }
-
-  InvokeWaitGuard wait_guard(Current(), this);
-  std::shared_ptr<InvokeWaitSlot> slot;
-  {
-    std::unique_lock<std::mutex> lk(state->lifecycle_mu);
     if (state->stopped.load(std::memory_order_acquire)) {
       state->lifecycle_cv.wait(lk, [&state]() {
-        return state->shutdown_complete.load(std::memory_order_acquire);
+        return state->shutdown_complete.load(std::memory_order_acquire) || state->worker_detached;
       });
       lk.unlock();
       std::lock_guard<std::mutex> exec_lk(state->post_shutdown_exec_mu);
@@ -259,144 +501,67 @@ void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
       task->Run();
       return;
     }
-    slot = std::make_shared<InvokeWaitSlot>(task);
-    state->pending_invokes.push_back(slot);
-    boost::asio::post(state->strand, [slot]() {
-      slot->task->Run();
-      {
-        std::lock_guard<std::mutex> slk(slot->mu);
-        slot->finished = true;
-      }
-      slot->cv.notify_all();
-    });
   }
 
-  bool ran_on_strand = false;
+  InvokeWaitGuard wait_guard(Current(), this);
+  struct Slot {
+    std::mutex mu;
+    std::condition_variable cv;
+    QueuedTask* task = nullptr;
+    bool ran = false;
+    bool done = false;
+  };
+  auto slot = std::make_shared<Slot>();
+  slot->task = task;
+
+  FastTaskNode* node = FastTaskNode::Allocate();
+  new (node->storage) std::shared_ptr<Slot>(slot);
+  node->dispatch = [](FastTaskNode* n, bool run) {
+    auto* sp = std::launder(reinterpret_cast<std::shared_ptr<Slot>*>(n->storage));
+    if (run && (*sp)->task != nullptr) {
+      (*sp)->task->Run();
+    }
+    {
+      std::lock_guard<std::mutex> lk((*sp)->mu);
+      (*sp)->ran = run;
+      (*sp)->done = true;
+    }
+    (*sp)->cv.notify_all();
+    sp->~shared_ptr();
+  };
+  EnqueueNode(node);
+
+  bool ran = false;
   {
     std::unique_lock<std::mutex> slk(slot->mu);
     slot->cv.wait(slk, [&slot, &state]() {
-      return slot->finished ||
-             state->shutdown_complete.load(std::memory_order_acquire);
+      return slot->done || state->shutdown_complete.load(std::memory_order_acquire);
     });
-    ran_on_strand = slot->finished;
+    ran = slot->ran;
+    slot->task = nullptr;
   }
-
-  {
-    std::lock_guard<std::mutex> lk(state->lifecycle_mu);
-    state->pending_invokes.erase(
-        std::remove(state->pending_invokes.begin(),
-                    state->pending_invokes.end(), slot),
-        state->pending_invokes.end());
-  }
-
-  if (!ran_on_strand) {
-    // io_ctx.run() 已完全退栈且该槽位未在队列线程上运行，串行化兜底执行以确保不丢不并发不抛异常。
+  if (!ran) {
     std::lock_guard<std::mutex> exec_lk(state->post_shutdown_exec_mu);
     CurrentTaskQueueSetter setter(nullptr);
     task->Run();
   }
 }
 
-void TaskQueueBoost::PostTaskImpl(std::unique_ptr<QueuedTask> task) {
-  if (!task) {
-    return;
-  }
-  std::shared_ptr<CoreState> state = state_;
-  std::lock_guard<std::mutex> lk(state->lifecycle_mu);
-  if (state->stopped.load(std::memory_order_acquire)) {
-    return;
-  }
-  std::weak_ptr<CoreState> weak_state = state;
-  boost::asio::post(
-      state->strand,
-      [weak_state = std::move(weak_state), t = std::move(task)]() mutable {
-        const auto locked = weak_state.lock();
-        if (locked && !locked->stopped.load(std::memory_order_acquire) && t) {
-          t->Run();
-        }
-      });
-}
-
-void TaskQueueBoost::PostDelayedTaskImpl(std::unique_ptr<QueuedTask> task,
-                                         TimeDelta delay) {
-  ScheduleTimerTask(std::move(task), delay);
-}
-
-void TaskQueueBoost::PostDelayedHighPrecisionTaskImpl(
-    std::unique_ptr<QueuedTask> task,
-    TimeDelta delay) {
-  ScheduleTimerTask(std::move(task), delay);
-}
-
-void TaskQueueBoost::ScheduleTimerTask(std::unique_ptr<QueuedTask> task,
-                                       TimeDelta delay) {
-  if (!task) {
-    return;
-  }
-  if (delay <= TimeDelta::Zero()) {
-    PostTaskImpl(std::move(task));
-    return;
-  }
-  std::shared_ptr<CoreState> state = state_;
-  std::lock_guard<std::mutex> lk(state->lifecycle_mu);
-  if (state->stopped.load(std::memory_order_acquire)) {
-    return;
-  }
-  if (state->active_timers.size() >= 256) {
-    state->active_timers.erase(
-        std::remove_if(
-            state->active_timers.begin(), state->active_timers.end(),
-            [](const std::weak_ptr<boost::asio::steady_timer>& w) {
-              return w.expired();
-            }),
-        state->active_timers.end());
-  }
-  constexpr int64_t kMaxSafeTimerUs = 365LL * 24 * 3600 * 1'000'000;
-  const int64_t safe_delay_us = std::clamp<int64_t>(delay.us(), 1, kMaxSafeTimerUs);
-  auto timer = std::make_shared<boost::asio::steady_timer>(
-      state->strand, std::chrono::microseconds(safe_delay_us));
-  state->active_timers.push_back(timer);
-  std::weak_ptr<CoreState> weak_state = state;
-  timer->async_wait(
-      [weak_state = std::move(weak_state), timer,
-       t = std::move(task)](const boost::system::error_code& ec) mutable {
-        const auto locked = weak_state.lock();
-        if (!ec && locked && !locked->stopped.load(std::memory_order_acquire) &&
-            t) {
-          t->Run();
-        }
-      });
-}
-
 SdkTaskQueues::SdkTaskQueues()
-    : signaling_queue_(
-          std::make_unique<TaskQueueBoost>("rtc-sig", TaskQueuePriority::kNormal)),
-      worker_queue_(
-          std::make_unique<TaskQueueBoost>("rtc-work", TaskQueuePriority::kNormal)),
-      pacer_queue_(
-          std::make_unique<TaskQueueBoost>("rtc-pacer", TaskQueuePriority::kHigh)),
-      network_queue_(
-          std::make_unique<TaskQueueBoost>("rtc-net", TaskQueuePriority::kHigh)),
-      callback_queue_(
-          std::make_unique<TaskQueueBoost>("rtc-cb", TaskQueuePriority::kNormal)) {}
+    : signaling_queue_(std::make_unique<TaskQueueBoost>("rtc-sig", TaskQueuePriority::kNormal)),
+      worker_queue_(std::make_unique<TaskQueueBoost>("rtc-work", TaskQueuePriority::kNormal)),
+      pacer_queue_(std::make_unique<TaskQueueBoost>("rtc-pacer", TaskQueuePriority::kHigh)),
+      network_queue_(std::make_unique<TaskQueueBoost>("rtc-net", TaskQueuePriority::kHigh)),
+      callback_queue_(std::make_unique<TaskQueueBoost>("rtc-cb", TaskQueuePriority::kNormal)) {}
 
 SdkTaskQueues::~SdkTaskQueues() { ShutdownAll(); }
 
 void SdkTaskQueues::ShutdownAll() {
-  if (pacer_queue_) {
-    pacer_queue_->Shutdown();
-  }
-  if (worker_queue_) {
-    worker_queue_->Shutdown();
-  }
-  if (network_queue_) {
-    network_queue_->Shutdown();
-  }
-  if (signaling_queue_) {
-    signaling_queue_->Shutdown();
-  }
-  if (callback_queue_) {
-    callback_queue_->Shutdown();
+  for (auto* q : {pacer_queue_.get(), worker_queue_.get(), network_queue_.get(),
+                  signaling_queue_.get(), callback_queue_.get()}) {
+    if (q != nullptr) {
+      q->Shutdown();
+    }
   }
 }
 
