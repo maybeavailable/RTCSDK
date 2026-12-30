@@ -38,6 +38,7 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/task_queue.h"
 #include "rtc_video_engine.hpp"
+#include "demo_audio.h"
 #include "server/embedded_moq_relay.h"
 
 namespace {
@@ -58,9 +59,11 @@ bool IsAllowedLocalOrigin(std::string_view origin) {
   for (std::string_view pfx :
        {"http://127.0.0.1", "https://127.0.0.1", "http://localhost",
         "https://localhost", "http://[::1]", "https://[::1]"}) {
-    if (origin.size() >= pfx.size() &&
-        origin.substr(0, pfx.size()) == pfx &&
-        (origin.size() == pfx.size() || origin[pfx.size()] == ':')) {
+    uint16_t port = 0;
+    if (origin == pfx ||
+        (origin.size() > pfx.size() && origin.substr(0, pfx.size()) == pfx &&
+         origin[pfx.size()] == ':' &&
+         rtc::ParseUint16(origin.substr(pfx.size() + 1), &port))) {
       return true;
     }
   }
@@ -138,6 +141,26 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
     let highAlias = -1;
     let lowAlias = -1;
     let dataDownAlias = 50;
+    let audioAlias = -1, audioContext = null, audioDecoder = null, nextPlay = 0;
+    function playMono(samples) {
+      if (!audioContext) return;
+      const ctx = audioContext;
+      if (nextPlay < ctx.currentTime || nextPlay > ctx.currentTime + .25)
+        nextPlay = ctx.currentTime + .045;
+      const buf = ctx.createBuffer(1, samples.length, 48000);
+      buf.copyToChannel(samples, 0);
+      const node = ctx.createBufferSource();
+      node.buffer = buf;
+      node.connect(ctx.destination);
+      node.start(nextPlay);
+      nextPlay += buf.duration;
+    }
+    function playOpus(payload) {
+      if (!audioDecoder || audioDecoder.state !== 'configured' || payload.length <= 14) return;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      const timestamp = Number(view.getBigUint64(0));
+      audioDecoder.decode(new EncodedAudioChunk({type:'key', timestamp, data:payload.subarray(14)}));
+    }
     let dataGroupSeq = 1;
     let seenKeyframe = false;
 
@@ -551,7 +574,9 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
           const objPayload = buf.subarray(st.off, st.off + plen);
           buf = buf.subarray(st.off + plen);
 
-          if (hdr.trackAlias === dataDownAlias) {
+          if (hdr.trackAlias === audioAlias) {
+            playOpus(objPayload);
+          } else if (hdr.trackAlias === dataDownAlias) {
             unpackMoqDataAndLog(objPayload, false);
           } else {
             unpackLocAndRender(objPayload, hdr.trackAlias, hdr.groupId, objId);
@@ -587,6 +612,7 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
           if (pLen === null || st.off + pLen > value.length) continue;
           st.off += pLen;
         }
+        if (!hasStatus && alias === audioAlias) playOpus(value.subarray(st.off));
         if (!hasStatus && alias === dataDownAlias) {
           unpackMoqDataAndLog(value.subarray(st.off), true);
         }
@@ -645,6 +671,22 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
       nextClientReqId += 2;
       lowAlias = await readSubscribeOkAlias(lowBidi.readable);
 
+      if (info.audio && 'AudioDecoder' in window && audioContext) {
+        audioDecoder = new AudioDecoder({
+          output(data) {
+            const samples = new Float32Array(data.numberOfFrames);
+            data.copyTo(samples, {planeIndex:0, format:'f32-planar'});
+            data.close();
+            playMono(samples);
+          },
+          error(e) { log('Opus: ' + e.message); }
+        });
+        audioDecoder.configure({codec:'opus', sampleRate:48000, numberOfChannels:1});
+        const audioBidi = await wt.createBidirectionalStream();
+        await audioBidi.writable.getWriter().write(buildSubscribe(nextClientReqId, peerNs, 'audio/opus', 1));
+        nextClientReqId += 2;
+        audioAlias = await readSubscribeOkAlias(audioBidi.readable);
+      }
       const dataBidi = await wt.createBidirectionalStream();
       await dataBidi.writable.getWriter().write(buildSubscribe(nextClientReqId, peerNs, 'data/all', null));
       nextClientReqId += 2;
@@ -668,6 +710,13 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
           return;
         }
         const u8 = new Uint8Array(ev.data);
+        if (u8[0] === 0x80) {
+          const samples = new Float32Array((u8.length-1)/2);
+          const view = new DataView(ev.data);
+          for (let i=0; i<samples.length; ++i) samples[i] = view.getInt16(1+i*2, true)/32768;
+          playMono(samples);
+          return;
+        }
         if (u8.length < 10) return;
         const isKf = (u8[0] & 0x01) !== 0;
         const isHigh = (u8[0] & 0x02) !== 0;
@@ -683,12 +732,21 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
       if (activeWt) { try { activeWt.close(); } catch (e) {} activeWt = null; }
       if (activeWs) { try { activeWs.close(); } catch (e) {} activeWs = null; }
       if (videoDecoder) { try { videoDecoder.close(); } catch (e) {} videoDecoder = null; }
+      if (audioDecoder && audioDecoder.state !== 'closed') audioDecoder.close();
+      if (audioContext) await audioContext.close();
+      audioContext = audioDecoder = null;
+      audioAlias = -1;
+      nextPlay = 0;
       highSubWriter = null;
       lowSubWriter = null;
     }
 
     async function startMoqPlayback() {
       await cleanupActive();
+      if ('AudioContext' in window) {
+        audioContext = new AudioContext();
+        await audioContext.resume();
+      }
       framesRendered = 0;
       nextClientReqId = 0;
       initVideoDecoder();
@@ -806,7 +864,7 @@ constexpr const char kBrowserMoqHtmlPage[] = R"HTML(<!DOCTYPE html>
 std::vector<uint8_t> BuildValidH264LayerColorFrame(int frame_index,
                                                    bool is_high_layer) {
   static const uint8_t kAnnexBHeaders[] = {
-      0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0xF2,
+      0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x79,
       0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80,
       0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x86, 0x80,
   };
@@ -893,7 +951,7 @@ class EmbeddedMoqPubObserver final : public rtc::IRtcEventObserver {
 class BrowserMoqLiveGateway {
  public:
   BrowserMoqLiveGateway()
-      : relay_("0.0.0.0"),
+      : relay_("0.0.0.0", IsAllowedLocalOrigin),
         http_queue_("moq-http-gw", rtc::TaskQueuePriority::kNormal),
         bridge_cleanup_queue_("moq-ws-cleanup",
                               rtc::TaskQueuePriority::kNormal),
@@ -942,6 +1000,9 @@ class BrowserMoqLiveGateway {
         "https://127.0.0.1:" + std::to_string(relay_.udp_port()) + "/moq";
     pub_cfg.publish_codec = RTC_CODEC_H264;
     pub_cfg.enable_simulcast = true;
+#if RTC_ENABLE_AUDIO
+    pub_cfg.audio.direction = RTC_AUDIO_SEND_ONLY;
+#endif
     pub_engine_ = rtc::RtcVideoEngine::Create(pub_cfg, &pub_obs_);
 
     rtc::DataChannelConfig dcfg;
@@ -1042,6 +1103,10 @@ class BrowserMoqLiveGateway {
             sub_cfg.signaling_or_moq_url =
                 "https://127.0.0.1:" + std::to_string(self->rport_) + "/moq";
             sub_cfg.publish_codec = RTC_CODEC_H264;
+#if RTC_ENABLE_AUDIO
+            sub_cfg.audio.direction = RTC_AUDIO_RECV_ONLY;
+            sub_cfg.audio.playout = RTC_AUDIO_CALLBACK;
+#endif
             auto eng = rtc::RtcVideoEngine::Create(sub_cfg, self.get());
             rtc::DataChannelConfig dcfg;
             dcfg.label = "ws_bridge_ctrl";
@@ -1125,6 +1190,17 @@ class BrowserMoqLiveGateway {
       std::memcpy(pkt->data() + 9, frame.data, frame.size);
 
       PostToGatewayHttpQueue(/*is_bin=*/true, std::move(pkt));
+    }
+    void OnAudioPlayout(const rtc_audio_frame_t& mix,
+                        const std::vector<rtc_audio_frame_t>&) override {
+      auto pkt = std::make_shared<std::vector<uint8_t>>(1 + mix.samples.size() * 2);
+      (*pkt)[0] = 0x80;
+      for (size_t i = 0; i < mix.samples.size(); ++i) {
+        auto sample = static_cast<uint16_t>(mix.samples[i]);
+        (*pkt)[1 + 2 * i] = sample & 255;
+        (*pkt)[2 + 2 * i] = sample >> 8;
+      }
+      PostToGatewayHttpQueue(true, std::move(pkt));
     }
     void OnConnectionState(rtc_connection_state_e, int) override {}
     void OnDataChannelMessage(const std::string&,
@@ -1361,6 +1437,7 @@ class BrowserMoqLiveGateway {
               rtc::JsonObject info;
               info.SetString("room_id", kDemoRoomId);
               info.SetString("publisher_peer_id", kDemoPubPeerId);
+              info.SetUint32("audio", RTC_ENABLE_AUDIO);
               info.SetUint32("moq_udp_port", relay_.udp_port());
               info.SetString("wt_url",
                              "https://" + host_only + ":" +
@@ -1391,6 +1468,7 @@ class BrowserMoqLiveGateway {
   void RunFramePumpLoop() {
     uint64_t ts_us = 1'000'000;
     int frame_idx = 0;
+    DemoAudio audio;
     while (!stopped_.load(std::memory_order_acquire)) {
       if (pub_engine_ && pub_obs_.is_connected()) {
         const bool is_gop_boundary =
@@ -1406,6 +1484,7 @@ class BrowserMoqLiveGateway {
         fl.capture_ts_us = ts_us;
         fl.is_keyframe = is_gop_boundary;
         fl.layer = RTC_STREAM_LAYER_LOW;
+        audio.PushUntil(pub_engine_.get(), ts_us);
         pub_engine_->PushVideoFrame(fl);
 
         rtc_encoded_frame_t fh{};

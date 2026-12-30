@@ -65,7 +65,7 @@ class PacketBuffer {
     bool is_fu = false;
     bool is_fu_start = false;
     bool is_fu_end = false;
-    uint8_t nalu_type = 0;
+    uint16_t fu_nalu_header = 0;
     bool has_sps = false;
     bool has_pps = false;
     bool has_vps = false;

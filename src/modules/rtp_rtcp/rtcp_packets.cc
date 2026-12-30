@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <map>
+#include <limits>
 
+#include "api/video_types.h"
 #include "modules/rtp_rtcp/byte_io.h"
 #include "rtc_base/seq_num_unwrapper.h"
 
@@ -53,6 +54,26 @@ RtcpReportBlock ReadReportBlock(const uint8_t* src) {
 }  // namespace
 
 // ======================= SR / RR 发送端与接收端报告 =======================
+
+void RtcpSenderReport::SetVideoTiming(uint64_t unix_time_us, uint32_t anchor_timestamp,
+                                      TimeDelta since_anchor) {
+  SetTiming(unix_time_us, anchor_timestamp, since_anchor, 90000);
+}
+
+int64_t RtcpSenderReport::MediaTimeUs(uint32_t timestamp, int clock_rate) const {
+  return int64_t(ntp_seconds) * 1000000 + ((uint64_t(ntp_fractions) * 1000000) >> 32) +
+         int64_t(int32_t(timestamp - rtp_timestamp)) * 1000000 / clock_rate;
+}
+
+void RtcpSenderReport::SetTiming(uint64_t unix_time_us, uint32_t anchor_timestamp,
+                                 TimeDelta since_anchor, int clock_rate) {
+  // RFC 3550 第 6.4.1 节要求 NTP 和 RTP 两时钟指向同一时刻。
+  ntp_seconds = static_cast<uint32_t>(unix_time_us / 1'000'000 + 2'208'988'800ULL);
+  ntp_fractions = static_cast<uint32_t>(((unix_time_us % 1'000'000) << 32) / 1'000'000);
+  rtp_timestamp =
+      anchor_timestamp + (clock_rate == 90000 ? MicrosToRtp90kHz(since_anchor.us())
+                                              : uint32_t(since_anchor.us() * clock_rate / 1000000));
+}
 
 std::vector<uint8_t> RtcpSenderReport::Build() const {
   const size_t rc = std::min<size_t>(report_blocks.size(), 31);
@@ -125,27 +146,24 @@ std::vector<uint8_t> RtcpSdes::Build() const {
   if (sc == 0) {
     return {};
   }
-  size_t total = 4;
+  std::vector<uint8_t> out(4);
+  auto item = [&](uint8_t type, const std::string& value) {
+    const size_t n = std::min<size_t>(value.size(), 255);
+    out.push_back(type);
+    out.push_back(static_cast<uint8_t>(n));
+    out.insert(out.end(), value.begin(), value.begin() + n);
+  };
   for (size_t i = 0; i < sc; ++i) {
-    const size_t cname_len = std::min<size_t>(chunks[i].cname.size(), 255);
-    // 4 字节 SSRC + 1 字节类型(CNAME=1) + 1 字节长度 + 字符串 + 至少 1 字节 END(0)，补齐至 4 字节边界。
-    const size_t chunk_raw = 4 + 2 + cname_len + 1;
-    total += (chunk_raw + 3) & ~size_t{3};
+    const auto& chunk = chunks[i];
+    out.resize(out.size() + 4);
+    WriteBigEndian32(out.data() + out.size() - 4, chunk.ssrc);
+    item(1, chunk.cname);
+    if (!chunk.mid.empty())
+      item(15, chunk.mid);
+    // 每块至少包含一个结束字节，并补齐到 32 位。
+    out.resize((out.size() + 4) & ~size_t{3});
   }
-  std::vector<uint8_t> out(total, 0);
-  WriteRtcpHeader(out.data(), static_cast<uint8_t>(sc), rtcp_type::kSdes, total);
-  size_t off = 4;
-  for (size_t i = 0; i < sc; ++i) {
-    const size_t cname_len = std::min<size_t>(chunks[i].cname.size(), 255);
-    WriteBigEndian32(out.data() + off, chunks[i].ssrc);
-    out[off + 4] = 1;  // RFC 3550 第 6.5.1 节：CNAME 项类型 = 1
-    out[off + 5] = static_cast<uint8_t>(cname_len);
-    if (cname_len > 0) {
-      std::memcpy(out.data() + off + 6, chunks[i].cname.data(), cname_len);
-    }
-    const size_t chunk_raw = 4 + 2 + cname_len + 1;
-    off += (chunk_raw + 3) & ~size_t{3};
-  }
+  WriteRtcpHeader(out.data(), static_cast<uint8_t>(sc), rtcp_type::kSdes, out.size());
   return out;
 }
 
@@ -166,8 +184,12 @@ std::optional<RtcpSdes> RtcpSdes::Parse(ArrayView<const uint8_t> payload,
     while (off < len) {
       const uint8_t item_type = raw[off++];
       if (item_type == 0) {
-        // 对齐至下一个 32 位字边界。
-        off = (off + 3) & ~size_t{3};
+        // 每个描述块必须以零字节补齐到 32 位边界。
+        while (off % 4 != 0) {
+          if (off >= len || raw[off++] != 0) {
+            return std::nullopt;
+          }
+        }
         terminated = true;
         break;
       }
@@ -180,6 +202,8 @@ std::optional<RtcpSdes> RtcpSdes::Parse(ArrayView<const uint8_t> payload,
       }
       if (item_type == 1) {
         chunk.cname.assign(reinterpret_cast<const char*>(raw + off), item_len);
+      } else if (item_type == 15) {
+        chunk.mid.assign(reinterpret_cast<const char*>(raw + off), item_len);
       }
       off += item_len;
     }
@@ -188,10 +212,51 @@ std::optional<RtcpSdes> RtcpSdes::Parse(ArrayView<const uint8_t> payload,
     }
     sdes.chunks.push_back(std::move(chunk));
   }
+  if (off != len) {
+    return std::nullopt;
+  }
   return sdes;
 }
 
 // ======================= 通用 NACK 丢包重传请求（RFC 4585） =======================
+
+std::vector<uint8_t> RtcpTmmb::Build() const {
+  if ((!notification && items.empty()) || items.size() > (UINT16_MAX - 2) / 2)
+    return {};
+  std::vector<uint8_t> packet(12 + 8 * items.size());
+  WriteRtcpHeader(packet.data(), notification ? 4 : 3, rtcp_type::kRtpfb, packet.size());
+  WriteBigEndian32(packet.data() + 4, sender_ssrc);
+  uint8_t* entry = packet.data() + 12;
+  for (auto item : items) {
+    if (item.overhead > 511)
+      return {};
+    uint32_t exponent = 0;
+    while (item.bitrate_bps > 0x1ffff) {
+      item.bitrate_bps >>= 1;
+      ++exponent;
+    }
+    WriteBigEndian32(entry, item.ssrc);
+    WriteBigEndian32(entry + 4, (exponent << 26) |
+                                      (uint32_t(item.bitrate_bps) << 9) | item.overhead);
+    entry += 8;
+  }
+  return packet;
+}
+
+std::optional<RtcpTmmb> RtcpTmmb::Parse(ArrayView<const uint8_t> payload, bool notification) {
+  if (payload.size() < (notification ? 8u : 16u) || payload.size() % 8 ||
+      ReadBigEndian32(payload.data() + 4) != 0)
+    return std::nullopt;
+  RtcpTmmb packet{ReadBigEndian32(payload.data()), notification, {}};
+  for (size_t i = 8; i < payload.size(); i += 8) {
+    const uint32_t word = ReadBigEndian32(payload.data() + i + 4);
+    const uint32_t exponent = word >> 26;
+    const uint64_t mantissa = (word >> 9) & 0x1ffff;
+    const uint64_t bps = mantissa > (UINT64_MAX >> exponent) ? UINT64_MAX : mantissa << exponent;
+    packet.items.push_back({ReadBigEndian32(payload.data() + i), bps, uint16_t(word & 511)});
+  }
+  return packet;
+}
 
 std::vector<uint8_t> RtcpNack::Build() const {
   if (packet_ids.empty()) {
@@ -315,7 +380,8 @@ std::vector<uint8_t> RtcpFir::Build() const {
 }
 
 std::optional<RtcpFir> RtcpFir::Parse(ArrayView<const uint8_t> payload) {
-  if (payload.size() < 16 || ((payload.size() - 8) % 8) != 0) {
+  if (payload.size() < 16 || ((payload.size() - 8) % 8) != 0 ||
+      ReadBigEndian32(payload.data() + 4) != 0) {
     return std::nullopt;
   }
   RtcpFir fir;
@@ -377,7 +443,8 @@ std::optional<RtcpRemb> RtcpRemb::Parse(ArrayView<const uint8_t> payload) {
     return std::nullopt;
   }
   const uint8_t num_ssrc = payload[12];
-  if (payload.size() < 16 + static_cast<size_t>(num_ssrc) * 4) {
+  if (payload.size() != 16 + static_cast<size_t>(num_ssrc) * 4 ||
+      ReadBigEndian32(payload.data() + 4) != 0) {
     return std::nullopt;
   }
   const uint8_t exp = (payload[13] >> 2) & 0x3Fu;
@@ -388,7 +455,7 @@ std::optional<RtcpRemb> RtcpRemb::Parse(ArrayView<const uint8_t> payload) {
 
   RtcpRemb remb;
   remb.sender_ssrc = ReadBigEndian32(payload.data());
-  if (exp >= 46 && mantissa > 0) {
+  if (mantissa > (std::numeric_limits<uint64_t>::max() >> exp)) {
     remb.bitrate_bps = std::numeric_limits<uint64_t>::max();
   } else {
     remb.bitrate_bps = mantissa << exp;
@@ -433,48 +500,48 @@ bool RtcpTransportFeedback::AddReceivedPacket(uint16_t sequence_number,
   const int64_t quantized_us =
       (timestamp.us() / kTwccDeltaScaleUs) * kTwccDeltaScaleUs;
   const Timestamp quantized_ts = Timestamp::Micros(quantized_us);
-  const int64_t ref_ticks = received_packets_.empty()
-                                ? (full_base_ticks_ *
-                                   (kTwccBaseScaleUs / kTwccDeltaScaleUs))
-                                : (received_packets_.back().receive_time.us() /
-                                   kTwccDeltaScaleUs);
-  const int64_t delta_ticks = (quantized_us / kTwccDeltaScaleUs) - ref_ticks;
-  // 若相邻到达时间跨度超出 16 位有符号增量范围（±8.19 秒），返回 false 通知上层立即切分新 TWCC 报告，杜绝增量截断失真。
-  if (delta_ticks < -32768 || delta_ticks > 32767) {
+  const auto pos = std::lower_bound(
+      received_packets_.begin(), received_packets_.end(), offset,
+      [this](const ReceivedPacket& pkt, uint16_t index) {
+        return static_cast<uint16_t>(pkt.sequence_number - base_seq_no_) < index;
+      });
+  const bool duplicate = pos != received_packets_.end() &&
+                         pos->sequence_number == sequence_number;
+  if (duplicate && quantized_ts >= pos->receive_time) {
+    return true;
+  }
+  // 乱序插入会同时改变两侧的增量，超出有符号 16 位时须另起报告。
+  const int64_t prev_ticks = pos == received_packets_.begin()
+                                 ? full_base_ticks_ * (kTwccBaseScaleUs / kTwccDeltaScaleUs)
+                                 : (pos - 1)->receive_time.us() / kTwccDeltaScaleUs;
+  const int64_t ticks = quantized_us / kTwccDeltaScaleUs;
+  const auto next = duplicate ? pos + 1 : pos;
+  auto fits = [](int64_t delta) { return delta >= -32768 && delta <= 32767; };
+  if (!fits(ticks - prev_ticks) ||
+      (next != received_packets_.end() &&
+       !fits(next->receive_time.us() / kTwccDeltaScaleUs - ticks))) {
     return false;
   }
-  for (auto& existing : received_packets_) {
-    if (existing.sequence_number == sequence_number) {
-      if (quantized_ts < existing.receive_time) {
-        existing.receive_time = quantized_ts;
-      }
-      return true;
-    }
+  if (duplicate) {
+    pos->receive_time = quantized_ts;
+    return true;
   }
-  received_packets_.push_back(ReceivedPacket{sequence_number, quantized_ts});
+  received_packets_.insert(pos, ReceivedPacket{sequence_number, quantized_ts});
   num_seq_no_ = std::max<uint16_t>(num_seq_no_, static_cast<uint16_t>(offset + 1));
   return true;
 }
 
 std::vector<RtcpTransportFeedback::PacketStatus>
 RtcpTransportFeedback::AllPacketStatuses() const {
-  std::map<uint16_t, Timestamp> rx_map;
-  for (const auto& p : received_packets_) {
-    auto [it, inserted] = rx_map.emplace(p.sequence_number, p.receive_time);
-    if (!inserted && p.receive_time < it->second) {
-      it->second = p.receive_time;
-    }
-  }
   std::vector<PacketStatus> out;
   out.reserve(num_seq_no_);
   for (uint16_t i = 0; i < num_seq_no_; ++i) {
-    const uint16_t seq = static_cast<uint16_t>(base_seq_no_ + i);
-    const auto it = rx_map.find(seq);
-    if (it != rx_map.end()) {
-      out.push_back(PacketStatus{seq, it->second});
-    } else {
-      out.push_back(PacketStatus{seq, Timestamp::PlusInfinity()});
-    }
+    out.push_back({static_cast<uint16_t>(base_seq_no_ + i),
+                   Timestamp::PlusInfinity()});
+  }
+  for (const auto& pkt : received_packets_) {
+    out[static_cast<uint16_t>(pkt.sequence_number - base_seq_no_)].receive_time =
+        pkt.receive_time;
   }
   return out;
 }
@@ -482,14 +549,6 @@ RtcpTransportFeedback::AllPacketStatuses() const {
 std::vector<uint8_t> RtcpTransportFeedback::Build() const {
   if (!has_base_ || num_seq_no_ == 0) {
     return {};
-  }
-
-  std::map<uint16_t, Timestamp> rx_map;
-  for (const auto& p : received_packets_) {
-    auto [it, inserted] = rx_map.emplace(p.sequence_number, p.receive_time);
-    if (!inserted && p.receive_time < it->second) {
-      it->second = p.receive_time;
-    }
   }
 
   std::vector<uint8_t> symbols;
@@ -501,32 +560,26 @@ std::vector<uint8_t> RtcpTransportFeedback::Build() const {
   int64_t prev_ticks =
       full_base_ticks_ * (kTwccBaseScaleUs / kTwccDeltaScaleUs);
 
-  for (uint16_t i = 0; i < num_seq_no_; ++i) {
-    const uint16_t seq = static_cast<uint16_t>(base_seq_no_ + i);
-    const auto it = rx_map.find(seq);
-    if (it == rx_map.end()) {
+  for (const auto& status : AllPacketStatuses()) {
+    if (!status.receive_time.IsFinite()) {
       symbols.push_back(0);
-    } else if (!it->second.IsFinite()) {
-      symbols.push_back(3);
+      continue;
+    }
+    const int64_t cur_ticks = status.receive_time.us() / kTwccDeltaScaleUs;
+    const int64_t raw_delta = cur_ticks - prev_ticks;
+    if (raw_delta < -32768 || raw_delta > 32767) {
+      return {};
+    }
+    prev_ticks = cur_ticks;
+    if (raw_delta >= 0 && raw_delta <= 255) {
+      symbols.push_back(1);
+      deltas.push_back(static_cast<uint8_t>(raw_delta));
     } else {
-      const int64_t cur_ticks = it->second.us() / kTwccDeltaScaleUs;
-      const int64_t raw_delta = cur_ticks - prev_ticks;
-      if (raw_delta < -32768 || raw_delta > 32767) {
-        // draft-holmer-rmcat-transport-wide-cc-extensions-01 第 3.1.1 节：超出 16 位增量时编码为符号 3（已收包但无增量）。
-        symbols.push_back(3);
-      } else if (raw_delta >= 0 && raw_delta <= 255) {
-        prev_ticks += raw_delta;
-        symbols.push_back(1);
-        deltas.push_back(static_cast<uint8_t>(raw_delta));
-      } else {
-        prev_ticks += raw_delta;
-        symbols.push_back(2);
-        uint8_t b[2];
-        WriteBigEndian16(
-            b, static_cast<uint16_t>(static_cast<int16_t>(raw_delta)));
-        deltas.push_back(b[0]);
-        deltas.push_back(b[1]);
-      }
+      symbols.push_back(2);
+      uint8_t b[2];
+      WriteBigEndian16(b, static_cast<uint16_t>(raw_delta));
+      deltas.push_back(b[0]);
+      deltas.push_back(b[1]);
     }
   }
 
@@ -649,9 +702,8 @@ std::optional<RtcpTransportFeedback> RtcpTransportFeedback::Parse(
 
     if ((chunk & 0x8000u) == 0) {
       const uint8_t sym = static_cast<uint8_t>((chunk >> 13) & 0x03u);
-      const size_t run_len =
-          std::min<size_t>(chunk & 0x1FFFu, fb.num_seq_no_ - symbols.size());
-      if (run_len == 0) {
+      const size_t run_len = chunk & 0x1FFFu;
+      if (run_len == 0 || run_len > fb.num_seq_no_ - symbols.size()) {
         return std::nullopt;
       }
       symbols.insert(symbols.end(), run_len, sym);
@@ -697,13 +749,14 @@ std::optional<RtcpTransportFeedback> RtcpTransportFeedback::Parse(
       cur_ticks += delta;
       fb.received_packets_.push_back(
           ReceivedPacket{seq, Timestamp::Micros(cur_ticks * kTwccDeltaScaleUs)});
-    } else if (sym == 3) {
-      // draft-holmer-rmcat-transport-wide-cc-extensions-01 第 3.1.1 节：符号 3（11）表示报文已到达但不携带增量字节。
-      fb.received_packets_.push_back(
-          ReceivedPacket{seq, Timestamp::MinusInfinity()});
     } else {
+      // 传输层反馈草案第 3.1.1 节将状态 11 保留。
       return std::nullopt;
     }
+  }
+  if (len - offset > 3 ||
+      !std::all_of(raw + offset, raw + len, [](uint8_t b) { return b == 0; })) {
+    return std::nullopt;
   }
   return fb;
 }
@@ -720,7 +773,7 @@ ParsedCompoundRtcp ParseCompoundRtcp(ArrayView<const uint8_t> data) {
     const uint8_t b0 = raw[offset];
     const uint8_t version = (b0 >> 6) & 0x03;
     if (version != 2) {
-      break;
+      return {};
     }
 
     const bool has_padding = (b0 & 0x20) != 0;
@@ -729,70 +782,79 @@ ParsedCompoundRtcp ParseCompoundRtcp(ArrayView<const uint8_t> data) {
     const size_t pkt_bytes =
         (static_cast<size_t>(ReadBigEndian16(raw + offset + 2)) + 1) * 4;
     if (offset + pkt_bytes > len) {
-      break;
+      return {};
     }
 
     size_t payload_len = pkt_bytes - 4;
     if (has_padding) {
-      if (payload_len == 0) {
-        offset += pkt_bytes;
-        continue;
+      if (payload_len == 0 || offset + pkt_bytes != len) {
+        return {};
       }
       const uint8_t pad = raw[offset + pkt_bytes - 1];
       if (pad == 0 || pad > payload_len) {
-        offset += pkt_bytes;
-        continue;
+        return {};
       }
       payload_len -= pad;
     }
     const ArrayView<const uint8_t> body(raw + offset + 4, payload_len);
 
+    // 跳过无法识别的扩展类型。已知报文格式不完整时不交付前缀的控制指令。
+    auto append = [](auto& items, auto parsed) {
+      if (!parsed) {
+        return false;
+      }
+      items.push_back(std::move(*parsed));
+      return true;
+    };
+    bool valid = true;
     switch (pt) {
       case rtcp_type::kSenderReport:
-        if (auto sr = RtcpSenderReport::Parse(body, fmt_or_rc)) {
-          res.sender_reports.push_back(std::move(*sr));
-        }
+        valid = append(res.sender_reports, RtcpSenderReport::Parse(body, fmt_or_rc));
         break;
       case rtcp_type::kReceiverReport:
-        if (auto rr = RtcpReceiverReport::Parse(body, fmt_or_rc)) {
-          res.receiver_reports.push_back(std::move(*rr));
-        }
+        valid = append(res.receiver_reports, RtcpReceiverReport::Parse(body, fmt_or_rc));
         break;
       case rtcp_type::kSdes:
-        if (auto sdes = RtcpSdes::Parse(body, fmt_or_rc)) {
-          res.sdes_packets.push_back(std::move(*sdes));
-        }
+        valid = append(res.sdes_packets, RtcpSdes::Parse(body, fmt_or_rc));
         break;
+      case rtcp_type::kBye: {
+        const size_t bytes = 4u * fmt_or_rc;
+        valid = body.size() >= bytes &&
+                (body.size() == bytes || body[bytes] < body.size() - bytes);
+        if (valid)
+          for (size_t i = 0; i < bytes; i += 4)
+            res.bye_sources.push_back(ReadBigEndian32(body.data() + i));
+        break;
+      }
       case rtcp_type::kRtpfb:
         if (fmt_or_rc == 1) {
-          if (auto nack = RtcpNack::Parse(body)) {
-            res.nacks.push_back(std::move(*nack));
-          }
+          valid = append(res.nacks, RtcpNack::Parse(body));
+        } else if (fmt_or_rc == 3 || fmt_or_rc == 4) {
+          valid = append(res.tmmb, RtcpTmmb::Parse(body, fmt_or_rc == 4));
         } else if (fmt_or_rc == 15) {
-          if (auto twcc = RtcpTransportFeedback::Parse(body)) {
-            res.transport_feedbacks.push_back(std::move(*twcc));
-          }
+          valid = append(res.transport_feedbacks, RtcpTransportFeedback::Parse(body));
         }
         break;
       case rtcp_type::kPsfb:
         if (fmt_or_rc == 1) {
-          if (auto pli = RtcpPli::Parse(body)) {
-            res.plis.push_back(std::move(*pli));
-          }
+          valid = append(res.plis, RtcpPli::Parse(body));
         } else if (fmt_or_rc == 4) {
-          if (auto fir = RtcpFir::Parse(body)) {
-            res.firs.push_back(std::move(*fir));
-          }
-        } else if (fmt_or_rc == 15) {
-          if (auto remb = RtcpRemb::Parse(body)) {
-            res.rembs.push_back(std::move(*remb));
-          }
+          valid = append(res.firs, RtcpFir::Parse(body));
+        } else if (fmt_or_rc == 15 && body.size() >= 12 &&
+                   std::memcmp(body.data() + 8, "REMB", 4) == 0) {
+          valid = append(res.rembs, RtcpRemb::Parse(body));
         }
         break;
       default:
         break;
     }
+    if (!valid) {
+      return {};
+    }
     offset += pkt_bytes;
+  }
+  if (offset != len) {
+    return {};
   }
   return res;
 }

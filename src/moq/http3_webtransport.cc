@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <limits>
 
@@ -394,6 +395,137 @@ std::string ToLowerAscii(std::string_view s) {
   return out;
 }
 
+enum class FieldSection { kRequest, kResponse, kTrailers };
+
+struct MessageFields {
+  int status = 0;
+  std::optional<uint64_t> content_length;
+};
+
+bool IsHttpToken(std::string_view value) {
+  return !value.empty() &&
+         value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                 "0123456789!#$%&'*+-.^_\x60|~") == std::string_view::npos;
+}
+
+// RFC 9114 第 4 节要求按原始字段顺序校验，不能先合并重复伪首部或转换大小写。
+std::optional<MessageFields> ValidateFields(
+    const std::vector<HttpHeaderField>& headers, FieldSection section) {
+  MessageFields result;
+  std::string_view method, scheme, authority, path, protocol, host;
+  bool regular = false;
+  size_t bytes = 0;
+  for (const auto& [name, value] : headers) {
+    bytes += name.size() + value.size() + 32;
+    if (bytes > kMaxH3HeadersFrameBytes || name.empty() ||
+        (!value.empty() && (value.front() == ' ' || value.front() == '\t' ||
+                            value.back() == ' ' || value.back() == '\t')) ||
+        std::any_of(value.begin(), value.end(), [](unsigned char c) {
+          return (c < 0x20 && c != '\t') || c == 0x7f;
+        })) {
+      return std::nullopt;
+    }
+    if (name.front() == ':') {
+      if (regular || section == FieldSection::kTrailers || value.empty() ||
+          value.find_first_of(" \t") != std::string::npos) {
+        return std::nullopt;
+      }
+      if (section == FieldSection::kResponse) {
+        if (name != ":status" || result.status != 0 || value.size() != 3 ||
+            value.find_first_not_of("0123456789") != std::string::npos) {
+          return std::nullopt;
+        }
+        std::from_chars(value.data(), value.data() + value.size(), result.status);
+        if (result.status < 100 || result.status > 599 || result.status == 101) {
+          return std::nullopt;
+        }
+      } else if (name == ":method" && method.empty() && IsHttpToken(value)) {
+        method = value;
+      } else if (name == ":scheme" && scheme.empty()) {
+        scheme = value;
+      } else if (name == ":authority" && authority.empty()) {
+        authority = value;
+      } else if (name == ":path" && path.empty()) {
+        path = value;
+      } else if (name == ":protocol" && protocol.empty() && IsHttpToken(value)) {
+        protocol = value;
+      } else {
+        return std::nullopt;
+      }
+      continue;
+    }
+    regular = true;
+    if (!IsHttpToken(name) || name.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+                                  std::string::npos ||
+        name == "connection" || name == "proxy-connection" ||
+        name == "keep-alive" || name == "upgrade" || name == "transfer-encoding" ||
+        (name == "te" && (section != FieldSection::kRequest ||
+                          ToLowerAscii(value) != "trailers"))) {
+      return std::nullopt;
+    }
+    if (name == "host") {
+      if (!host.empty() || value.empty() || value.find_first_of(" \t") != std::string::npos) {
+        return std::nullopt;
+      }
+      host = value;
+    } else if (name == "content-length") {
+      uint64_t length = 0;
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, length);
+      if (parsed.ec != std::errc{} || parsed.ptr != end ||
+          result.content_length || section == FieldSection::kTrailers ||
+          (section == FieldSection::kResponse &&
+           (result.status < 200 || result.status == 204))) {
+        return std::nullopt;
+      }
+      result.content_length = length;
+    }
+  }
+  if (section == FieldSection::kResponse && result.status == 0) {
+    return std::nullopt;
+  }
+  if (section == FieldSection::kRequest) {
+    const bool tunnel = method == "CONNECT" && protocol.empty();
+    if (method.empty() || (!protocol.empty() && method != "CONNECT") ||
+        (!authority.empty() && !host.empty() && authority != host) ||
+        (method == "CONNECT" && authority.empty()) ||
+        (protocol == "webtransport" && (scheme != "https" || result.content_length)) ||
+        (tunnel && (!scheme.empty() || !path.empty())) ||
+        (!tunnel && (scheme.empty() || path.empty())) ||
+        ((scheme == "https" || scheme == "http") &&
+         ((authority.empty() && host.empty()) ||
+          (path.front() != '/' && !(method == "OPTIONS" && path == "*")) ||
+          path.find('#') != std::string_view::npos))) {
+      return std::nullopt;
+    }
+  }
+  return result;
+}
+
+bool UnexpectedMessageFrame(uint64_t type, bool headers, bool trailers) {
+  switch (type) {
+    case kH3FrameData:
+      return !headers || trailers;
+    case kH3FrameHeaders:
+      return trailers;
+    case kH3FrameCancelPush:
+    case kH3FrameSettings:
+    case kH3FrameGoaway:
+    case kH3FrameMaxPushId:
+    case 0x02:
+    case 0x06:
+    case 0x08:
+    case 0x09:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool NoResponseContent(bool head, int status) {
+  return head || status == 204 || status == 304;
+}
+
 std::vector<uint8_t> BuildHttp3HeadersFrameFromMap(
     const std::vector<HttpHeaderField>& all_headers) {
   const auto qpack_block = QpackCodec::EncodeFieldSection(all_headers, true);
@@ -514,12 +646,10 @@ bool QpackCodec::DecodeFieldSection(ArrayView<const uint8_t> data,
   size_t off = 0;
   uint64_t req_insert_cnt = 0;
   uint64_t delta_base = 0;
-  if (!ReadPrefixInt(data, &off, 8, &req_insert_cnt) ||
+  // 动态表容量为零，所需插入计数只能为零，基准索引不能为负。
+  if (!ReadPrefixInt(data, &off, 8, &req_insert_cnt) || req_insert_cnt != 0 ||
+      off == data.size() || (data[off] & 0x80u) != 0 ||
       !ReadPrefixInt(data, &off, 7, &delta_base)) {
-    return false;
-  }
-  if (req_insert_cnt != 0) {
-    // SETTINGS_QPACK_MAX_TABLE_CAPACITY 已协商为 0，禁止引用动态表项。
     return false;
   }
 
@@ -570,7 +700,7 @@ bool QpackCodec::DecodeFieldSection(ArrayView<const uint8_t> data,
         return false;
       }
       if (!append_checked(
-              HttpHeaderField{ToLowerAscii(name), std::move(val)})) {
+              HttpHeaderField{std::move(name), std::move(val)})) {
         return false;
       }
     } else {
@@ -581,6 +711,38 @@ bool QpackCodec::DecodeFieldSection(ArrayView<const uint8_t> data,
 }
 
 // ======================= Http3Frame 与 Http3Settings 实现 =======================
+
+uint64_t Http3PeerControl::CheckStream(uint64_t type, uint64_t stream_id, bool fin) {
+  if (type != kH3StreamTypeControl && type != kH3StreamTypeQpackEncoder &&
+      type != kH3StreamTypeQpackDecoder) {
+    return 0;
+  }
+  auto& id = critical_streams[type];
+  if (id && *id != stream_id) {
+    return kH3StreamCreationError;
+  }
+  id = stream_id;
+  return fin ? kH3ClosedCriticalStream : 0;
+}
+
+bool Http3PeerControl::IsCritical(uint64_t stream_id) const {
+  return std::find(critical_streams.begin(), critical_streams.end(), stream_id) !=
+         critical_streams.end();
+}
+
+uint64_t Http3PeerControl::OnGoaway(ArrayView<const uint8_t> payload, bool from_server) {
+  size_t off = 0;
+  uint64_t id = 0;
+  if (!QuicVarInt::Read(payload, &off, &id) || off != payload.size()) {
+    return kH3FrameError;
+  }
+  // 服务端发送请求流编号，客户端发送推送编号，两者都只能保持或降低。
+  if ((from_server && (id & 3) != 0) || (goaway_id && id > *goaway_id)) {
+    return kH3IdError;
+  }
+  goaway_id = id;
+  return 0;
+}
 
 void Http3Frame::Append(uint64_t type,
                         ArrayView<const uint8_t> payload,
@@ -681,7 +843,6 @@ std::optional<Http3Settings> Http3Settings::DecodePayload(
         s.enable_connect_protocol = (val == 1);
         break;
       case kH3SettingsH3Datagram:
-      case kH3SettingsH3DatagramDraft00:
         if (val > 1) {
           return std::nullopt;
         }
@@ -1053,7 +1214,7 @@ int WebTransportClientEngine::Connect(const std::string& host,
     negotiated_wt_protocol_.clear();
     local_ctrl_stream_opened_ = false;
     local_ctrl_stream_id_ = 0;
-    peer_ctrl_stream_id_.reset();
+    peer_control_ = {};
     connect_stream_id_ = 0;
     connect_rx_buf_.clear();
     capsule_rx_buf_.clear();
@@ -1124,11 +1285,33 @@ int WebTransportClientEngine::SendHttp3Request(const Http3Request& req,
   if (!inner_quic_) {
     return RTC_ERR_NOT_INITIALIZED;
   }
-  std::string auth_copy;
+  if (req.body.size() > kMaxH3BodyBytes) {
+    return RTC_ERR_INVALID_ARG;
+  }
+  std::vector<HttpHeaderField> hdrs = {{":method", req.method}};
+  if (req.method != "CONNECT" || !req.protocol.empty()) {
+    hdrs.push_back({":scheme", req.scheme.empty() ? "https" : req.scheme});
+    hdrs.push_back({":path", req.path.empty() ? "/" : req.path});
+  }
+  if (!req.protocol.empty()) {
+    hdrs.push_back({":protocol", req.protocol});
+  }
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_) {
       return RTC_ERR_NOT_CONNECTED;
+    }
+    hdrs.push_back({":authority", req.authority.empty() ? authority_ : req.authority});
+    for (const auto& h : req.headers) {
+      if (h.name.empty() || h.name.front() == ':') {
+        return RTC_ERR_INVALID_ARG;
+      }
+      hdrs.push_back({ToLowerAscii(h.name), h.value});
+    }
+    const auto fields = ValidateFields(hdrs, FieldSection::kRequest);
+    if (!fields || (fields->content_length &&
+                    *fields->content_length != req.body.size())) {
+      return RTC_ERR_INVALID_ARG;
     }
     if (!quic_connected_) {
       if (pending_h3_requests_.size() >= 64) {
@@ -1137,20 +1320,12 @@ int WebTransportClientEngine::SendHttp3Request(const Http3Request& req,
       pending_h3_requests_.emplace_back(req, std::move(on_resp));
       return RTC_OK;
     }
-    auth_copy = authority_;
   }
   // 释放 mu_ 后再调用 inner_quic_ 打开流，避免跨层锁顺序反转。
   const uint64_t req_sid = inner_quic_->OpenBidirectionalStream();
-  std::vector<HttpHeaderField> hdrs = {
-      {":method", req.method},
-      {":scheme", req.scheme.empty() ? "https" : req.scheme},
-      {":authority", req.authority.empty() ? auth_copy : req.authority},
-      {":path", req.path.empty() ? "/" : req.path},
-  };
-  if (!req.protocol.empty()) {
-    hdrs.push_back({":protocol", req.protocol});
+  if (req_sid == std::numeric_limits<uint64_t>::max()) {
+    return RTC_ERR_NOT_CONNECTED;
   }
-  hdrs.insert(hdrs.end(), req.headers.begin(), req.headers.end());
   std::vector<uint8_t> wire_bytes = BuildHttp3HeadersFrameFromMap(hdrs);
   if (!req.body.empty()) {
     Http3Frame::Append(kH3FrameData, req.body, &wire_bytes);
@@ -1162,9 +1337,15 @@ int WebTransportClientEngine::SendHttp3Request(const Http3Request& req,
     }
     InboundH3RequestState st;
     st.callback = std::move(on_resp);
+    st.head_request = req.method == "HEAD";
     h3_responses_.emplace(req_sid, std::move(st));
   }
-  inner_quic_->WriteStream(req_sid, wire_bytes, /*fin=*/true);
+  const int rc = inner_quic_->WriteStream(req_sid, wire_bytes, /*fin=*/true);
+  if (rc < 0) {
+    std::lock_guard<std::mutex> lock(mu_);
+    h3_responses_.erase(req_sid);
+    return rc;
+  }
   return RTC_OK;
 }
 
@@ -1263,19 +1444,24 @@ void WebTransportClientEngine::StopSending(uint64_t stream_id,
 }
 
 int WebTransportClientEngine::SendDatagram(ArrayView<const uint8_t> data) {
+  const size_t limit = max_datagram_size();
   uint64_t conn_sid = 0;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_) {
       return RTC_ERR_NOT_CONNECTED;
     }
-    if (peer_settings_received_ && !peer_settings_.h3_datagram) {
+    if (limit == 0 || (peer_settings_received_ && !peer_settings_.h3_datagram)) {
       return RTC_ERR_PROTOCOL;
     }
+    if (data.size() > limit) {
+      return RTC_ERR_INVALID_ARG;
+    }
     if (!wt_established_ || !wt_pending_flushed_) {
-      if (pending_wt_datagrams_.size() < 128) {
-        pending_wt_datagrams_.emplace_back(data.begin(), data.end());
+      if (pending_wt_datagrams_.size() >= 128) {
+        return RTC_ERR_NO_MEMORY;
       }
+      pending_wt_datagrams_.emplace_back(data.begin(), data.end());
       return RTC_OK;
     }
     conn_sid = connect_stream_id_;
@@ -1285,14 +1471,18 @@ int WebTransportClientEngine::SendDatagram(ArrayView<const uint8_t> data) {
 }
 
 size_t WebTransportClientEngine::max_datagram_size() const {
+  size_t prefix = 8;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (peer_settings_received_ && !peer_settings_.h3_datagram) {
+    if (closed_ || (peer_settings_received_ && !peer_settings_.h3_datagram)) {
       return 0;
+    }
+    if (connect_sent_) {
+      prefix = QuicVarInt::EncodedSize(connect_stream_id_ >> 2);
     }
   }
   const size_t base = inner_quic_ ? inner_quic_->max_datagram_size() : 0;
-  return base > 8 ? (base - 8) : 0;
+  return base > prefix ? base - prefix : 0;
 }
 
 std::string WebTransportClientEngine::negotiated_alpn() const {
@@ -1367,7 +1557,10 @@ void WebTransportClientEngine::OnQuicConnected() {
     return;
   }
 
-  inner_quic_->WriteStream(ctrl_sid, ctrl_init, /*fin=*/false);
+  if (inner_quic_->WriteStream(ctrl_sid, ctrl_init, false) < 0) {
+    inner_quic_->Close(kH3ClosedCriticalStream);
+    return;
+  }
   for (const auto& [sid, bytes] : connect_write) {
     inner_quic_->WriteStream(sid, bytes, /*fin=*/false);
   }
@@ -1622,21 +1815,14 @@ void WebTransportClientEngine::OnStreamData(uint64_t stream_id,
         st.type_parsed = true;
         st.buf.erase(st.buf.begin(),
                      st.buf.begin() + static_cast<ptrdiff_t>(off));
-        if (st.stream_type == kH3StreamTypeControl) {
-          if (peer_ctrl_stream_id_.has_value() &&
-              *peer_ctrl_stream_id_ != stream_id) {
-            queue_fatal_h3_error(kH3StreamCreationError);
-            goto run_client_actions;
-          }
-          peer_ctrl_stream_id_ = stream_id;
-        }
       }
 
+      if (const auto error =
+              peer_control_.CheckStream(st.stream_type, stream_id, st.fin_received)) {
+        queue_fatal_h3_error(error);
+        goto run_client_actions;
+      }
       if (st.stream_type == kH3StreamTypeControl) {
-        if (st.fin_received) {
-          queue_fatal_h3_error(kH3ClosedCriticalStream);
-          goto run_client_actions;
-        }
         if (st.buf.size() + rem_data.size() > kMaxH3ControlStreamBufBytes) {
           queue_fatal_h3_error(kH3ExcessiveLoad);
           goto run_client_actions;
@@ -1753,6 +1939,12 @@ void WebTransportClientEngine::OnStreamData(uint64_t stream_id,
     } else if (connect_sent_ && stream_id == connect_stream_id_) {
       const bool was_est = wt_established_;
       HandleConnectStreamBytesLocked(data, fin);
+      if (closed_ && (connect_close_error_ == kH3FrameError ||
+                      connect_close_error_ == kH3FrameUnexpected ||
+                      connect_close_error_ == kQpackDecompressionFailed)) {
+        queue_fatal_h3_error(connect_close_error_);
+        goto run_client_actions;
+      }
       if (!was_est && wt_established_) {
         SweepExpiredOrMismatchedEarlyStreamsLocked(&actions);
         actions.push_back([this]() {
@@ -1926,42 +2118,67 @@ void WebTransportClientEngine::OnStreamData(uint64_t stream_id,
       }
     } else if (h3_responses_.find(stream_id) != h3_responses_.end()) {
       auto& rst = h3_responses_[stream_id];
-      if (rst.rx_buf.size() + data.size() > kMaxH3BodyBytes + kMaxH3HeadersFrameBytes) {
+      auto reject_response = [&](uint64_t error) {
         h3_responses_.erase(stream_id);
-        actions.push_back([this, stream_id]() {
-          inner_quic_->ResetStream(stream_id, kH3ExcessiveLoad);
+        actions.push_back([this, stream_id, error]() {
+          inner_quic_->StopSending(stream_id, error);
         });
+      };
+      if (rst.rx_buf.size() + data.size() > kMaxH3BodyBytes + kMaxH3HeadersFrameBytes) {
+        reject_response(kH3ExcessiveLoad);
         goto run_client_actions;
       }
       rst.rx_buf.insert(rst.rx_buf.end(), data.begin(), data.end());
       while (!rst.rx_buf.empty()) {
         size_t consumed = 0;
         auto frame = Http3Frame::Decode(rst.rx_buf, &consumed);
-        if (!frame.has_value()) {
+        if (!frame) {
           break;
         }
         rst.rx_buf.erase(rst.rx_buf.begin(),
                          rst.rx_buf.begin() + static_cast<ptrdiff_t>(consumed));
+        if (UnexpectedMessageFrame(frame->type, rst.headers_parsed,
+                                   rst.trailers_received)) {
+          queue_fatal_h3_error(kH3FrameUnexpected);
+          goto run_client_actions;
+        }
         if (frame->type == kH3FrameHeaders) {
           std::vector<HttpHeaderField> decoded;
-          if (frame->payload.size() <= kMaxH3HeadersFrameBytes &&
-              QpackCodec::DecodeFieldSection(frame->payload, &decoded,
-                                             kMaxH3HeadersFrameBytes)) {
-            rst.headers_parsed = true;
-            for (auto& h : decoded) {
-              if (h.name == ":status") {
-                rst.resp.status = std::atoi(h.value.c_str());
-              } else {
-                rst.resp.headers.push_back(std::move(h));
-              }
+          if (!QpackCodec::DecodeFieldSection(frame->payload, &decoded,
+                                               kMaxH3HeadersFrameBytes)) {
+            queue_fatal_h3_error(kQpackDecompressionFailed);
+            goto run_client_actions;
+          }
+          const auto fields = ValidateFields(
+              decoded, rst.headers_parsed ? FieldSection::kTrailers
+                                          : FieldSection::kResponse);
+          if (!fields) {
+            reject_response(kH3MessageError);
+            goto run_client_actions;
+          }
+          if (rst.headers_parsed) {
+            rst.trailers_received = true;
+            continue;
+          }
+          if (fields->status < 200) {
+            continue;
+          }
+          rst.headers_parsed = true;
+          rst.content_length = fields->content_length;
+          rst.resp.status = fields->status;
+          for (auto& h : decoded) {
+            if (h.name != ":status") {
+              rst.resp.headers.push_back(std::move(h));
             }
           }
         } else if (frame->type == kH3FrameData) {
+          if (NoResponseContent(rst.head_request, rst.resp.status) &&
+              !frame->payload.empty()) {
+            reject_response(kH3MessageError);
+            goto run_client_actions;
+          }
           if (rst.resp.body.size() + frame->payload.size() > kMaxH3BodyBytes) {
-            h3_responses_.erase(stream_id);
-            actions.push_back([this, stream_id]() {
-              inner_quic_->ResetStream(stream_id, kH3ExcessiveLoad);
-            });
+            reject_response(kH3ExcessiveLoad);
             goto run_client_actions;
           }
           rst.resp.body.insert(rst.resp.body.end(), frame->payload.begin(),
@@ -1969,6 +2186,16 @@ void WebTransportClientEngine::OnStreamData(uint64_t stream_id,
         }
       }
       if (fin) {
+        if (!rst.rx_buf.empty()) {
+          queue_fatal_h3_error(kH3FrameError);
+          goto run_client_actions;
+        }
+        if (!rst.headers_parsed ||
+            (rst.content_length && !NoResponseContent(rst.head_request, rst.resp.status) &&
+             *rst.content_length != rst.resp.body.size())) {
+          reject_response(kH3MessageError);
+          goto run_client_actions;
+        }
         auto cb = std::move(rst.callback);
         Http3Response final_resp = std::move(rst.resp);
         h3_responses_.erase(stream_id);
@@ -2153,8 +2380,10 @@ void WebTransportClientEngine::OnStreamReset(uint64_t stream_id,
   std::vector<uint8_t> fc_wire;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    is_peer_ctrl = (peer_ctrl_stream_id_.has_value() &&
-                    *peer_ctrl_stream_id_ == stream_id);
+    if (h3_responses_.erase(stream_id) != 0) {
+      return;
+    }
+    is_peer_ctrl = peer_control_.IsCritical(stream_id);
     is_connect = (connect_sent_ && stream_id == connect_stream_id_);
     if (is_peer_ctrl || is_connect) {
       wt_established_ = false;
@@ -2270,6 +2499,16 @@ void WebTransportClientEngine::OnDatagramReceived(
   uint64_t target_conn_sid = 0;
   ArrayView<const uint8_t> wt_payload;
   if (!DecodeHttp3Datagram(data, &target_conn_sid, &wt_payload)) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (closed_) {
+        return;
+      }
+      closed_ = true;
+      connect_close_error_ = static_cast<int>(kH3DatagramError);
+    }
+    inner_quic_->Close(kH3DatagramError);
+    OnQuicDisconnected(static_cast<int>(kH3DatagramError));
     return;
   }
   {
@@ -2298,7 +2537,7 @@ void WebTransportClientEngine::TrySendExtendedConnectLocked() {
       closed_) {
     return;
   }
-  if (peer_settings_.wt_max_sessions == 0 ||
+  if (peer_settings_.wt_max_sessions == 0 || !peer_settings_.h3_datagram ||
       !peer_settings_.enable_connect_protocol) {
     RTC_LOG(kError)
         << "HTTP/3 server SETTINGS did not advertise WebTransport support";
@@ -2347,6 +2586,16 @@ void WebTransportClientEngine::HandleControlStreamFramesLocked(
       continue;
     }
 
+    if (frame->type == kH3FrameGoaway) {
+      if (const auto err = peer_control_.OnGoaway(frame->payload, true)) {
+        if (out_h3_error) {
+          *out_h3_error = err;
+        }
+        return;
+      }
+      continue;
+    }
+
     if (frame->type == kH3FrameSettings || frame->type == kH3FrameData ||
         frame->type == kH3FrameHeaders || frame->type == kH3FramePushPromise ||
         frame->type == 0x02ULL || frame->type == 0x06ULL ||
@@ -2381,22 +2630,38 @@ void WebTransportClientEngine::HandleConnectStreamBytesLocked(
         connect_rx_buf_.begin(),
         connect_rx_buf_.begin() + static_cast<ptrdiff_t>(consumed));
 
-    if (frame->type == kH3FrameHeaders && !wt_established_) {
+    if (UnexpectedMessageFrame(frame->type, wt_established_, false) ||
+        (wt_established_ && frame->type == kH3FrameHeaders)) {
+      closed_ = true;
+      wt_established_ = false;
+      connect_close_error_ = static_cast<int>(kH3FrameUnexpected);
+      return;
+    }
+    if (frame->type == kH3FrameHeaders) {
       std::vector<HttpHeaderField> hdrs;
-      if (frame->payload.size() > kMaxH3HeadersFrameBytes ||
-          !QpackCodec::DecodeFieldSection(frame->payload, &hdrs,
-                                          kMaxH3HeadersFrameBytes)) {
+      if (!QpackCodec::DecodeFieldSection(frame->payload, &hdrs,
+                                           kMaxH3HeadersFrameBytes)) {
+        closed_ = true;
+        connect_close_error_ = static_cast<int>(kQpackDecompressionFailed);
+        return;
+      }
+      const auto fields = ValidateFields(hdrs, FieldSection::kResponse);
+      if (!fields || (fields->status < 300 && fields->content_length)) {
         closed_ = true;
         connect_close_error_ = static_cast<int>(kH3MessageError);
         return;
       }
-      int status = 0;
+      const int status = fields->status;
+      if (status < 200) {
+        continue;
+      }
       bool saw_wt_proto = false;
       bool valid_wt_proto = true;
       for (const auto& h : hdrs) {
-        if (h.name == ":status") {
-          status = std::atoi(h.value.c_str());
-        } else if (h.name == "wt-protocol") {
+        if (h.name == "wt-protocol") {
+          if (saw_wt_proto) {
+            valid_wt_proto = false;
+          }
           saw_wt_proto = true;
           auto parsed_p = ParseWtProtocol(h.value);
           if (!parsed_p.has_value()) {
@@ -2500,6 +2765,11 @@ void WebTransportClientEngine::HandleConnectStreamBytesLocked(
     }
   }
   if (fin) {
+    if (!connect_rx_buf_.empty()) {
+      connect_close_error_ = static_cast<int>(kH3FrameError);
+    } else if (!wt_established_) {
+      connect_close_error_ = static_cast<int>(kH3MessageError);
+    }
     wt_established_ = false;
     closed_ = true;
   }
@@ -2709,19 +2979,17 @@ class Http3ServerConnection::WtSessionHandle final
     if (!raw_quic_ || is_closed()) {
       return RTC_ERR_NOT_CONNECTED;
     }
-    if (!h3_datagram_enabled_.load(std::memory_order_acquire)) {
-      return RTC_ERR_PROTOCOL;
+    if (data.size() > max_datagram_size()) {
+      return RTC_ERR_INVALID_ARG;
     }
     const auto wire = EncodeHttp3Datagram(connect_stream_id_, data);
     return raw_quic_->SendDatagram(wire);
   }
 
   size_t max_datagram_size() const override {
-    if (!h3_datagram_enabled_.load(std::memory_order_acquire)) {
-      return 0;
-    }
     const size_t base = raw_quic_ ? raw_quic_->max_datagram_size() : 0;
-    return base > 8 ? (base - 8) : 0;
+    const size_t prefix = QuicVarInt::EncodedSize(connect_stream_id_ >> 2);
+    return base > prefix ? base - prefix : 0;
   }
 
   void Close(uint64_t app_error_code) override {
@@ -2747,10 +3015,6 @@ class Http3ServerConnection::WtSessionHandle final
     }
   }
 
-  void SetPeerDatagramEnabled(bool enabled) {
-    h3_datagram_enabled_.store(enabled, std::memory_order_release);
-  }
-
   QuicCongestionSnapshot GetCongestionSnapshot() const override {
     return raw_quic_ ? raw_quic_->GetCongestionSnapshot()
                      : QuicCongestionSnapshot{};
@@ -2764,7 +3028,6 @@ class Http3ServerConnection::WtSessionHandle final
   std::shared_ptr<QuicServerSessionHandle> raw_quic_;
   std::atomic<bool> closed_{false};
   std::atomic<bool> draining_{false};
-  std::atomic<bool> h3_datagram_enabled_{true};
   std::mutex fc_mu_;
   uint64_t rx_bytes_consumed_ = 0;
   uint64_t tx_bytes_sent_ = 0;
@@ -2784,21 +3047,22 @@ Http3ServerConnection::Http3ServerConnection(
     std::vector<std::string> supported_wt_protocols,
     Http3RequestHandler http_handler,
     uint64_t virtual_session_id_base,
-    TaskQueueBoost* network_queue)
+    TaskQueueBoost* network_queue,
+    OriginValidator origin_validator)
     : raw_quic_(std::move(raw_quic)),
       wt_visitor_(wt_visitor),
       supported_wt_protocols_(std::move(supported_wt_protocols)),
       http_handler_(std::move(http_handler)),
+      origin_validator_(std::move(origin_validator)),
       next_virtual_session_id_(virtual_session_id_base),
       network_queue_(network_queue) {}
 
 Http3ServerConnection::~Http3ServerConnection() = default;
 
 void Http3ServerConnection::Start() {
-  if (!raw_quic_ || conn_closed_) {
+  if (!raw_quic_ || conn_closed_ || local_ctrl_stream_opened_) {
     return;
   }
-  local_ctrl_stream_opened_ = true;
   local_ctrl_stream_id_ = raw_quic_->OpenUnidirectionalStream(
       0, std::numeric_limits<int64_t>::max());
   std::vector<uint8_t> ctrl_init;
@@ -2806,7 +3070,11 @@ void Http3ServerConnection::Start() {
   Http3Settings s;
   const auto sf = s.EncodeFrame();
   ctrl_init.insert(ctrl_init.end(), sf.begin(), sf.end());
-  raw_quic_->WriteStream(local_ctrl_stream_id_, ctrl_init, /*fin=*/false);
+  if (raw_quic_->WriteStream(local_ctrl_stream_id_, ctrl_init, false) < 0) {
+    CloseConnectionWithError(kH3ClosedCriticalStream);
+    return;
+  }
+  local_ctrl_stream_opened_ = true;
 }
 
 void Http3ServerConnection::CloseConnectionWithError(uint64_t h3_error_code) {
@@ -3051,25 +3319,19 @@ void Http3ServerConnection::OnQuicStreamData(uint64_t stream_id,
       ust.type_parsed = true;
       ust.rx_buf.erase(ust.rx_buf.begin(),
                        ust.rx_buf.begin() + static_cast<ptrdiff_t>(off));
-      if (ust.stream_type == kH3StreamTypeControl) {
-        if (peer_ctrl_stream_id_.has_value() &&
-            *peer_ctrl_stream_id_ != stream_id) {
-          CloseConnectionWithError(kH3StreamCreationError);
-          return;
-        }
-        peer_ctrl_stream_id_ = stream_id;
-      } else if (ust.stream_type == kH3StreamTypePush) {
+      if (ust.stream_type == kH3StreamTypePush) {
         // RFC 9114 第 6.2.2 节：仅服务端可打开推送流，客户端打开必须以 H3_STREAM_CREATION_ERROR 关闭。
         CloseConnectionWithError(kH3StreamCreationError);
         return;
       }
     }
 
+    if (const auto error =
+            peer_control_.CheckStream(ust.stream_type, stream_id, ust.fin_received)) {
+      CloseConnectionWithError(error);
+      return;
+    }
     if (ust.stream_type == kH3StreamTypeControl) {
-      if (ust.fin_received) {
-        CloseConnectionWithError(kH3ClosedCriticalStream);
-        return;
-      }
       if (ust.rx_buf.size() + rem_data.size() > kMaxH3ControlStreamBufBytes) {
         CloseConnectionWithError(kH3ExcessiveLoad);
         return;
@@ -3243,7 +3505,12 @@ void Http3ServerConnection::OnQuicStreamData(uint64_t stream_id,
     uint64_t first_varint = 0;
     if (!QuicVarInt::Read(bst.rx_buf, &peek_off, &first_varint)) {
       if (bst.fin_received) {
-        client_bidi_streams_.erase(stream_id);
+        if (!bst.rx_buf.empty()) {
+          CloseConnectionWithError(kH3FrameError);
+        } else {
+          raw_quic_->ResetStream(stream_id, kH3MessageError);
+          client_bidi_streams_.erase(stream_id);
+        }
       }
       return;
     }
@@ -3348,7 +3615,9 @@ void Http3ServerConnection::OnQuicStreamData(uint64_t stream_id,
     return;
   }
   bst.rx_buf.insert(bst.rx_buf.end(), rem_data.begin(), rem_data.end());
-  ProcessHttpOrConnectFrames(stream_id, &bst, bst.fin_received);
+  if (!bst.waiting_for_settings) {
+    ProcessHttpOrConnectFrames(stream_id, &bst, bst.fin_received);
+  }
 }
 
 void Http3ServerConnection::OnQuicStreamReset(uint64_t stream_id,
@@ -3356,7 +3625,7 @@ void Http3ServerConnection::OnQuicStreamReset(uint64_t stream_id,
   if (conn_closed_) {
     return;
   }
-  if (peer_ctrl_stream_id_.has_value() && *peer_ctrl_stream_id_ == stream_id) {
+  if (peer_control_.IsCritical(stream_id)) {
     CloseConnectionWithError(kH3ClosedCriticalStream);
     return;
   }
@@ -3457,7 +3726,8 @@ void Http3ServerConnection::OnQuicDatagramReceived(
   }
   uint64_t csid = 0;
   ArrayView<const uint8_t> wt_payload;
-  if (!DecodeHttp3Datagram(data, &csid, &wt_payload) || (csid & 0x03u) != 0) {
+  if (!DecodeHttp3Datagram(data, &csid, &wt_payload)) {
+    CloseConnectionWithError(kH3DatagramError);
     return;
   }
   if (closed_wt_connect_sids_.count(csid) > 0) {
@@ -3499,9 +3769,30 @@ void Http3ServerConnection::ProcessControlFrames(std::vector<uint8_t>* buf) {
       }
       peer_settings_ = *parsed;
       peer_settings_received_ = true;
-      for (auto& [csid, wt_sess] : wt_sessions_) {
-        (void)csid;
-        wt_sess->SetPeerDatagramEnabled(peer_settings_.h3_datagram);
+      // 应用回调可能关闭会话，先收集等待中的请求编号再继续解析。
+      std::vector<uint64_t> pending;
+      for (const auto& [id, stream] : client_bidi_streams_) {
+        if (stream.waiting_for_settings) {
+          pending.push_back(id);
+        }
+      }
+      for (uint64_t id : pending) {
+        auto it = client_bidi_streams_.find(id);
+        if (it != client_bidi_streams_.end()) {
+          it->second.waiting_for_settings = false;
+          ProcessHttpOrConnectFrames(id, &it->second, it->second.fin_received);
+          if (conn_closed_) {
+            return;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (frame->type == kH3FrameGoaway) {
+      if (const auto err = peer_control_.OnGoaway(frame->payload, false)) {
+        CloseConnectionWithError(err);
+        return;
       }
       continue;
     }
@@ -3519,27 +3810,62 @@ void Http3ServerConnection::ProcessControlFrames(std::vector<uint8_t>* buf) {
 void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
                                                        ClientBidiStream* st,
                                                        bool fin) {
+  auto reject_message = [&]() {
+    raw_quic_->StopSending(stream_id, kH3MessageError);
+    raw_quic_->ResetStream(stream_id, kH3MessageError);
+    if (st->kind == ClientBidiStream::Kind::kWebTransportConnect) {
+      TerminateWtSession(stream_id, static_cast<int>(kH3MessageError));
+    } else {
+      RecordClosedWtConnectSid(stream_id);
+      RejectEarlyStreamsForConnectSid(stream_id, kWtBufferedStreamRejected);
+    }
+    client_bidi_streams_.erase(stream_id);
+  };
   while (!st->rx_buf.empty()) {
     size_t consumed = 0;
     auto frame = Http3Frame::Decode(st->rx_buf, &consumed);
     if (!frame.has_value()) {
       break;
     }
-    st->rx_buf.erase(st->rx_buf.begin(),
-                     st->rx_buf.begin() + static_cast<ptrdiff_t>(consumed));
-
-    if (frame->type == kH3FrameHeaders && !st->headers_received) {
-      std::vector<HttpHeaderField> decoded;
-      if (frame->payload.size() > kMaxH3HeadersFrameBytes ||
-          !QpackCodec::DecodeFieldSection(frame->payload, &decoded,
-                                          kMaxH3HeadersFrameBytes)) {
-        raw_quic_->ResetStream(stream_id, kH3MessageError);
-        RecordClosedWtConnectSid(stream_id);
-        RejectEarlyStreamsForConnectSid(stream_id, kWtBufferedStreamRejected);
-        client_bidi_streams_.erase(stream_id);
+    if (UnexpectedMessageFrame(frame->type, st->headers_received,
+                               st->trailers_received) ||
+        frame->type == kH3FramePushPromise) {
+      CloseConnectionWithError(kH3FrameUnexpected);
+      return;
+    }
+    std::vector<HttpHeaderField> decoded;
+    if (frame->type == kH3FrameHeaders) {
+      if (!QpackCodec::DecodeFieldSection(frame->payload, &decoded,
+                                           kMaxH3HeadersFrameBytes)) {
+        CloseConnectionWithError(kQpackDecompressionFailed);
         return;
       }
+      // WebTransport 草案第 7.1 节：请求流可能先于控制流到达，等对端设置到齐后再处理。
+      if (!peer_settings_received_ && !st->headers_received &&
+          std::any_of(decoded.begin(), decoded.end(), [](const auto& h) {
+            return h.name == ":protocol" && h.value == "webtransport";
+          })) {
+        st->waiting_for_settings = true;
+        return;
+      }
+    }
+    st->rx_buf.erase(st->rx_buf.begin(), st->rx_buf.begin() + static_cast<ptrdiff_t>(consumed));
+    if (frame->type == kH3FrameHeaders) {
+      const auto fields = ValidateFields(
+          decoded, st->headers_received ? FieldSection::kTrailers
+                                        : FieldSection::kRequest);
+      if (!fields) {
+        reject_message();
+        return;
+      }
+      if (st->headers_received) {
+        st->trailers_received = true;
+        continue;
+      }
       st->headers_received = true;
+      st->content_length = fields->content_length;
+      st->h3_req.scheme.clear();
+      st->h3_req.path.clear();
       std::vector<std::string> offered_wt_protos;
       bool saw_wt_avail_header = false;
       for (auto& h : decoded) {
@@ -3564,8 +3890,26 @@ void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
 
       if (st->h3_req.method == "CONNECT" &&
           st->h3_req.protocol == "webtransport") {
-        if (wt_sessions_.size() >= Http3Settings{}.wt_max_sessions) {
-          std::vector<HttpHeaderField> reject_hdrs = {{":status", "429"}};
+        if (!local_ctrl_stream_opened_ || !peer_settings_.h3_datagram ||
+            peer_settings_.wt_max_sessions == 0) {
+          reject_message();
+          return;
+        }
+        bool saw_origin = false;
+        bool origin_denied = false;
+        for (const auto& h : st->h3_req.headers) {
+          if (h.name == "origin") {
+            if (saw_origin || h.value.empty() || !origin_validator_ ||
+                !origin_validator_(h.value)) {
+              origin_denied = true;
+              break;
+            }
+            saw_origin = true;
+          }
+        }
+        if (origin_denied || wt_sessions_.size() >= Http3Settings{}.wt_max_sessions) {
+          std::vector<HttpHeaderField> reject_hdrs = {
+              {":status", origin_denied ? "403" : "429"}};
           raw_quic_->WriteStream(
               stream_id, BuildHttp3HeadersFrameFromMap(reject_hdrs),
               /*fin=*/true);
@@ -3631,14 +3975,8 @@ void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
         const uint64_t vsid = AllocateWtVirtualSessionId();
         auto wt_sess = std::make_shared<WtSessionHandle>(
             vsid, stream_id, chosen_proto, weak_from_this(), raw_quic_,
-            peer_settings_received_ ? peer_settings_.wt_initial_max_data
-                                    : kWtSessionDataWindow,
-            peer_settings_received_ ? peer_settings_.wt_initial_max_streams_uni
-                                    : kWtSessionUniStreamsWindow,
-            peer_settings_received_ ? peer_settings_.wt_initial_max_streams_bidi
-                                    : kWtSessionBidiStreamsWindow);
-        wt_sess->SetPeerDatagramEnabled(
-            !peer_settings_received_ || peer_settings_.h3_datagram);
+            peer_settings_.wt_initial_max_data, peer_settings_.wt_initial_max_streams_uni,
+            peer_settings_.wt_initial_max_streams_bidi);
         wt_sessions_.emplace(stream_id, wt_sess);
 
         RTC_LOG(kInfo) << "HTTP/3 server upgraded CONNECT stream=" << stream_id
@@ -3656,15 +3994,6 @@ void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
         RejectEarlyStreamsForConnectSid(stream_id, kWtBufferedStreamRejected);
       }
     } else if (frame->type == kH3FrameData) {
-      if (!st->headers_received) {
-        if (raw_quic_) {
-          raw_quic_->ResetStream(stream_id, kH3FrameUnexpected);
-        }
-        RecordClosedWtConnectSid(stream_id);
-        RejectEarlyStreamsForConnectSid(stream_id, kWtBufferedStreamRejected);
-        client_bidi_streams_.erase(stream_id);
-        return;
-      }
       if (st->kind == ClientBidiStream::Kind::kWebTransportConnect) {
         if (st->capsule_buf.size() + frame->payload.size() >
             kMaxWtCapsuleBufBytes) {
@@ -3752,13 +4081,21 @@ void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
   }
 
   if (fin) {
+    if (!st->rx_buf.empty()) {
+      CloseConnectionWithError(kH3FrameError);
+      return;
+    }
+    if (!st->headers_received ||
+        (st->content_length && *st->content_length != st->h3_req.body.size())) {
+      reject_message();
+      return;
+    }
     if (st->kind == ClientBidiStream::Kind::kWebTransportConnect) {
       raw_quic_->WriteStream(stream_id, ArrayView<const uint8_t>(),
                              /*fin=*/true);
       TerminateWtSession(stream_id, 0);
       client_bidi_streams_.erase(stream_id);
-    } else if (st->kind == ClientBidiStream::Kind::kHttp3Request &&
-               st->headers_received) {
+    } else if (st->kind == ClientBidiStream::Kind::kHttp3Request) {
       Http3Response resp;
       if (http_handler_) {
         resp = http_handler_(st->h3_req);
@@ -3771,9 +4108,19 @@ void Http3ServerConnection::ProcessHttpOrConnectFrames(uint64_t stream_id,
       std::vector<HttpHeaderField> hdrs = {
           {":status", std::to_string(resp.status)},
       };
-      hdrs.insert(hdrs.end(), resp.headers.begin(), resp.headers.end());
+      for (auto& h : resp.headers) {
+        hdrs.push_back({ToLowerAscii(h.name), std::move(h.value)});
+      }
+      const auto fields = ValidateFields(hdrs, FieldSection::kResponse);
+      const bool no_content = NoResponseContent(st->h3_req.method == "HEAD", resp.status);
+      if (!fields || resp.status < 200 ||
+          (!no_content && fields->content_length &&
+           *fields->content_length != resp.body.size())) {
+        hdrs = {{":status", "500"}};
+        resp.body.clear();
+      }
       std::vector<uint8_t> wire = BuildHttp3HeadersFrameFromMap(hdrs);
-      if (!resp.body.empty()) {
+      if (!no_content && !resp.body.empty()) {
         Http3Frame::Append(kH3FrameData, resp.body, &wire);
       }
       raw_quic_->WriteStream(stream_id, wire, /*fin=*/true);
@@ -3926,11 +4273,13 @@ AsioHttp3WebTransportServer::AsioHttp3WebTransportServer(
     IQuicServerVisitor* wt_visitor,
     std::string bind_ip,
     std::vector<std::string> supported_wt_protocols,
-    Http3ServerConnection::Http3RequestHandler http_handler)
+    Http3ServerConnection::Http3RequestHandler http_handler,
+    Http3ServerConnection::OriginValidator origin_validator)
     : network_queue_(network_queue),
       wt_visitor_(wt_visitor),
       supported_wt_protocols_(std::move(supported_wt_protocols)),
       http_handler_(std::move(http_handler)),
+      origin_validator_(std::move(origin_validator)),
       quic_server_(clock,
                    network_queue,
                    this,
@@ -3961,7 +4310,7 @@ void AsioHttp3WebTransportServer::OnServerSessionConnected(
   const uint64_t sid = session->session_id();
   auto conn = std::make_shared<Http3ServerConnection>(
       std::move(session), wt_visitor_, supported_wt_protocols_, http_handler_,
-      /*virtual_session_id_base=*/0, network_queue_);
+      /*virtual_session_id_base=*/0, network_queue_, origin_validator_);
   h3_conns_[sid] = conn;
   conn->Start();
 }

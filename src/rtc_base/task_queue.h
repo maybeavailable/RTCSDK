@@ -210,8 +210,7 @@ class TaskQueueBoost final : public TaskQueueBase {
     std::mutex lifecycle_mu;
     std::condition_variable lifecycle_cv;
     std::thread::id worker_tid{};
-    bool worker_detached = false;
-    std::mutex post_shutdown_exec_mu;
+    std::recursive_mutex post_shutdown_exec_mu;
     std::vector<std::shared_ptr<InvokeWaitSlot>> pending_invokes;
     std::vector<std::weak_ptr<boost::asio::steady_timer>> active_timers;
   };
@@ -220,7 +219,6 @@ class TaskQueueBoost final : public TaskQueueBase {
 
   const TaskQueuePriority priority_;
   std::shared_ptr<CoreState> state_;
-  std::mutex thread_join_mu_;
   std::thread thread_;
 };
 

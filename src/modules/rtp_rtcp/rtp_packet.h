@@ -37,6 +37,10 @@ struct RtpHeaderExtensionMap {
   uint8_t playout_delay_id = rtp_ext_id::kPlayoutDelay;
   uint8_t dependency_descriptor_id = rtp_ext_id::kDependencyDescriptor;
 
+  uint8_t audio_level_id = 0;
+  bool encrypt_audio_level = false;
+  bool audio_level_vad = true;
+
   static constexpr RtpHeaderExtensionMap Empty() {
     return RtpHeaderExtensionMap{0, 0, 0, 0, 0, 0, 0};
   }
@@ -142,6 +146,12 @@ class RtpPacket {
     raw_wire_.clear();
   }
 
+  std::optional<uint8_t> audio_level() const { return audio_level_; }
+  void set_audio_level(uint8_t level) {
+    audio_level_ = level;
+    raw_wire_.clear();
+  }
+
   std::optional<uint32_t> absolute_send_time() const { return abs_send_time_; }
   void SetAbsoluteSendTime(Timestamp t) {
     abs_send_time_ = ToAbsoluteSendTime24(t);
@@ -207,7 +217,7 @@ class RtpPacket {
 
   static constexpr uint32_t ToAbsoluteSendTime24(Timestamp t) {
     const uint64_t us = static_cast<uint64_t>(t.us() >= 0 ? t.us() : 0);
-    return static_cast<uint32_t>(((us << 18) / 1'000'000ULL) & 0x00FFFFFFULL);
+    return static_cast<uint32_t>(((us % 64'000'000ULL) << 18) / 1'000'000ULL);
   }
 
  private:
@@ -230,6 +240,7 @@ class RtpPacket {
 
   std::optional<uint16_t> transport_seq_;
   std::optional<uint32_t> abs_send_time_;
+  std::optional<uint8_t> audio_level_;
   std::optional<std::string> mid_;
   std::optional<std::string> rid_;
   std::optional<std::string> rrid_;

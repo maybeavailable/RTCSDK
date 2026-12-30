@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "demo_audio.h"
 #include "rtc_base/logging.h"
 #include "rtc_video_engine.hpp"
 #include "server/p2p_ws_signaling_server.h"
@@ -297,6 +298,9 @@ bool RunDirectSdpBidirectionalCpp17P2p() {
   cfg.enable_flexfec = true;
   cfg.zero_playout_delay = true;
 
+#if RTC_ENABLE_AUDIO
+  cfg.audio.direction = RTC_AUDIO_SEND_RECV;
+#endif
   FullP2pObserver cam_obs("Cpp17-CamA");
   FullP2pObserver app_obs("Cpp17-AppB");
   auto cam_eng = rtc::RtcVideoEngine::Create(cfg, &cam_obs);
@@ -335,6 +339,7 @@ bool RunDirectSdpBidirectionalCpp17P2p() {
     return false;
   }
 
+  DemoAudio camera_audio, app_audio;
   uint64_t ts_us = 1'000'000;
   for (int i = 0; i < 20; ++i) {
     const bool is_idr = (i % 7 == 0) || cam_obs.ConsumeForceIdr();
@@ -355,7 +360,19 @@ bool RunDirectSdpBidirectionalCpp17P2p() {
       app_eng->RequestRemoteIdr("cam_a_video0");
     }
     ts_us += 33'333;
+#if RTC_ENABLE_AUDIO
+    for (int j = 0; j < 2; ++j) {
+      auto now = uint64_t{1000000} + (i * 2 + j) * 10000;
+      camera_audio.PushUntil(cam_eng.get(), now);
+      app_audio.PushUntil(app_eng.get(), now);
+      rtc_audio_frame_t output;
+      cam_eng->PullAudioFrame(&output);
+      app_eng->PullAudioFrame(&output);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+#else
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
   }
 
   const bool frames_ok =

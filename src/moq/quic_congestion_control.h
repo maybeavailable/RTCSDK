@@ -7,7 +7,7 @@
 //   3. CubicQuicCongestionController   （RFC 9438 CUBIC + RFC 9406 HyStart++ 慢启动优化）
 //   4. CopaQuicCongestionController    （MIT / Meta mvfst Copa 时延目标型拥塞控制）
 //   5. NewRenoQuicCongestionController （RFC 9002 第 7 节 NewReno AIMD 拥塞控制）
-//   6. ScreamQuicCongestionController  （爱立信 RFC 8298 / SCReAMv2 自时钟无线视频拥塞控制）
+//   6. ScreamQuicCongestionController  （参考实验性 RFC 8298 的 QUIC 适配实现）
 
 #include <cstddef>
 #include <cstdint>
@@ -259,7 +259,7 @@ class CubicQuicCongestionController final : public IQuicCongestionController {
 
  private:
   bool IsCwndLimited(size_t prior_in_flight_bytes) const;
-  void MaybeExitSlowStartHyStart(int64_t now_us, const QuicRttSample& rtt);
+  void UpdateHyStart(uint64_t acked_pn, const QuicRttSample& rtt);
   void UpdateCubicCongestionAvoidance(size_t acked_bytes,
                                       int64_t now_us,
                                       int64_t rtt_us);
@@ -274,6 +274,7 @@ class CubicQuicCongestionController final : public IQuicCongestionController {
   int64_t app_limited_start_us_ = -1;
   int64_t last_cwnd_limited_us_ = -1;
   double w_max_segments_ = 0.0;
+  double cwnd_prior_segments_ = 0.0;
   double k_sec_ = 0.0;
   double w_est_segments_ = 0.0;
   double cwnd_frac_accum_ = 0.0;
@@ -407,7 +408,7 @@ class NewRenoQuicCongestionController final : public IQuicCongestionController {
   uint64_t delivered_bytes_ = 0;
 };
 
-// 6. 爱立信 RFC 8298 / SCReAMv2 自时钟无线低延迟多媒体拥塞控制算法。
+// 6. 参考实验性 RFC 8298 的 QUIC 适配实现。
 class ScreamQuicCongestionController final : public IQuicCongestionController {
  public:
   explicit ScreamQuicCongestionController(size_t max_datagram_size = 1200);

@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <iomanip>
-#include <sstream>
 
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -14,48 +12,9 @@
 
 #include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/tls_certificate.h"
 
 namespace rtc {
-
-namespace {
-
-int AcceptPeerCertForPinning(int /*preverify_ok*/, X509_STORE_CTX* /*ctx*/) {
-  return 1;
-}
-
-std::string NormalizeSha256Hex(std::string_view input) {
-  std::string out;
-  out.reserve(64);
-  for (unsigned char ch : input) {
-    if (ch == ':' || ch == ' ' || ch == '\t') {
-      continue;
-    }
-    if (!std::isxdigit(ch)) {
-      return {};
-    }
-    out.push_back(static_cast<char>(std::toupper(ch)));
-  }
-  return (out.size() == 64) ? out : std::string{};
-}
-
-std::string ComputeLeafCertSha256Hex(X509* cert) {
-  if (cert == nullptr) {
-    return {};
-  }
-  unsigned char md[EVP_MAX_MD_SIZE];
-  unsigned int md_len = 0;
-  if (X509_digest(cert, EVP_sha256(), md, &md_len) != 1 || md_len != 32) {
-    return {};
-  }
-  std::ostringstream oss;
-  oss << std::uppercase << std::hex << std::setfill('0');
-  for (unsigned int i = 0; i < md_len; ++i) {
-    oss << std::setw(2) << static_cast<int>(md[i]);
-  }
-  return oss.str();
-}
-
-}  // namespace
 
 struct BoostBeastSignalingClient::Session {
   static constexpr size_t kMaxPendingWrites = 256;
@@ -104,7 +63,7 @@ BoostBeastSignalingClient::~BoostBeastSignalingClient() {
   sig_queue_->Invoke([this]() {
     RTC_DCHECK_RUN_ON(&sig_checker_);
     safety_.flag()->SetNotAlive();
-    CancelSessionStreams(session_);
+    CloseSession(session_, 1000);
     session_.reset();
   });
 }
@@ -124,11 +83,33 @@ void BoostBeastSignalingClient::SetTlsOptions(
       }));
 }
 
-void BoostBeastSignalingClient::CancelSessionStreams(
-    const std::shared_ptr<Session>& sess) {
+void BoostBeastSignalingClient::CloseSession(const std::shared_ptr<Session>& sess, uint16_t code) {
   if (!sess || sess->closed) {
     return;
   }
+  if (!sess->connected) {
+    CancelSessionStreams(sess);
+    return;
+  }
+  // 关闭期间不再派发读写回调。握手和超时只持有旧会话，不依赖客户端的生命周期。
+  sess->closed = true;
+  sess->connected = false;
+  sess->resolve_timer.expires_after(std::chrono::seconds(2));
+  sess->resolve_timer.async_wait([sess](boost::system::error_code ec) {
+    if (!ec) {
+      CancelSessionStreams(sess);
+    }
+  });
+  auto done = [sess](boost::beast::error_code) { CancelSessionStreams(sess); };
+  const boost::beast::websocket::close_reason reason(code);
+  if (sess->ws_tls) {
+    sess->ws_tls->async_close(reason, std::move(done));
+  } else {
+    sess->ws_plain->async_close(reason, std::move(done));
+  }
+}
+
+void BoostBeastSignalingClient::CancelSessionStreams(const std::shared_ptr<Session>& sess) {
   sess->closed = true;
   sess->connected = false;
   sess->resolve_timer.cancel();
@@ -193,7 +174,11 @@ bool BoostBeastSignalingClient::ParseWsUrl(std::string_view url,
   out->port = default_port;
   out->is_ipv6 = false;
 
-  const size_t delim = url.find_first_of("/?#", pos);
+  // RFC 6455 第 3 节规定连接地址不得包含片段标识。
+  if (url.find('#', pos) != std::string_view::npos) {
+    return false;
+  }
+  const size_t delim = url.find_first_of("/?", pos);
   const std::string_view authority =
       (delim == std::string_view::npos) ? url.substr(pos)
                                         : url.substr(pos, delim - pos);
@@ -201,10 +186,6 @@ bool BoostBeastSignalingClient::ParseWsUrl(std::string_view url,
     out->target = "/";
   } else {
     std::string_view rest = url.substr(delim);
-    const size_t hash = rest.find('#');
-    if (hash != std::string_view::npos) {
-      rest = rest.substr(0, hash);
-    }
     if (rest.empty()) {
       out->target = "/";
     } else if (rest.front() == '/') {
@@ -297,7 +278,7 @@ bool BoostBeastSignalingClient::ParseWsUrl(std::string_view url,
 void BoostBeastSignalingClient::Connect(const std::string& url) {
   sig_queue_->PostTask(SafeTask(safety_.flag(), [this, url]() {
     RTC_DCHECK_RUN_ON(&sig_checker_);
-    CancelSessionStreams(session_);
+    CloseSession(session_, 1000);
     auto sess = std::make_shared<Session>(sig_queue_->io_context());
     session_ = sess;
 
@@ -309,16 +290,12 @@ void BoostBeastSignalingClient::Connect(const std::string& url) {
     sess->use_tls = parsed.use_tls;
 
     const std::string ca_path = tls_ca_cert_path_;
-    std::string expected_pin_hex;
-    if (!tls_pinned_cert_sha256_.empty()) {
-      expected_pin_hex = NormalizeSha256Hex(tls_pinned_cert_sha256_);
-      if (expected_pin_hex.empty()) {
-        Fail(sess, -1, "Invalid pinned TLS SHA-256 certificate fingerprint");
-        return;
-      }
+    const std::string expected_pin_hex = tls_pinned_cert_sha256_;
+    const bool verify_chain = tls_verify_peer_ || !ca_path.empty();
+    if (!sess->use_tls && (verify_chain || !expected_pin_hex.empty())) {
+      Fail(sess, -1, "TLS verification requires a wss:// URL");
+      return;
     }
-    const bool verify_chain =
-        tls_verify_peer_ && (expected_pin_hex.empty() || !ca_path.empty());
 
     if (sess->use_tls) {
       if (!sess->tls_init_error.empty()) {
@@ -346,21 +323,12 @@ void BoostBeastSignalingClient::Connect(const std::string& url) {
           Fail(sess, tls_ec.value(), "Failed to set TLS verify_peer mode");
           return;
         }
-      } else if (!expected_pin_hex.empty()) {
-        sess->ssl_ctx.set_verify_mode(boost::asio::ssl::verify_peer, tls_ec);
-        if (tls_ec) {
-          Fail(sess, tls_ec.value(), "Failed to set TLS pinning verify mode");
-          return;
-        }
-        SSL_CTX_set_verify(sess->ssl_ctx.native_handle(),
-                           SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                           &AcceptPeerCertForPinning);
       } else {
         sess->ssl_ctx.set_verify_mode(boost::asio::ssl::verify_none, tls_ec);
       }
     }
 
-    RTC_LOG(kInfo) << "Connecting signaling WebSocket to " << url;
+    RTC_LOG(kInfo) << "Connecting signaling WebSocket to " << parsed.host_header;
 
     const auto flag = safety_.flag();
     sess->resolve_timer.expires_after(std::chrono::seconds(10));
@@ -416,8 +384,7 @@ void BoostBeastSignalingClient::Connect(const std::string& url) {
                 return;
               }
               if (verify_chain) {
-                SSL_set_hostflags(ssl_handle,
-                                  X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+                SSL_set_hostflags(ssl_handle, kTlsHostFlags);
                 if (SSL_set1_host(ssl_handle, host_no_zone.c_str()) != 1) {
                   Fail(sess, -2, "SSL_set1_host failed");
                   return;
@@ -467,12 +434,11 @@ void BoostBeastSignalingClient::Connect(const std::string& url) {
                             if (!expected_pin_hex.empty()) {
                               X509* peer_cert = SSL_get1_peer_certificate(
                                   sess->ws_tls->next_layer().native_handle());
-                              const std::string actual_hex =
-                                  ComputeLeafCertSha256Hex(peer_cert);
-                              if (peer_cert != nullptr) {
-                                X509_free(peer_cert);
-                              }
-                              if (actual_hex != expected_pin_hex) {
+                              const bool valid =
+                                  IsCurrentServerCertificate(peer_cert) &&
+                                  MatchesCertificatePin(peer_cert, expected_pin_hex);
+                              X509_free(peer_cert);
+                              if (!valid) {
                                 Fail(sess, -3,
                                      "TLS pinned certificate SHA-256 mismatch");
                                 return;
@@ -696,7 +662,7 @@ void BoostBeastSignalingClient::DoReadLoop(
 void BoostBeastSignalingClient::Close() {
   sig_queue_->Invoke([this]() {
     RTC_DCHECK_RUN_ON(&sig_checker_);
-    CancelSessionStreams(session_);
+    CloseSession(session_, 1000);
     session_.reset();
     safety_.Reset(PendingTaskSafetyFlag::CreateDetached());
   });
@@ -708,7 +674,11 @@ void BoostBeastSignalingClient::Fail(const std::shared_ptr<Session>& sess,
   if (!sess || sess->closed) {
     return;
   }
-  CancelSessionStreams(sess);
+  if (code == 1003 || code == 1007) {
+    CloseSession(sess, static_cast<uint16_t>(code));
+  } else {
+    CancelSessionStreams(sess);
+  }
   if (session_ == sess) {
     session_.reset();
   }

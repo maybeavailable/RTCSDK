@@ -65,7 +65,9 @@ std::optional<RtpPacket> RtpPacketHistory::GetPacketAndMarkAsSent(
   if (it == packets_.end() || it->unwrapped_seq != unwrapped) {
     return std::nullopt;
   }
-  if (it->times_retransmitted >= 5) {
+  // 发送队列可按优先级改变序号顺序，过期包不一定排在队首。
+  if ((now - it->insert_time) > std::max(rtt_ * 3, TimeDelta::Millis(1000)) ||
+      it->times_retransmitted >= 5) {
     return std::nullopt;
   }
   if (it->times_retransmitted > 0 && (now - it->last_send_time) < rtt_) {

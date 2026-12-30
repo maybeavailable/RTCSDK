@@ -79,6 +79,33 @@ struct DataChannelConfig {
   int32_t id = -1;
 };
 
+struct AudioConfig {
+  rtc_audio_direction_e direction = RTC_AUDIO_DISABLED;
+  rtc_audio_playout_e playout = RTC_AUDIO_PULL;
+  rtc_audio_codec_e codec = RTC_AUDIO_OPUS;
+  int sample_rate_hz = 48000;
+  int channels = 1;
+  int bitrate_bps = 32000;
+  int packet_ms = 20;
+  int min_delay_ms = 0;
+  int max_delay_ms = 0;  // 零表示仅受包缓冲容量约束。
+  size_t max_packets = 200;
+  bool enable_fec = true;
+  bool enable_dtx = false;
+  bool enable_red = false;
+  bool enable_fast_accelerate = false;
+  bool enable_muted_state = false;
+  bool enable_codec_plc = false;  // Opus 丢包时优先用解码器补偿。
+  bool include_track_pcm = false;
+
+  bool sends() const {
+    return direction == RTC_AUDIO_SEND_ONLY || direction == RTC_AUDIO_SEND_RECV;
+  }
+  bool receives() const {
+    return direction == RTC_AUDIO_RECV_ONLY || direction == RTC_AUDIO_SEND_RECV;
+  }
+};
+
 struct EngineConfig {
   rtc_transport_mode_e transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
   std::string signaling_or_moq_url;
@@ -95,6 +122,7 @@ struct EngineConfig {
   uint32_t start_bitrate_bps = 1'500'000;
   uint32_t max_bitrate_bps = 6'000'000;
   uint32_t low_layer_max_bps = 450'000;
+  // MoQ 投递时限，设为 0 表示不因超时丢弃对象。
   uint32_t moq_delivery_timeout_ms = 250;
 
   // WebRTC P2P 拥塞控制配置（默认 GoogCC；无线图传等快变抖动信道推荐设为 RTC_P2P_CC_SCREAM）。
@@ -108,9 +136,12 @@ struct EngineConfig {
   // TLS 证书校验配置（用于 WSS 信令与 QUIC / WebTransport TLS 1.3 握手）：
   // - 若 `tls_pinned_cert_sha256` 非空，强制校验对端叶子证书 SHA-256 指纹；
   // - 若 `tls_verify_peer == true` 或 `tls_ca_cert_path` 非空，强制校验 X.509 信任链与 SAN 主机名/IP。
+  // - 两种校验同时配置时必须均通过。启用任何证书校验的信令连接必须使用 wss://。
   bool tls_verify_peer = false;
   std::string tls_ca_cert_path;
   std::string tls_pinned_cert_sha256;
+  bool enable_video = true;
+  AudioConfig audio;
 };
 
 // 引擎异步事件观察者接口。
@@ -143,6 +174,13 @@ class RTC_SDK_API IRtcEventObserver {
 
   virtual void OnConnectionState(rtc_connection_state_e state,
                                  int reason_code) = 0;
+
+  virtual void OnRemoteAudioTrackPublished(const std::string&, const std::string&,
+                                           rtc_audio_codec_e) {}
+  virtual void OnRemoteAudioTrackUnpublished(const std::string&, const std::string&) {}
+  virtual void OnAudioPlayout(const rtc_audio_frame_t&, const std::vector<rtc_audio_frame_t>&) {}
+  virtual void OnAudioStats(const std::string&, const std::string&, const rtc_audio_stats_t&) {}
+  virtual void OnDtmf(const std::string&, uint8_t, int) {}
 
   virtual void OnNetworkStats(const rtc_network_stats_t& /*stats*/) {}
 
@@ -186,6 +224,17 @@ class RTC_SDK_API RtcVideoEngine {
   virtual int JoinRoom(const std::string& room_id,
                        const std::string& local_peer_id) = 0;
   virtual int LeaveRoom() = 0;
+
+  // 每次提交 10 毫秒或其整数倍。拉取只推进一次播放时钟，逐轨输出与混音同拍。
+  virtual int PushAudioFrame(const rtc_audio_frame_t& frame) = 0;
+  virtual int PullAudioFrame(rtc_audio_frame_t* mix,
+                             std::vector<rtc_audio_frame_t>* tracks = nullptr) = 0;
+  virtual int SetAudioSubscription(const std::string& peer_id, rtc_audio_subscription_e mode) = 0;
+  // 空轨道标识针对本地采集，有标识时针对远端对应轨道。
+  virtual int SetAudioMuted(bool muted, const std::string& track_id = {}) = 0;
+  virtual int SetAudioVolume(float gain, const std::string& track_id = {}) = 0;
+  virtual int SetAudioPlayoutDelay(int min_ms, int max_ms) = 0;
+  virtual int SendDtmf(uint8_t event, int duration_ms = 100, int gap_ms = 70) = 0;
 
   virtual int PushVideoFrame(const rtc_encoded_frame_t& frame) = 0;
 

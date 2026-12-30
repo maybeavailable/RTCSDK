@@ -20,6 +20,7 @@ namespace rtcp_type {
 constexpr uint8_t kSenderReport = 200;
 constexpr uint8_t kReceiverReport = 201;
 constexpr uint8_t kSdes = 202;
+constexpr uint8_t kBye = 203;
 constexpr uint8_t kRtpfb = 205;
 constexpr uint8_t kPsfb = 206;
 }  // namespace rtcp_type
@@ -48,6 +49,9 @@ class RtcpSenderReport {
   static std::optional<RtcpSenderReport> Parse(ArrayView<const uint8_t> payload,
                                                uint8_t report_count);
 
+  void SetVideoTiming(uint64_t unix_time_us, uint32_t anchor_timestamp, TimeDelta since_anchor);
+  void SetTiming(uint64_t unix_time_us, uint32_t anchor, TimeDelta elapsed, int clock_rate);
+  int64_t MediaTimeUs(uint32_t timestamp, int clock_rate) const;
   constexpr uint32_t CompactNtp() const {
     return ((ntp_seconds & 0xFFFFu) << 16) | ((ntp_fractions >> 16) & 0xFFFFu);
   }
@@ -77,6 +81,7 @@ class RtcpSdes {
   struct Chunk {
     uint32_t ssrc = 0;
     std::string cname;
+    std::string mid = {};
   };
 
   std::vector<Chunk> chunks;
@@ -84,6 +89,21 @@ class RtcpSdes {
   std::vector<uint8_t> Build() const;
   static std::optional<RtcpSdes> Parse(ArrayView<const uint8_t> payload,
                                        uint8_t source_count);
+};
+
+// RFC 5104 第 4.2 节。请求项的 SSRC 指向媒体源，通知项的 SSRC 指向限制的所有者。
+struct RtcpTmmb {
+  struct Item {
+    uint32_t ssrc;
+    uint64_t bitrate_bps;
+    uint16_t overhead;
+  };
+  uint32_t sender_ssrc = 0;
+  bool notification = false;
+  std::vector<Item> items;
+
+  std::vector<uint8_t> Build() const;
+  static std::optional<RtcpTmmb> Parse(ArrayView<const uint8_t> payload, bool notification);
 };
 
 class RtcpNack {
@@ -177,10 +197,32 @@ struct ParsedCompoundRtcp {
   std::vector<RtcpReceiverReport> receiver_reports;
   std::vector<RtcpSdes> sdes_packets;
   std::vector<RtcpNack> nacks;
+  std::vector<RtcpTmmb> tmmb;
+  std::vector<uint32_t> bye_sources;
   std::vector<RtcpPli> plis;
   std::vector<RtcpFir> firs;
   std::vector<RtcpRemb> rembs;
   std::vector<RtcpTransportFeedback> transport_feedbacks;
+
+  // 精简 RTCP 可能只有反馈，不带 SR、RR 或 SDES。
+  template <typename Visit>
+  void ForEachSource(Visit visit) const {
+    auto sources = [&](const auto& packets, bool sender = false) {
+      for (const auto& packet : packets)
+        visit(packet.sender_ssrc, sender);
+    };
+    sources(sender_reports, true);
+    sources(receiver_reports);
+    sources(nacks);
+    sources(tmmb);
+    sources(plis);
+    sources(firs);
+    sources(rembs);
+    sources(transport_feedbacks);
+    for (const auto& sdes : sdes_packets)
+      for (const auto& chunk : sdes.chunks)
+        visit(chunk.ssrc, false);
+  }
 };
 
 ParsedCompoundRtcp ParseCompoundRtcp(ArrayView<const uint8_t> data);

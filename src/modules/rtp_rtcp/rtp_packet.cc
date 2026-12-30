@@ -84,6 +84,7 @@ void RtpPacket::CopyHeaderAndExtensionsFrom(const RtpPacket& other) {
   csrcs_ = other.csrcs_;
   transport_seq_ = other.transport_seq_;
   abs_send_time_ = other.abs_send_time_;
+  audio_level_ = other.audio_level_;
   mid_ = other.mid_;
   rid_ = other.rid_;
   rrid_ = other.rrid_;
@@ -100,6 +101,8 @@ bool RtpPacket::IsActiveKnownExtensionId(uint8_t id) const {
   if (transport_seq_.has_value() && id == ext_map_.transport_sequence_number_id) {
     return true;
   }
+  if (audio_level_ && id == ext_map_.audio_level_id)
+    return true;
   if (abs_send_time_.has_value() && id == ext_map_.absolute_send_time_id) {
     return true;
   }
@@ -122,15 +125,14 @@ bool RtpPacket::IsActiveKnownExtensionId(uint8_t id) const {
 }
 
 bool RtpPacket::UsesTwoByteExtensionHeader() const {
-  if ((transport_seq_.has_value() &&
-       ext_map_.transport_sequence_number_id > 14) ||
+  if ((transport_seq_.has_value() && ext_map_.transport_sequence_number_id > 14) ||
+      (audio_level_ && ext_map_.audio_level_id > 14) ||
       (abs_send_time_.has_value() && ext_map_.absolute_send_time_id > 14) ||
       (mid_.has_value() && !mid_->empty() && ext_map_.mid_id != 0 &&
        (ext_map_.mid_id > 14 || mid_->size() > 16)) ||
       (rid_.has_value() && !rid_->empty() && ext_map_.rid_id != 0 &&
        (ext_map_.rid_id > 14 || rid_->size() > 16)) ||
-      (rrid_.has_value() && !rrid_->empty() &&
-       ext_map_.repaired_rid_id != 0 &&
+      (rrid_.has_value() && !rrid_->empty() && ext_map_.repaired_rid_id != 0 &&
        (ext_map_.repaired_rid_id > 14 || rrid_->size() > 16)) ||
       (playout_delay_.has_value() && ext_map_.playout_delay_id > 14) ||
       (dep_ext_.has_value() && ext_map_.dependency_descriptor_id > 14)) {
@@ -152,6 +154,8 @@ size_t RtpPacket::ExtensionsContentBytes() const {
   const size_t hdr_bytes = two_byte ? 2 : 1;
   const size_t max_str_len = two_byte ? 255 : 16;
   size_t content = 0;
+  if (audio_level_ && ext_map_.audio_level_id)
+    content += hdr_bytes + 1;
   if (transport_seq_.has_value() &&
       ext_map_.transport_sequence_number_id != 0) {
     content += hdr_bytes + 2;
@@ -243,6 +247,10 @@ size_t RtpPacket::WriteExtensions(uint8_t* dst) const {
     p += 3;
   }
   const size_t max_str_len = two_byte ? 255 : 16;
+  if (audio_level_ && ext_map_.audio_level_id) {
+    write_elem_hdr(ext_map_.audio_level_id, 1);
+    *p++ = *audio_level_;
+  }
   auto write_str_ext = [&p, &write_elem_hdr, max_str_len](
                            uint8_t id,
                            const std::optional<std::string>& str) {
@@ -380,6 +388,9 @@ void RtpPacket::ParseSingleExtensionElement(
     if (len == 2) {
       transport_seq_ = ReadBigEndian16(p);
     }
+  } else if (id == ext_map.audio_level_id) {
+    if (len == 1)
+      audio_level_ = *p;
   } else if (id == ext_map.absolute_send_time_id) {
     if (len == 3) {
       abs_send_time_ = ReadBigEndian24(p);
@@ -500,10 +511,11 @@ bool RtpPacket::Parse(ArrayView<const uint8_t> buffer,
         const uint8_t id = (*p >> 4) & 0x0F;
         const size_t len = static_cast<size_t>(*p & 0x0F) + 1;
         ++p;
-        if (id == 15) {
+        // RFC 8285 第 4.1、4.2 节规定非零长度的零标识与标识 15 终止扩展解析。
+        if (id == 0 || id == 15) {
           break;
         }
-        if (p + len > end) {
+        if (len > static_cast<size_t>(end - p)) {
           return false;
         }
         parsed.ParseSingleExtensionElement(id, p, len, ext_map);
@@ -516,13 +528,13 @@ bool RtpPacket::Parse(ArrayView<const uint8_t> buffer,
           ++p;
           continue;
         }
-        if (p + 2 > end) {
+        if (end - p < 2) {
           return false;
         }
         const uint8_t id = p[0];
         const size_t len = p[1];
         p += 2;
-        if (p + len > end) {
+        if (len > static_cast<size_t>(end - p)) {
           return false;
         }
         parsed.ParseSingleExtensionElement(id, p, len, ext_map);

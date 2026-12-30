@@ -706,7 +706,7 @@ class PushClientObserver final : public rtc::IRtcEventObserver {
   }
 
   void OnConnectionState(rtc_connection_state_e state,
-                         int /*reason_code*/) override {
+                         int reason_code) override {
     if (state == RTC_CONN_STATE_CONNECTED) {
       connected_.store(true, std::memory_order_release);
       if (udp_sig_ != nullptr) {
@@ -720,6 +720,9 @@ class PushClientObserver final : public rtc::IRtcEventObserver {
     } else if (state == RTC_CONN_STATE_DISCONNECTED ||
                state == RTC_CONN_STATE_FAILED) {
       connected_.store(false, std::memory_order_release);
+      if (state == RTC_CONN_STATE_DISCONNECTED && reason_code == RTC_OK) {
+        peer_closed_.store(true, std::memory_order_release);
+      }
     }
   }
 
@@ -771,6 +774,10 @@ class PushClientObserver final : public rtc::IRtcEventObserver {
                             const std::string&,
                             const rtc_encoded_frame_t&) override {}
 
+  bool peer_closed() const {
+    return peer_closed_.load(std::memory_order_acquire);
+  }
+
   bool is_connected() const {
     return connected_.load(std::memory_order_acquire);
   }
@@ -801,6 +808,7 @@ class PushClientObserver final : public rtc::IRtcEventObserver {
   screen_demo::UdpDirectP2pSignaler* udp_sig_ = nullptr;
   std::atomic<int>* shared_profile_req_ = nullptr;
   std::atomic<bool> connected_{false};
+  std::atomic<bool> peer_closed_{false};
   std::atomic<bool> layer_active_{true};
   std::atomic<int> dc_open_id_{-1};
   std::atomic<uint32_t> target_bps_{0};
@@ -1130,6 +1138,10 @@ int main(int argc, char* argv[]) {
 
     next_tick += std::chrono::microseconds(1'000'000 / fps);
 
+    // 有限帧数推流时，主通道已正常关闭就无法继续完成剩余帧。
+    if (max_frames > 0 && obs_scream.peer_closed()) {
+      break;
+    }
     if (!obs_scream.is_connected() && !obs_googcc.is_connected()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(15));
       next_tick = std::chrono::steady_clock::now();

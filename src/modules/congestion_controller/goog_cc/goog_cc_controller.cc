@@ -237,10 +237,12 @@ void AckedBitrateEstimator::IncomingPacketFeedbackVector(
     if (!pkt.IsReceived()) {
       continue;
     }
-    if (alr_ended_time_.IsFinite() &&
-        pkt.sent_packet.send_time > alr_ended_time_) {
-      bitrate_estimate_var_ += 200.0f;
-      alr_ended_time_ = Timestamp::MinusInfinity();
+    if (rate_change_time_.IsFinite() &&
+        pkt.sent_packet.send_time > rate_change_time_) {
+      bitrate_estimate_var_ = 200.0f;
+      sum_bytes_ = 0;
+      prev_time_ = Timestamp::MinusInfinity();
+      rate_change_time_ = Timestamp::MinusInfinity();
     }
     const int window_ms = (bitrate_estimate_kbps_ < 0.0f) ? 500 : 150;
     UpdateWindow(pkt.receive_time, pkt.sent_packet.size, window_ms);
@@ -449,12 +451,8 @@ DataRate AimdRateControl::Update(BandwidthUsage bw_state,
 
     case RateControlState::kRcDecrease: {
       DataRate decreased = throughput * beta_;
-      if (decreased > current_bitrate_) {
-        if (link_capacity_estimate_kbps_.has_value()) {
-          decreased = *link_capacity_estimate_kbps_ * beta_;
-        }
-        decreased = std::min(decreased, current_bitrate_ * beta_);
-      }
+      // 同一排队事件的后续反馈可能仍在报告降速前的高吞吐，避免重复乘性退避。
+      decreased = std::min(decreased, current_bitrate_);
 
       const double sample_kbps = static_cast<double>(throughput.kbps());
       if (!link_capacity_estimate_kbps_.has_value()) {
@@ -545,39 +543,52 @@ SendSideBandwidthEstimation::SendSideBandwidthEstimation(DataRate min_bitrate,
                                                          DataRate start_bitrate)
     : min_bitrate_(std::max(DataRate::Zero(), min_bitrate)),
       max_bitrate_(std::max(min_bitrate_, max_bitrate)),
-      current_target_(std::clamp(start_bitrate, min_bitrate_, max_bitrate_)) {}
+      current_target_(std::clamp(start_bitrate, min_bitrate_, max_bitrate_)),
+      loss_based_limit_(current_target_) {}
+
+void SendSideBandwidthEstimation::UpdateLossEstimate(Timestamp at_time,
+                                                     double loss) {
+  loss_interval_start_ = at_time;
+  loss_ratio_ = loss;
+  // GCC 草案第 6 节的丢包估计独立于时延估计，每个统计区间只更新一次。
+  if (loss > 0.10) {
+    loss_based_limit_ =
+        std::max(min_bitrate_, loss_based_limit_ * (1.0 - 0.5 * loss));
+  } else if (loss < 0.02) {
+    loss_based_limit_ = std::min(max_bitrate_, loss_based_limit_ * 1.05);
+  }
+  UpdateEstimate(at_time);
+}
 
 void SendSideBandwidthEstimation::UpdateReceiverReport(Timestamp at_time,
                                                        uint8_t fraction_lost,
                                                        TimeDelta rtt) {
-  last_fraction_loss_ = fraction_lost;
-  if (rtt > TimeDelta::Zero()) {
-    last_rtt_ = rtt;
-  }
-  last_loss_feedback_ = at_time;
-  last_loss_packet_report_ = at_time;
-  UpdateEstimate(at_time);
+  // 回退到接收报告时从当前可用速率接续，避免撤销时延限制后突然提速。
+  loss_based_limit_ = std::min(loss_based_limit_, delay_based_limit_);
+  delay_based_limit_ = DataRate::Infinity();
+  lost_packets_since_last_loss_update_ = 0;
+  expected_packets_since_last_loss_update_ = 0;
+  UpdateRtt(rtt);
+  UpdateLossEstimate(at_time, static_cast<double>(fraction_lost) / 256.0);
 }
 
 void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
                                                     int64_t number_of_packets,
                                                     Timestamp at_time) {
-  last_loss_feedback_ = at_time;
   lost_packets_since_last_loss_update_ += packets_lost;
   expected_packets_since_last_loss_update_ += number_of_packets;
 
-  if (expected_packets_since_last_loss_update_ < 12) {
+  // 首个窗口从实际发包开始，避免把启动探测的一小批反馈当作完整区间。
+  if (expected_packets_since_last_loss_update_ < 20 ||
+      at_time - loss_interval_start_ < TimeDelta::Millis(400)) {
     return;
   }
-  const int64_t lost_q8 = std::clamp<int64_t>(
-      (lost_packets_since_last_loss_update_ * 256) /
-          expected_packets_since_last_loss_update_,
-      0, 255);
-  last_fraction_loss_ = static_cast<uint8_t>(lost_q8);
-  last_loss_packet_report_ = at_time;
+  // 逐包统计保留原始比例，避免先量化到八位后误判阈值两侧的样本。
+  const double loss = static_cast<double>(lost_packets_since_last_loss_update_) /
+                      expected_packets_since_last_loss_update_;
   lost_packets_since_last_loss_update_ = 0;
   expected_packets_since_last_loss_update_ = 0;
-  UpdateEstimate(at_time);
+  UpdateLossEstimate(at_time, loss);
 }
 
 void SendSideBandwidthEstimation::UpdateDelayBasedEstimate(Timestamp at_time,
@@ -596,100 +607,17 @@ void SendSideBandwidthEstimation::UpdateReceiverEstimate(Timestamp at_time,
 
 void SendSideBandwidthEstimation::ApplyProbeBitrate(Timestamp at_time,
                                                     DataRate bitrate) {
-  delay_based_limit_ =
-      bitrate > DataRate::Zero() ? bitrate : DataRate::Infinity();
-  const DataRate effective_max = std::max(
-      min_bitrate_,
-      receiver_limit_.IsFinite() ? std::min(max_bitrate_, receiver_limit_)
-                                 : max_bitrate_);
-  // 当主动探测簇在当前低丢包条件下实测到更高的可用带宽时，解除陈旧的丢包限速状态并对齐目标码率。
-  if (last_fraction_loss_ <= 12 && bitrate > current_target_) {
-    is_loss_limited_ = false;
-    current_target_ = std::clamp(bitrate, min_bitrate_, effective_max);
-    time_last_loss_ramp_ = at_time;
-    return;
+  // 低丢包时允许用实测容量提速，其他情况下探测只更新时延估计。
+  if (loss_ratio_ < 0.02 && bitrate > loss_based_limit_) {
+    loss_based_limit_ = std::min(max_bitrate_, bitrate);
   }
-  UpdateEstimate(at_time);
+  UpdateDelayBasedEstimate(at_time, bitrate);
 }
 
-void SendSideBandwidthEstimation::SetAcknowledgedRate(
-    std::optional<DataRate> acked_rate,
-    Timestamp /*at_time*/) {
-  acknowledged_rate_ = acked_rate;
-}
-
-void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
-  // 若超过 1.5 秒未收到新的高丢包统计，自动衰减陈旧丢包率，防止定时器基于旧丢包率锁死码率。
-  if (last_loss_packet_report_.IsFinite() &&
-      (at_time - last_loss_packet_report_) > TimeDelta::Millis(1500) &&
-      last_fraction_loss_ > 0) {
-    last_fraction_loss_ = 0;
-  }
-
-  const DataRate effective_max = std::max(
-      min_bitrate_,
-      receiver_limit_.IsFinite() ? std::min(max_bitrate_, receiver_limit_)
-                                 : max_bitrate_);
-
-  if (!is_loss_limited_ &&
-      (!last_loss_feedback_.IsFinite() || last_fraction_loss_ <= 26)) {
-    const DataRate uncapped = delay_based_limit_.IsFinite()
-                                  ? delay_based_limit_
-                                  : current_target_;
-    current_target_ = std::clamp(uncapped, min_bitrate_, effective_max);
-    time_last_loss_ramp_ = at_time;
-    return;
-  }
-
-  DataRate new_target = current_target_;
-  if (last_loss_feedback_.IsFinite()) {
-    const bool has_fresh_loss_report =
-        last_loss_packet_report_.IsFinite() &&
-        (time_last_decrease_.IsMinusInfinity() ||
-         last_loss_packet_report_ > time_last_decrease_);
-    if (last_fraction_loss_ > 26 && has_fresh_loss_report) {
-      const TimeDelta min_decrease_interval =
-          TimeDelta::Millis(300) + last_rtt_;
-      if (time_last_decrease_.IsMinusInfinity() ||
-          (at_time - time_last_decrease_) >= min_decrease_interval) {
-        const double loss = static_cast<double>(last_fraction_loss_) / 256.0;
-        DataRate base = current_target_;
-        if (acknowledged_rate_.has_value()) {
-          base = std::max(*acknowledged_rate_, current_target_ * 0.7);
-        }
-        // 高丢包退避分支严禁反向上调目标码率（防止过时的历史吞吐峰值在丢包率 > 10% 时把码率推高）。
-        new_target =
-            std::min(current_target_, base * std::max(0.5, 1.0 - 0.5 * loss));
-        is_loss_limited_ = true;
-        time_last_decrease_ = at_time;
-        time_last_loss_ramp_ = at_time;
-        RTC_LOG(kWarning) << "SendSideBWE high packet loss ("
-                          << static_cast<int>(loss * 100.0)
-                          << "%), reducing target to " << new_target.kbps()
-                          << " kbps";
-      }
-    } else if (last_fraction_loss_ <= 12) {
-      // 丢包缓解后，按时间步进执行乘性加性码率恢复。
-      const double dt_sec =
-          time_last_loss_ramp_.IsFinite()
-              ? std::clamp((at_time - time_last_loss_ramp_).seconds_double(),
-                           0.0, 1.0)
-              : 0.0;
-      if (dt_sec >= 0.025) {
-        time_last_loss_ramp_ = at_time;
-        const DataRate stepped =
-            current_target_ * std::pow(1.08, dt_sec) +
-            DataRate::BitsPerSec(static_cast<int64_t>(4000.0 * dt_sec));
-        new_target = std::min(delay_based_limit_, stepped);
-        if (delay_based_limit_.IsFinite() && new_target >= delay_based_limit_) {
-          is_loss_limited_ = false;
-        }
-      }
-    }
-  }
-
-  new_target = std::min(new_target, delay_based_limit_);
-  current_target_ = std::clamp(new_target, min_bitrate_, effective_max);
+void SendSideBandwidthEstimation::UpdateEstimate(Timestamp) {
+  const DataRate upper = std::min(max_bitrate_, receiver_limit_);
+  current_target_ = std::clamp(std::min(loss_based_limit_, delay_based_limit_),
+                               std::min(min_bitrate_, upper), upper);
 }
 
 // ======================= 5b. ProbeBitrateEstimator 探测码率估计 =======================
@@ -723,27 +651,14 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
   if (packet_feedback.sent_packet.send_time < cluster->first_send) {
     cluster->first_send = packet_feedback.sent_packet.send_time;
   }
-  if (!cluster->last_send.IsFinite() ||
-      packet_feedback.sent_packet.send_time >
-          cluster->last_send + TimeDelta::Micros(250)) {
+  // 发送间隔只扣除末包，接收间隔只扣除首包。同批次的其他包也消耗链路带宽。
+  if (packet_feedback.sent_packet.send_time >= cluster->last_send) {
     cluster->last_send = packet_feedback.sent_packet.send_time;
     cluster->size_last_send = packet_feedback.sent_packet.size;
-  } else if (packet_feedback.sent_packet.send_time >=
-             cluster->last_send - TimeDelta::Micros(250)) {
-    cluster->last_send =
-        std::max(cluster->last_send, packet_feedback.sent_packet.send_time);
-    cluster->size_last_send += packet_feedback.sent_packet.size;
   }
-  if (!cluster->first_receive.IsFinite() ||
-      packet_feedback.receive_time + TimeDelta::Micros(250) <
-          cluster->first_receive) {
+  if (packet_feedback.receive_time < cluster->first_receive) {
     cluster->first_receive = packet_feedback.receive_time;
     cluster->size_first_receive = packet_feedback.sent_packet.size;
-  } else if (packet_feedback.receive_time <=
-             cluster->first_receive + TimeDelta::Micros(250)) {
-    cluster->first_receive =
-        std::min(cluster->first_receive, packet_feedback.receive_time);
-    cluster->size_first_receive += packet_feedback.sent_packet.size;
   }
   if (packet_feedback.receive_time > cluster->last_receive) {
     cluster->last_receive = packet_feedback.receive_time;
@@ -755,15 +670,16 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
       std::max(3, packet_feedback.sent_packet.pacing_info.probe_cluster_min_probes);
   const DataSize min_bytes = DataSize::Bytes(std::max(
       400, packet_feedback.sent_packet.pacing_info.probe_cluster_min_bytes));
-  if (cluster->num_probes < min_probes || cluster->size_total < min_bytes) {
+  if (cluster->num_probes < min_probes ||
+      cluster->size_total.bytes() * 100 < min_bytes.bytes() * 85) {
     return std::nullopt;
   }
 
   const TimeDelta send_interval = cluster->last_send - cluster->first_send;
   const TimeDelta receive_interval =
       cluster->last_receive - cluster->first_receive;
-  if (send_interval <= TimeDelta::Zero() ||
-      receive_interval <= TimeDelta::Zero()) {
+  if (send_interval < TimeDelta::Millis(1) ||
+      receive_interval < TimeDelta::Millis(1)) {
     return std::nullopt;
   }
 
@@ -774,7 +690,10 @@ std::optional<DataRate> ProbeBitrateEstimator::HandleProbeAndEstimateBitrate(
     return std::nullopt;
   }
 
-  const DataRate send_rate = send_size / send_interval;
+  const auto target = packet_feedback.sent_packet.pacing_info.send_bitrate;
+  const DataRate send_rate = target > DataRate::Zero()
+                                 ? std::min(target, send_size / send_interval)
+                                 : send_size / send_interval;
   const DataRate receive_rate = receive_size / receive_interval;
   const double ratio =
       static_cast<double>(receive_rate.bps()) /
@@ -824,6 +743,7 @@ std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
   start_bitrate_ = start_bitrate;
   max_bitrate_ = max_bitrate;
   if (state_ == State::kInit && start_bitrate_ > DataRate::Zero()) {
+    estimated_bitrate_ = start_bitrate_;
     return InitiateProbing(
         at_time, {start_bitrate_ * 3.0, start_bitrate_ * 6.0}, true);
   }
@@ -834,8 +754,8 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
     DataRate bitrate,
     bool bwe_limited_due_to_packet_loss,
     Timestamp at_time) {
-  estimated_bitrate_ = bitrate;
-  if (bwe_limited_due_to_packet_loss) {
+  UpdateEstimate(bitrate);
+  if (bwe_limited_due_to_packet_loss || bitrate >= max_bitrate_) {
     state_ = State::kProbingComplete;
     return {};
   }
@@ -878,6 +798,15 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   return {};
 }
 
+void ProbeController::UpdateEstimate(DataRate rate) {
+  // 物理容量发生阶跃变化后，旧链路的饱和次数不再适用于新估计。
+  if (rate < last_saturated_probe_rate_ * 0.65) {
+    consecutive_saturated_probes_ = 0;
+    last_saturated_probe_rate_ = DataRate::Zero();
+  }
+  estimated_bitrate_ = rate;
+}
+
 void ProbeController::NotifyProbeResult(DataRate probe_rate, bool saturated) {
   if (probe_rate <= DataRate::Zero()) {
     return;
@@ -892,7 +821,7 @@ void ProbeController::NotifyProbeResult(DataRate probe_rate, bool saturated) {
   }
   if (saturated) {
     if (last_saturated_probe_rate_ > DataRate::Zero() &&
-        std::abs((probe_rate - last_saturated_probe_rate_).bps()) <=
+        std::abs(probe_rate.bps() - last_saturated_probe_rate_.bps()) <=
             last_saturated_probe_rate_.bps() * 18 / 100) {
       consecutive_saturated_probes_ =
           std::min(consecutive_saturated_probes_ + 1, 4);
@@ -972,7 +901,8 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
   std::vector<ProbeClusterConfig> pending;
   for (DataRate rate : bitrates_to_probe) {
     rate = std::min(rate, max_bitrate_);
-    if (rate <= DataRate::Zero()) {
+    if (rate <= DataRate::Zero() ||
+        (!pending.empty() && pending.back().target_data_rate == rate)) {
       continue;
     }
 
@@ -1084,6 +1014,12 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
       !history_.empty() &&
       history_.lower_bound(first_seq_unwrapped) != history_.end() &&
       history_.lower_bound(first_seq_unwrapped)->first <= last_seq_unwrapped;
+  const bool consecutive =
+      last_feedback_seq_ &&
+      static_cast<uint8_t>(feedback.feedback_seq - *last_feedback_seq_) == 1;
+  if (window_matches_history && last_seq_unwrapped > last_ack_seq_num_) {
+    last_feedback_seq_ = feedback.feedback_seq;
+  }
   if (window_matches_history && last_ack_seq_num_ >= 0 &&
       first_seq_unwrapped > last_ack_seq_num_ + 1) {
     auto gap_it = history_.upper_bound(last_ack_seq_num_);
@@ -1091,16 +1027,18 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
       auto& rec = gap_it->second;
       if (rec.sent.send_time.IsFinite() && !rec.has_been_acked &&
           !rec.reported_lost) {
-        rec.reported_lost = true;
+        // 反馈包本身丢失或乱序时只回收在途字节，不能凭缺失的报告推断媒体丢包。
+        rec.reported_lost = consecutive;
         if (rec.in_flight) {
           rec.in_flight = false;
           in_flight_bytes_ =
               std::max(DataSize::Zero(), in_flight_bytes_ - rec.sent.size);
         }
-        PacketResult lost_res;
-        lost_res.sent_packet = rec.sent;
-        lost_res.receive_time = Timestamp::PlusInfinity();
-        msg.packet_feedbacks.push_back(lost_res);
+        if (consecutive) {
+          PacketResult lost_res;
+          lost_res.sent_packet = rec.sent;
+          msg.packet_feedbacks.push_back(lost_res);
+        }
       }
       ++gap_it;
     }
@@ -1129,17 +1067,6 @@ TransportFeedbackAdapter::ProcessTransportFeedback(
       res.sent_packet = rec.sent;
       res.receive_time = st.receive_time + base_offset;
       msg.packet_feedbacks.push_back(res);
-    } else if (st.receive_time.IsMinusInfinity()) {
-      // 符号 3（已收包但无到达时间增量）：正常核销在途字节，不误判为丢包且不注入虚假到达时间戳。
-      if (rec.has_been_acked) {
-        continue;
-      }
-      rec.has_been_acked = true;
-      if (rec.in_flight) {
-        rec.in_flight = false;
-        in_flight_bytes_ =
-            std::max(DataSize::Zero(), in_flight_bytes_ - rec.sent.size);
-      }
     } else {
       if (rec.has_been_acked || rec.reported_lost) {
         continue;
@@ -1204,7 +1131,7 @@ GoogCcConfig SanitizeGoogCcConfig(const GoogCcConfig& cfg) {
   out.start_bitrate =
       std::clamp(cfg.start_bitrate, out.min_bitrate, out.max_bitrate);
   if (!std::isfinite(cfg.pacing_factor) || cfg.pacing_factor <= 0.0) {
-    out.pacing_factor = 1.1;
+    out.pacing_factor = GoogCcConfig{}.pacing_factor;
   } else {
     out.pacing_factor = std::clamp(cfg.pacing_factor, 0.5, 4.0);
   }
@@ -1239,6 +1166,7 @@ NetworkControlUpdate GoogCcNetworkController::OnNetworkAvailability(
 
 NetworkControlUpdate GoogCcNetworkController::OnSentPacket(
     const SentPacket& sent_packet) {
+  bandwidth_estimation_.OnPacketSent(sent_packet.send_time);
   alr_detector_.OnBytesSent(static_cast<size_t>(sent_packet.size.bytes()),
                             sent_packet.send_time);
   const auto alr_start = alr_detector_.GetApplicationLimitedRegionStartTime();
@@ -1260,7 +1188,7 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
   const bool currently_in_alr =
       alr_detector_.GetApplicationLimitedRegionStartTime().has_value();
   if (previously_in_alr_ && !currently_in_alr) {
-    acked_bitrate_estimator_.set_alr_ended_time(report.feedback_time);
+    acked_bitrate_estimator_.ExpectRateChange(report.feedback_time);
     probe_controller_.set_alr_ended_time(report.feedback_time);
     auto probes = probe_controller_.RequestProbe(report.feedback_time);
     update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
@@ -1282,7 +1210,6 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
 
   acked_bitrate_estimator_.IncomingPacketFeedbackVector(received);
   const auto acked_bitrate = acked_bitrate_estimator_.bitrate();
-  bandwidth_estimation_.SetAcknowledgedRate(acked_bitrate, report.feedback_time);
 
   Timestamp latest_packet_send_time = Timestamp::MinusInfinity();
   bool has_probe_feedback = false;
@@ -1313,8 +1240,12 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
     delay_based_bwe_.set_rtt(fb_rtt);
   }
 
-  const std::optional<DataRate> probe_bitrate =
-      probe_bitrate_estimator_.FetchAndResetLastEstimatedBitrate();
+  auto probe_bitrate = probe_bitrate_estimator_.FetchAndResetLastEstimatedBitrate();
+  // 探测用于验证增量带宽。定时器晚唤醒或反向反馈丢失会压低短簇的实测速率，
+  // 低于当前发送目标时仍由持续时延、吞吐和丢包反馈决定退避。
+  if (probe_bitrate && *probe_bitrate < bandwidth_estimation_.target_rate()) {
+    probe_bitrate.reset();
+  }
   BandwidthUsage state = trendline_estimator_.State();
 
   // 拥塞窗口回推：若在途数据量顶满拥塞窗口，且实际吞吐量明显低于当前估计值，
@@ -1328,10 +1259,11 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
       DataSize::Bytes(4800),
       bandwidth_estimation_.target_rate() *
           (bandwidth_estimation_.rtt() + TimeDelta::Millis(150)));
+  // 丢包或接收端限速时，吞吐量只需与实际发送目标比较。
   if (!in_probe_grace_window && state == BandwidthUsage::kBwNormal &&
       acked_bitrate.has_value() &&
       report.prior_in_flight.bytes() * 10 >= current_cwnd.bytes() * 8 &&
-      *acked_bitrate < delay_based_bwe_.LatestEstimate() * 0.82) {
+      *acked_bitrate < bandwidth_estimation_.target_rate() * 0.82) {
     state = BandwidthUsage::kBwOverusing;
   }
 
@@ -1339,6 +1271,8 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
     const bool probe_sat = probe_bitrate_estimator_.last_probe_saturated();
     if (state != BandwidthUsage::kBwOverusing) {
       probe_controller_.NotifyProbeResult(*probe_bitrate, probe_sat);
+      // 探测提速后让包含新发送速率的首个完整窗口覆盖旧吞吐，避免错误退回旧瓶颈。
+      acked_bitrate_estimator_.ExpectRateChange(report.feedback_time);
       last_probe_result_time_ = report.feedback_time;
       delay_based_bwe_.SetEstimate(*probe_bitrate, report.feedback_time);
       if (probe_sat) {
@@ -1391,13 +1325,8 @@ NetworkControlUpdate GoogCcNetworkController::OnTransportPacketsFeedback(
     bandwidth_estimation_.UpdateDelayBasedEstimate(report.feedback_time,
                                                    new_delay_rate);
 
-    const bool loss_limited =
-        bandwidth_estimation_.target_rate() < new_delay_rate;
-    auto probes = probe_controller_.SetEstimatedBitrate(
-        bandwidth_estimation_.target_rate(), loss_limited,
-        report.feedback_time);
-    update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
-                                        probes.begin(), probes.end());
+    // 只有探测簇的反馈才能触发下一簇，普通反馈仅更新当前目标。
+    probe_controller_.UpdateEstimate(bandwidth_estimation_.target_rate());
   }
 
   if (prev_detector_state_ == BandwidthUsage::kBwOverusing &&
@@ -1440,10 +1369,13 @@ NetworkControlUpdate GoogCcNetworkController::OnRoundTripTimeUpdate(
 NetworkControlUpdate GoogCcNetworkController::OnProcessInterval(
     Timestamp at_time) {
   NetworkControlUpdate update;
-  bandwidth_estimation_.UpdateEstimate(at_time);
-  auto probes = probe_controller_.Process(at_time);
-  update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
-                                      probes.begin(), probes.end());
+  if (!network_available_) {
+    return update;
+  }
+  if (prev_detector_state_ != BandwidthUsage::kBwOverusing &&
+      bandwidth_estimation_.loss_ratio() <= 0.10) {
+    update.probe_cluster_configs = probe_controller_.Process(at_time);
+  }
   MaybeTriggerOnNetworkChanged(&update, at_time);
   return update;
 }
@@ -1464,14 +1396,14 @@ void GoogCcNetworkController::MaybeTriggerOnNetworkChanged(
     NetworkControlUpdate* update,
     Timestamp at_time) {
   const DataRate target = bandwidth_estimation_.target_rate();
-  const uint8_t loss = bandwidth_estimation_.fraction_loss();
+  const double loss = bandwidth_estimation_.loss_ratio();
   const TimeDelta rtt = bandwidth_estimation_.rtt();
 
   if (target != last_reported_target_rate_ ||
-      loss != last_reported_fraction_loss_ ||
+      loss != last_reported_loss_ratio_ ||
       std::abs((rtt - last_reported_rtt_).ms()) >= 5) {
     last_reported_target_rate_ = target;
-    last_reported_fraction_loss_ = loss;
+    last_reported_loss_ratio_ = loss;
     last_reported_rtt_ = rtt;
 
     alr_detector_.SetEstimatedBitrate(target);
@@ -1482,7 +1414,7 @@ void GoogCcNetworkController::MaybeTriggerOnNetworkChanged(
     msg.stable_target_rate =
         std::min(target, delay_based_bwe_.LatestEstimate());
     msg.rtt = rtt;
-    msg.loss_rate_ratio = bandwidth_estimation_.loss_ratio();
+    msg.loss_rate_ratio = loss;
     msg.network_estimate.update_time = at_time;
     msg.network_estimate.link_capacity = target;
 
@@ -1516,6 +1448,8 @@ NetworkControlUpdate GoogCcNetworkController::ImportMigrationState(
     const P2pCcMigrationState& state,
     Timestamp at_time) {
   network_available_ = state.network_available;
+  bandwidth_estimation_ = SendSideBandwidthEstimation(
+      config_.min_bitrate, config_.max_bitrate, state.target_rate);
   bandwidth_estimation_.UpdateReceiverEstimate(
       at_time, state.receiver_limit.IsFinite() ? state.receiver_limit
                                                : DataRate::Zero());

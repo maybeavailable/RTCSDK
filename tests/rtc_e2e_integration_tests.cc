@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,12 +19,16 @@
 #include <vector>
 
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/udp.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <gtest/gtest.h>
+#include <openssl/pem.h>
 
 #include "call/webrtc_p2p_backend.h"
+#include "moq/asio_quic_transport.h"
 #include "moq/http3_webtransport.h"
+#include "moq/quic_congestion_control.h"
 #include "moq/moq_transport.h"
 #include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
@@ -223,6 +228,9 @@ class TestPeerObserver final : public IRtcEventObserver {
                             const rtc_encoded_frame_t& frame) override {
     std::lock_guard<std::mutex> lk(mu_);
     ++decoded_frames_;
+    if (frame.layer == RTC_STREAM_LAYER_LOW) {
+      ++low_frames_;
+    }
     last_received_size_ = frame.size;
     cv_.notify_all();
   }
@@ -266,6 +274,20 @@ class TestPeerObserver final : public IRtcEventObserver {
         [this]() { return conn_state_ == RTC_CONN_STATE_CONNECTED; });
   }
 
+  bool WaitDisconnected() {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::seconds(3), [this]() {
+      return conn_state_ == RTC_CONN_STATE_DISCONNECTED;
+    });
+  }
+
+  bool WaitFailed() {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::seconds(3), [this]() {
+      return conn_state_ == RTC_CONN_STATE_FAILED;
+    });
+  }
+
   bool WaitForSpecificRemoteTrack(const std::string& target_track,
                                   int timeout_ms = 5000) {
     std::unique_lock<std::mutex> lk(mu_);
@@ -293,6 +315,11 @@ class TestPeerObserver final : public IRtcEventObserver {
     return decoded_frames_;
   }
 
+  int low_frames() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return low_frames_;
+  }
+
   int bitrate_callbacks() const {
     std::lock_guard<std::mutex> lk(mu_);
     return bitrate_callbacks_;
@@ -305,6 +332,7 @@ class TestPeerObserver final : public IRtcEventObserver {
     local_candidates_.clear();
     dc_messages_.clear();
     decoded_frames_ = 0;
+    low_frames_ = 0;
   }
 
  private:
@@ -315,6 +343,7 @@ class TestPeerObserver final : public IRtcEventObserver {
   std::vector<std::string> local_candidates_;
   std::vector<std::string> dc_messages_;
   int decoded_frames_ = 0;
+  int low_frames_ = 0;
   size_t last_received_size_ = 0;
   int bitrate_callbacks_ = 0;
   uint32_t last_target_bps_[2]{0, 0};
@@ -420,6 +449,7 @@ TEST(RtcE2ETest, WebRtcPureP2pDirectBrowserSdpBidirectionalStreaming) {
   EXPECT_GT(ring_logs.Size(), 5u);
 
   browser_peer->LeaveRoom();
+  EXPECT_TRUE(device_obs.WaitDisconnected());
   device_peer->LeaveRoom();
   RtcVideoEngine::RemoveLogSink(&ring_logs);
 }
@@ -524,6 +554,157 @@ TEST(RtcE2ETest, WebRtcPureP2pViaWsSignalingUnderWeakNetworkLoss) {
   rx_queues.ShutdownAll();
   pub_engine->LeaveRoom();
   ws_sig.Stop();
+}
+
+TEST(RtcE2ETest, MoqZeroTimeoutKeepsLongGopAndActiveHighLayer) {
+  EmbeddedMoqRelayServer relay("127.0.0.1");
+  ASSERT_TRUE(relay.Start(0));
+  EngineConfig cfg;
+  cfg.transport_mode = RTC_TRANSPORT_MODE_MOQ;
+  cfg.signaling_or_moq_url = "moq://127.0.0.1:" + std::to_string(relay.udp_port());
+  cfg.enable_simulcast = true;
+  cfg.zero_playout_delay = true;
+  cfg.min_bitrate_bps = 1'500'000;
+  cfg.moq_delivery_timeout_ms = 0;
+  TestPeerObserver pub_obs;
+  TestPeerObserver sub_obs;
+  auto pub = RtcVideoEngine::Create(cfg, &pub_obs);
+  auto sub = RtcVideoEngine::Create(cfg, &sub_obs);
+  ASSERT_EQ(sub->JoinRoom("long_gop", "sub"), RTC_OK);
+  ASSERT_TRUE(sub_obs.WaitConnected());
+  ASSERT_EQ(pub->JoinRoom("long_gop", "pub"), RTC_OK);
+  ASSERT_TRUE(pub_obs.WaitConnected());
+  ASSERT_TRUE(sub_obs.WaitForSpecificRemoteTrack("pub"));
+  ASSERT_EQ(sub->SubscribeTrack("pub", RTC_STREAM_LAYER_HIGH), RTC_OK);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  const auto key = BuildSyntheticH264Frame(true, 800);
+  const auto delta = BuildSyntheticH264Frame(false, 300);
+  for (int i = 0; i < 21; ++i) {
+    rtc_encoded_frame_t f{};
+    f.capture_ts_us = 1'000'000 + i * 33'333;
+    // 高清层持续传输同一组时，低清层新关键帧不应触发自动降层。
+    if (i == 16) {
+      f.layer = RTC_STREAM_LAYER_LOW;
+      f.is_keyframe = true;
+      f.data = key.data();
+      f.size = key.size();
+      ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+    }
+    f.layer = RTC_STREAM_LAYER_HIGH;
+    f.is_keyframe = i == 0;
+    f.data = i == 0 ? key.data() : delta.data();
+    f.size = i == 0 ? key.size() : delta.size();
+    ASSERT_EQ(pub->PushVideoFrame(f), RTC_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+  EXPECT_TRUE(sub_obs.WaitForDecodedFrames(21, 2000));
+  EXPECT_EQ(sub_obs.low_frames(), 0);
+  pub->LeaveRoom();
+  sub->LeaveRoom();
+  relay.Stop();
+}
+
+TEST(RtcE2ETest, QuicValidatesPortAndIpChangesAndRechecksMtu) {
+  using Udp = boost::asio::ip::udp;
+  struct Observer final : IQuicServerVisitor, IMoqQuicEngineObserver {
+    std::shared_ptr<QuicServerSessionHandle> session;
+    std::atomic<size_t> received{0}, datagrams{0};
+    void OnServerSessionConnected(std::shared_ptr<QuicServerSessionHandle> handle) override {
+      std::atomic_store(&session, std::move(handle));
+    }
+    void OnServerSessionDisconnected(uint64_t, int) override {}
+    void OnServerStreamOpened(uint64_t, uint64_t, bool) override {}
+    void OnServerStreamData(uint64_t, uint64_t, ArrayView<const uint8_t>, bool) override {}
+    void OnServerStreamReset(uint64_t, uint64_t, uint64_t) override {}
+    void OnQuicConnected() override {}
+    void OnQuicDisconnected(int) override {}
+    void OnStreamOpened(uint64_t, bool) override {}
+    void OnStreamReset(uint64_t, uint64_t) override {}
+    void OnStreamData(uint64_t, ArrayView<const uint8_t> data, bool) override {
+      received += data.size();
+    }
+    void OnDatagramReceived(ArrayView<const uint8_t>) override { ++datagrams; }
+  } observer;
+  TaskQueueBoost queue("quic-migration", TaskQueuePriority::kNormal);
+  auto* clock = Clock::GetRealTimeClock();
+  AsioQuicServer server(clock, &queue, &observer, "127.0.0.1");
+  struct Factory final : IQuicCongestionControllerFactory {
+    std::atomic<int> created{0};
+    std::unique_ptr<IQuicCongestionController> Create(size_t size) override {
+      ++created;
+      return CreateBuiltinQuicCongestionController(RTC_QUIC_CC_NEWRENO, size);
+    }
+  };
+  auto factory = std::make_shared<Factory>();
+  server.SetCongestionControllerFactory(factory);
+  ASSERT_TRUE(server.Start());
+  AsioQuicClientEngine client(clock, &queue);
+  client.SetObserver(&observer);
+
+  // 客户端始终连接同一个转发端口。服务端先看到端口变化，再看到地址变化。
+  boost::asio::io_context context;
+  Udp::endpoint loop(boost::asio::ip::make_address("127.0.0.1"), 0);
+  Udp::endpoint target(loop.address(), server.local_port()), peer;
+  Udp::socket front(context, loop), original(context, loop), port(context, loop);
+  Udp::socket ip(context, Udp::endpoint(boost::asio::ip::make_address("127.0.0.2"), 0));
+  Udp::socket* active = &original;
+  bool small = false, padded = false, previous = false;
+  auto pump = [&](auto ready) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < deadline) {
+      for (auto* socket : {&front, &original, &port, &ip}) {
+        while (socket->available()) {
+          std::array<uint8_t, 2048> buf;
+          Udp::endpoint from;
+          size_t n = socket->receive_from(boost::asio::buffer(buf), from);
+          if (socket == &front) {
+            peer = from;
+            active->send_to(boost::asio::buffer(buf, n), target);
+          } else if (socket == active) {
+            small |= n < 100;
+            padded |= n >= 1200;
+            front.send_to(boost::asio::buffer(buf, n), peer);
+          } else {
+            // 原路径只记录配对挑战，模拟该路径已不再可达。
+            previous |= n >= 1200;
+          }
+        }
+      }
+      if (ready())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+  ASSERT_EQ(client.Connect("127.0.0.1", front.local_endpoint().port(), "moqt-17"), RTC_OK);
+  ASSERT_TRUE(pump([&] { return std::atomic_load(&observer.session) != nullptr; }));
+  auto session = std::atomic_load(&observer.session);
+  auto stream = session->OpenUnidirectionalStream(0, 0);
+  ASSERT_EQ(session->WriteStream(stream, std::vector<uint8_t>(96000), true), 96000);
+  ASSERT_TRUE(pump([&] {
+    return observer.received == 96000 && session->GetCongestionSnapshot().bytes_in_flight.IsZero();
+  }));
+  auto warm = session->GetCongestionSnapshot().cwnd;
+  ASSERT_GT(warm.bytes(), 24000);
+  for (auto* next : {&port, &ip}) {
+    active = next;
+    small = padded = previous = false;
+    // 短数据报的三倍防放大预算小于 1200 字节，先验证地址再验证 MTU。
+    ASSERT_EQ(client.SendDatagram(std::vector<uint8_t>(32)), RTC_OK);
+    ASSERT_TRUE(pump([&] { return small && padded && previous; }))
+        << "短探测 " << small << " MTU 探测 " << padded << " 原路径 " << previous;
+    auto count = observer.datagrams.load();
+    ASSERT_EQ(session->SendDatagram(std::vector<uint8_t>(257)), RTC_OK);
+    ASSERT_TRUE(pump([&] { return observer.datagrams > count; }));
+    // 丢弃原路径的挑战可能让旧控制器降窗，用创建次数判断是否发生了重置。
+    EXPECT_EQ(factory->created, next == &port ? 1 : 2);
+    if (next == &ip) {
+      EXPECT_LT(session->GetCongestionSnapshot().cwnd.bytes(), warm.bytes());
+    }
+  }
+  client.Close(0);
+  server.Stop();
 }
 
 // 3. 基于 Boost.Asio QUIC v1 承载的 IETF MoQ 一对多（1 对 2 Simulcast）中继拉流与弱网传输
@@ -808,8 +989,9 @@ TEST(RtcE2ETest, WebRtcP2pVideoAndDataChannelLossyBidirectionalE2E) {
   std::string offer_sdp;
   std::string answer_sdp;
   ASSERT_EQ(eng_a->CreateLocalOffer(&offer_sdp), RTC_OK);
-  EXPECT_NE(offer_sdp.find("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"),
+  EXPECT_NE(offer_sdp.find("m=application 0 UDP/DTLS/SCTP webrtc-datachannel"),
             std::string::npos);
+  EXPECT_NE(offer_sdp.find("a=bundle-only\r\n"), std::string::npos);
   ASSERT_EQ(eng_b->SetRemoteDescription("offer", offer_sdp, &answer_sdp),
             RTC_OK);
   EXPECT_NE(answer_sdp.find("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"),
@@ -1353,6 +1535,11 @@ TEST(RtcE2ETest, Http3RequestsAndRawWebTransportStreamsAndDatagrams) {
   post_req.path = "/api/echo";
   const std::string req_payload = "hello_http3";
   post_req.body.assign(req_payload.begin(), req_payload.end());
+  post_req.headers = {{"content-length", "0"}};
+  EXPECT_EQ(wt_cli->SendHttp3Request(post_req, {}), RTC_ERR_INVALID_ARG);
+  post_req.headers = {{":method", "GET"}};
+  EXPECT_EQ(wt_cli->SendHttp3Request(post_req, {}), RTC_ERR_INVALID_ARG);
+  post_req.headers = {{"Content-Length", std::to_string(req_payload.size())}};
   ASSERT_EQ(wt_cli->SendHttp3Request(post_req,
                                      [&](const Http3Response& r) {
                                        std::lock_guard<std::mutex> lk(h3_mu);
@@ -1400,6 +1587,22 @@ TEST(RtcE2ETest, Http3RequestsAndRawWebTransportStreamsAndDatagrams) {
              cli_obs.dgram_reply == "dgram_ack:wt_fast_datagram";
     }));
   }
+
+  // 1200 字节包减去短包头、认证标签、数据报类型和一字节流 ID 前缀。
+  ASSERT_EQ(wt_cli->max_datagram_size(), 1169u);
+  std::vector<uint8_t> exact(wt_cli->max_datagram_size(), 'D');
+  ASSERT_EQ(wt_cli->SendDatagram(exact), RTC_OK);
+  {
+    std::unique_lock<std::mutex> lk(srv_visitor.mu);
+    ASSERT_TRUE(srv_visitor.cv.wait_for(lk, std::chrono::seconds(3), [&]() {
+      return srv_visitor.rx_dgram == std::string(exact.size(), 'D');
+    }));
+    ASSERT_TRUE(srv_visitor.active_wt);
+    EXPECT_EQ(srv_visitor.active_wt->max_datagram_size(), exact.size());
+    exact.push_back('X');
+    EXPECT_EQ(srv_visitor.active_wt->SendDatagram(exact), RTC_ERR_INVALID_ARG);
+  }
+  EXPECT_EQ(wt_cli->SendDatagram(exact), RTC_ERR_INVALID_ARG);
 
   wt_cli->Close(0);
   h3_server.Stop();
@@ -1638,6 +1841,165 @@ bool ReceiveUdpWithTimeout(boost::asio::ip::udp::socket* sock,
   return false;
 }
 
+TEST(RtcE2ETest, IceGatheringWaitsAtLeast500MsBeforeRetryingTheSameTransaction) {
+  using Udp = boost::asio::ip::udp;
+  boost::asio::io_context io;
+  for (const std::string scheme : {"stun:", "turn:"}) {
+    Udp::socket server(io, {boost::asio::ip::address_v4::loopback(), 0});
+    SimulatedClock clock;
+    TaskQueueBoost queue("ice-rto");
+    IceTransportChannel ice(&clock, &queue, nullptr);
+    TurnServerSpec spec;
+    const auto uri = scheme + "127.0.0.1:" + std::to_string(server.local_endpoint().port());
+    ASSERT_TRUE(IceTransportChannel::ParseIceServerUri(uri, "test", "test", &spec));
+    ice.ConfigureServers({spec});
+    ASSERT_TRUE(ice.StartGatheringAndBind());
+    std::vector<uint8_t> first, retry;
+    ASSERT_TRUE(ReceiveUdpWithTimeout(&server, &first, 1000));
+    clock.AdvanceTime(TimeDelta::Millis(499));
+    EXPECT_FALSE(ReceiveUdpWithTimeout(&server, &retry, 120));
+    clock.AdvanceTime(TimeDelta::Millis(1));
+    ASSERT_TRUE(ReceiveUdpWithTimeout(&server, &retry, 1000));
+    ASSERT_GE(first.size(), 20u);
+    ASSERT_GE(retry.size(), 20u);
+    EXPECT_TRUE(std::equal(first.begin() + 8, first.begin() + 20, retry.begin() + 8));
+  }
+}
+
+class IceConsentTest : public ::testing::Test {
+ protected:
+  using Udp = boost::asio::ip::udp;
+
+  void Start(bool peer_lite) {
+    channel_.SetLocalIceParameters(local_);
+    channel_.SetRemoteIceParameters({remote_.ufrag, remote_.pwd, peer_lite});
+    ASSERT_TRUE(channel_.StartGatheringAndBind());
+    for (const auto& host : channel_.LocalCandidatesSnapshot()) {
+      EXPECT_FALSE(host.address.address().is_loopback());
+    }
+    destination_ = {boost::asio::ip::address_v4::loopback(),
+                    channel_.bound_local_port()};
+    IceCandidate candidate;
+    candidate.address = peer_.local_endpoint();
+    candidate.priority = IceCandidate::ComputePriority(IceCandidateType::kHost);
+    channel_.AddRemoteCandidate(candidate);
+  }
+
+  std::optional<StunMessage> Receive(const std::string& password) {
+    std::vector<uint8_t> bytes;
+    if (!ReceiveUdpWithTimeout(&peer_, &bytes, 1500)) {
+      return std::nullopt;
+    }
+    return StunMessage::Parse(bytes, password);
+  }
+
+  void Respond(const StunMessage& req, bool fingerprint = true) {
+    StunMessage resp(StunMessageType::kBindingResponse);
+    resp.set_transaction_id(req.transaction_id());
+    resp.set_xor_mapped_address(destination_);
+    peer_.send_to(boost::asio::buffer(resp.Serialize(remote_.pwd, fingerprint)),
+                  destination_);
+  }
+
+  void Nominate() {
+    StunMessage req(StunMessageType::kBindingRequest);
+    req.set_username(local_.ufrag + ":" + remote_.ufrag);
+    req.set_priority(IceCandidate::ComputePriority(IceCandidateType::kPrflx));
+    req.set_use_candidate(true);
+    req.set_ice_controlling(42);
+    peer_.send_to(boost::asio::buffer(req.Serialize(local_.pwd, true)),
+                  destination_);
+    auto response = Receive(local_.pwd);
+    ASSERT_TRUE(response);
+    EXPECT_EQ(response->transaction_id(), req.transaction_id());
+    EXPECT_EQ(response->type(), StunMessageType::kBindingResponse);
+  }
+
+  int Send() {
+    return queue_.Invoke([this]() {
+      const uint8_t data[] = {0x80, 0x00};
+      return channel_.SendPacket(data);
+    });
+  }
+
+  bool WaitForState(IceTransportState state) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (channel_.state() != state && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return channel_.state() == state;
+  }
+
+  SimulatedClock clock_;
+  TaskQueueBoost queue_{"ice-test"};
+  IceTransportChannel channel_{&clock_, &queue_, nullptr, false};
+  const IceParameters local_{"locl", "local-password-12345678"};
+  const IceParameters remote_{"peer", "remote-password-12345678"};
+  boost::asio::io_context context_;
+  Udp::socket peer_{context_, {boost::asio::ip::address_v4::loopback(), 0}};
+  Udp::endpoint destination_;
+};
+
+TEST_F(IceConsentTest, NominationNeedsAuthenticatedReturnPathAndExpires) {
+  Start(false);
+  auto check = Receive(remote_.pwd);
+  ASSERT_TRUE(check);
+  EXPECT_TRUE(check->ice_controlled());
+  EXPECT_FALSE(check->use_candidate());
+  Respond(*check, false);
+  Nominate();
+  EXPECT_LT(Send(), 0);
+  Respond(*check);
+  ASSERT_TRUE(WaitForState(IceTransportState::kConnected));
+  clock_.AdvanceTime(TimeDelta::Seconds(6));
+  auto consent = Receive(remote_.pwd);
+  ASSERT_TRUE(consent);
+  EXPECT_NE(consent->transaction_id(), check->transaction_id());
+  EXPECT_FALSE(consent->use_candidate());
+  // 对端发来的请求不能延长本端的发送许可。
+  Nominate();
+  ASSERT_EQ(Send(), 2);
+  clock_.AdvanceTime(TimeDelta::Seconds(24));
+  EXPECT_LT(Send(), 0);
+  Respond(*consent);
+  EXPECT_TRUE(WaitForState(IceTransportState::kDisconnected));
+  EXPECT_LT(Send(), 0);
+}
+
+TEST_F(IceConsentTest, LitePeerRegularNominationAndRevocation) {
+  Start(true);
+  auto check = Receive(remote_.pwd);
+  ASSERT_TRUE(check);
+  EXPECT_TRUE(check->ice_controlling());
+  EXPECT_FALSE(check->use_candidate());
+  clock_.AdvanceTime(TimeDelta::Millis(500));
+  auto retransmission = Receive(remote_.pwd);
+  ASSERT_TRUE(retransmission);
+  EXPECT_EQ(retransmission->transaction_id(), check->transaction_id());
+  Respond(*check);
+  auto nominate = Receive(remote_.pwd);
+  ASSERT_TRUE(nominate);
+  EXPECT_TRUE(nominate->use_candidate());
+  EXPECT_NE(nominate->transaction_id(), check->transaction_id());
+  EXPECT_LT(Send(), 0);
+  Respond(*nominate);
+  ASSERT_TRUE(WaitForState(IceTransportState::kConnected));
+  clock_.AdvanceTime(TimeDelta::Seconds(6));
+  auto first = Receive(remote_.pwd);
+  ASSERT_TRUE(first);
+  clock_.AdvanceTime(TimeDelta::Seconds(6));
+  auto second = Receive(remote_.pwd);
+  ASSERT_TRUE(second);
+  EXPECT_NE(first->transaction_id(), second->transaction_id());
+  StunMessage forbidden(StunMessageType::kBindingErrorResponse);
+  forbidden.set_transaction_id(first->transaction_id());
+  forbidden.set_error_code(403, "Forbidden");
+  peer_.send_to(boost::asio::buffer(forbidden.Serialize(remote_.pwd, true)),
+                destination_);
+  EXPECT_TRUE(WaitForState(IceTransportState::kDisconnected));
+  EXPECT_LT(Send(), 0);
+}
+
 // 11. 验证类 coturn STUN/TURN 服务的长期凭证鉴权、TURN REST API、对端权限隔离、ChannelData 与发卡弯直通
 TEST(RtcE2ETest, StunTurnRelayServerAuthRestApiChannelDataAndHairpinning) {
   StunTurnServerConfig cfg;
@@ -1679,6 +2041,17 @@ TEST(RtcE2ETest, StunTurnRelayServerAuthRestApiChannelDataAndHairpinning) {
   EXPECT_EQ(bind_resp->xor_mapped_address()->port(),
             sock_a.local_endpoint().port());
 
+  // 不支持的必选属性必须回送 420 并列出属性号。
+  auto unknown = bind_req.Serialize("", false);
+  unknown[3] = 4;
+  unknown.insert(unknown.end(), {0x71, 0x23, 0, 0});
+  sock_a.send_to(boost::asio::buffer(unknown), srv_ep);
+  ASSERT_TRUE(ReceiveUdpWithTimeout(&sock_a, &rx_pkt));
+  auto unknown_resp = StunMessage::Parse(rx_pkt, "");
+  ASSERT_TRUE(unknown_resp);
+  EXPECT_EQ(unknown_resp->error_code(), 420);
+  EXPECT_EQ(unknown_resp->unknown_attributes(), std::vector<uint16_t>{0x7123});
+
   // 2) 未鉴权 Allocate 请求必须返回 401 Unauthorized 质询并携带 REALM 与 NONCE。
   StunMessage unauth_alloc(StunMessageType::kAllocateRequest);
   unauth_alloc.set_requested_transport(17);
@@ -1717,11 +2090,13 @@ TEST(RtcE2ETest, StunTurnRelayServerAuthRestApiChannelDataAndHairpinning) {
   alloc_a.set_username("alice");
   alloc_a.set_realm("rtc.prod");
   alloc_a.set_nonce(nonce_a);
+  alloc_a.set_lifetime(1);
   sock_a.send_to(boost::asio::buffer(alloc_a.Serialize(key_a, true)), srv_ep);
   ASSERT_TRUE(ReceiveUdpWithTimeout(&sock_a, &rx_pkt));
   auto alloc_a_resp = StunMessage::Parse(rx_pkt, key_a);
   ASSERT_TRUE(alloc_a_resp.has_value());
   EXPECT_EQ(alloc_a_resp->type(), StunMessageType::kAllocateResponse);
+  EXPECT_EQ(alloc_a_resp->lifetime(), cfg.default_lifetime_sec);
   ASSERT_TRUE(alloc_a_resp->xor_relayed_address().has_value());
   const auto relay_ep_a = *alloc_a_resp->xor_relayed_address();
   EXPECT_EQ(relay_ep_a.address().to_string(), "198.51.100.200");
@@ -1779,6 +2154,7 @@ TEST(RtcE2ETest, StunTurnRelayServerAuthRestApiChannelDataAndHairpinning) {
   perm_a.set_username("alice");
   perm_a.set_realm("rtc.prod");
   perm_a.set_nonce(nonce_a);
+  perm_a.add_xor_peer_address({relay_ep_b.address(), 0});
   perm_a.add_xor_peer_address(relay_ep_b);
   sock_a.send_to(boost::asio::buffer(perm_a.Serialize(key_a, true)), srv_ep);
   ASSERT_TRUE(ReceiveUdpWithTimeout(&sock_a, &rx_pkt));
@@ -2423,6 +2799,18 @@ TEST(RtcE2ETest, MoqTlsCertPinningAuthTokenAndRejoinDataChannel) {
     const std::string srv_pin = relay.certificate_sha256_hex();
     ASSERT_EQ(srv_pin.size(), 64u);
 
+    // 将本次中继的公开证书作为显式信任锚，不修改系统信任库。
+    const auto der = relay.certificate_der();
+    const unsigned char* ptr = der.data();
+    std::unique_ptr<X509, decltype(&X509_free)> cert(
+        d2i_X509(nullptr, &ptr, static_cast<long>(der.size())), X509_free);
+    ASSERT_TRUE(cert);
+    std::unique_ptr<FILE, decltype(&std::fclose)> ca(std::tmpfile(), std::fclose);
+    ASSERT_TRUE(ca);
+    ASSERT_EQ(PEM_write_X509(ca.get(), cert.get()), 1);
+    ASSERT_EQ(std::fflush(ca.get()), 0);
+    const std::string ca_path = "/proc/self/fd/" + std::to_string(fileno(ca.get()));
+
     // 1) 错误证书指纹必须握手失败并上报 RTC_CONN_STATE_FAILED
     {
       TestPeerObserver bad_pin_obs;
@@ -2432,10 +2820,28 @@ TEST(RtcE2ETest, MoqTlsCertPinningAuthTokenAndRejoinDataChannel) {
           "moq://127.0.0.1:" + std::to_string(relay.udp_port());
       bad_cfg.auth_token = "prod_secret_token_2026";
       bad_cfg.tls_verify_peer = true;
+      bad_cfg.tls_ca_cert_path = ca_path;
       bad_cfg.tls_pinned_cert_sha256 = std::string(64, '0');
       auto bad_eng = RtcVideoEngine::Create(bad_cfg, &bad_pin_obs);
       ASSERT_EQ(bad_eng->JoinRoom("pin_room", "bad_pin_peer"), RTC_OK);
-      EXPECT_FALSE(bad_pin_obs.WaitConnected(700));
+      EXPECT_TRUE(bad_pin_obs.WaitFailed());
+      bad_eng->LeaveRoom();
+
+      // 正确指纹不能绕过已开启的系统信任链校验。
+      bad_cfg.tls_ca_cert_path.clear();
+      bad_cfg.tls_pinned_cert_sha256 = srv_pin;
+      bad_eng = RtcVideoEngine::Create(bad_cfg, &bad_pin_obs);
+      bad_pin_obs.ResetSessionCounters();
+      ASSERT_EQ(bad_eng->JoinRoom("pin_room", "untrusted"), RTC_OK);
+      EXPECT_TRUE(bad_pin_obs.WaitFailed());
+      bad_eng->LeaveRoom();
+
+      // 单独配置指纹仍支持本地自签名中继。
+      bad_cfg.tls_verify_peer = false;
+      bad_eng = RtcVideoEngine::Create(bad_cfg, &bad_pin_obs);
+      bad_pin_obs.ResetSessionCounters();
+      ASSERT_EQ(bad_eng->JoinRoom("pin_room", "pinned"), RTC_OK);
+      EXPECT_TRUE(bad_pin_obs.WaitConnected());
       bad_eng->LeaveRoom();
     }
 
@@ -2449,6 +2855,7 @@ TEST(RtcE2ETest, MoqTlsCertPinningAuthTokenAndRejoinDataChannel) {
           "moq://127.0.0.1:" + std::to_string(relay.udp_port());
       ok_cfg.auth_token = "prod_secret_token_2026";
       ok_cfg.tls_verify_peer = true;
+      ok_cfg.tls_ca_cert_path = ca_path;
       ok_cfg.tls_pinned_cert_sha256 = srv_pin;
       ok_cfg.publish_codec = RTC_CODEC_H264;
 

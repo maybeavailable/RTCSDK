@@ -14,6 +14,21 @@
 
 namespace rtc {
 
+namespace {
+constexpr size_t kMaxUniBufferBytes = 8 * 1024 * 1024;
+// 预留三个最长 1024 字节的字符串以及对象、子组和变长整数头部。
+constexpr size_t kMaxDataPayloadBytes = kMaxUniBufferBytes - 4096;
+
+bool ValidChannelText(std::string_view value) {
+  return value.size() <= 1024 && IsValidUtf8(value);
+}
+
+bool ValidTextPayload(ArrayView<const uint8_t> payload) {
+  return payload.empty() || IsValidUtf8(std::string_view(
+      reinterpret_cast<const char*>(payload.data()), payload.size()));
+}
+}  // 匿名命名空间
+
 // ======================= QuicVarInt 变长整数编解码（RFC 9000 第 16 节） =======================
 
 void QuicVarInt::Append(uint64_t val, std::vector<uint8_t>* dst) {
@@ -314,18 +329,22 @@ bool MoqtKeyValuePair::DecodeList(ArrayView<const uint8_t> data,
   return true;
 }
 
-bool MoqtTrackNamespace::Encode(std::vector<uint8_t>* out) const {
-  if (fields.size() > 32) {
+bool MoqtTrackNamespace::ValidWithTrackName(std::string_view name) const {
+  if (fields.size() > 32 || name.size() > 4096) {
     return false;
   }
-  size_t total_len = 0;
+  size_t remaining = 4096 - name.size();
   for (const auto& f : fields) {
-    if (f.empty()) {
+    if (f.empty() || f.size() > remaining) {
       return false;
     }
-    total_len += f.size();
+    remaining -= f.size();
   }
-  if (total_len > 4096) {
+  return true;
+}
+
+bool MoqtTrackNamespace::Encode(std::vector<uint8_t>* out) const {
+  if (!ValidWithTrackName({})) {
     return false;
   }
   MoqtVarInt::Append(fields.size(), out);
@@ -674,12 +693,17 @@ bool MoqtMessageParameters::Decode(ArrayView<const uint8_t> data,
 // ======================= MoqControlMessage 控制消息编解码（draft-17 第 9 章） =======================
 
 std::vector<uint8_t> MoqControlMessage::Encode() const {
+  if (!track_namespace.ValidWithTrackName(track_name)) {
+    return {};
+  }
   std::vector<uint8_t> body;
   body.reserve(64);
 
   switch (type) {
     case MoqControlMessageType::kSetup: {
-      MoqtKeyValuePair::EncodeList(setup_options, &body);
+      if (!MoqtKeyValuePair::EncodeList(setup_options, &body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kGoaway: {
@@ -689,7 +713,9 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
     }
     case MoqControlMessageType::kRequestOk:
     case MoqControlMessageType::kPublishOk: {
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kRequestError: {
@@ -704,19 +730,27 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
       MoqtVarInt::Append(required_request_id_delta, &body);
       track_namespace.Encode(&body);
       MoqtVarInt::AppendString(track_name, &body);
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kSubscribeOk: {
       MoqtVarInt::Append(track_alias, &body);
-      parameters.Encode(&body);
-      MoqtKeyValuePair::EncodeList(track_properties, &body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
+      if (!MoqtKeyValuePair::EncodeList(track_properties, &body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kRequestUpdate: {
       MoqtVarInt::Append(request_id, &body);
       MoqtVarInt::Append(required_request_id_delta, &body);
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kPublish: {
@@ -725,8 +759,12 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
       track_namespace.Encode(&body);
       MoqtVarInt::AppendString(track_name, &body);
       MoqtVarInt::Append(track_alias, &body);
-      parameters.Encode(&body);
-      MoqtKeyValuePair::EncodeList(track_properties, &body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
+      if (!MoqtKeyValuePair::EncodeList(track_properties, &body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kPublishDone: {
@@ -739,7 +777,9 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
       MoqtVarInt::Append(request_id, &body);
       MoqtVarInt::Append(required_request_id_delta, &body);
       track_namespace.Encode(&body);
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kSubscribeNamespace: {
@@ -747,7 +787,9 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
       MoqtVarInt::Append(required_request_id_delta, &body);
       track_namespace.Encode(&body);
       MoqtVarInt::Append(subscribe_options, &body);
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kNamespace:
@@ -775,15 +817,21 @@ std::vector<uint8_t> MoqControlMessage::Encode() const {
         MoqtVarInt::Append(joining_request_id, &body);
         MoqtVarInt::Append(joining_start, &body);
       }
-      parameters.Encode(&body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
       break;
     }
     case MoqControlMessageType::kFetchOk: {
       body.push_back(end_of_track ? 1 : 0);
       MoqtVarInt::Append(end_location.group, &body);
       MoqtVarInt::Append(end_location.object, &body);
-      parameters.Encode(&body);
-      MoqtKeyValuePair::EncodeList(track_properties, &body);
+      if (!parameters.Encode(&body)) {
+        return {};
+      }
+      if (!MoqtKeyValuePair::EncodeList(track_properties, &body)) {
+        return {};
+      }
       break;
     }
     default:
@@ -1054,7 +1102,8 @@ std::optional<MoqControlMessage> MoqControlMessage::Decode(
       return fail_violation();
   }
 
-  if (boff != body.size()) {
+  if (boff != body.size() ||
+      !msg.track_namespace.ValidWithTrackName(msg.track_name)) {
     return fail_violation();
   }
   *consumed = off + body_len;
@@ -1463,13 +1512,19 @@ std::optional<MoqDataObject> MoqDataPackager::UnpackObject(
     return std::nullopt;
   }
   const uint8_t flags = data[off++];
+  if ((flags & 0xf8u) != 0 || !IsValidUtf8(obj.sender_peer_id) ||
+      !IsValidUtf8(obj.label) || !IsValidUtf8(obj.protocol)) {
+    return std::nullopt;
+  }
   obj.is_binary = (flags & 0x01u) != 0u;
   obj.ordered = (flags & 0x02u) != 0u;
   obj.is_close = (flags & 0x04u) != 0u;
 
   uint64_t payload_len = 0;
   if (!MoqtVarInt::Read(data, &off, &payload_len) ||
-      payload_len > 16 * 1024 * 1024 || payload_len > data.size() - off) {
+      payload_len > kMaxDataPayloadBytes || payload_len > data.size() - off ||
+      (obj.is_close && payload_len != 0) ||
+      (!obj.is_binary && !ValidTextPayload(data.subview(off, payload_len)))) {
     return std::nullopt;
   }
   obj.payload.assign(data.data() + off,
@@ -1548,7 +1603,10 @@ std::optional<EncodedVideoFrame> LocFramePackager::UnpackPayload(
   }
 
   const uint8_t flags = meta_slice[moff++];
-  const uint8_t nrefs = std::min<uint8_t>(meta_slice[moff++], 4);
+  const uint8_t nrefs = meta_slice[moff++];
+  if (nrefs > 4 || rtp_ts > std::numeric_limits<uint32_t>::max()) {
+    return std::nullopt;
+  }
 
   EncodedVideoFrame frame;
   frame.capture_time = Timestamp::Micros(static_cast<int64_t>(cap_us));
@@ -1572,6 +1630,9 @@ std::optional<EncodedVideoFrame> LocFramePackager::UnpackPayload(
   }
 
   const size_t bitstream_off = off + static_cast<size_t>(meta_len);
+  if (bitstream_off == payload.size()) {
+    return std::nullopt;
+  }
   frame.data.assign(payload.data() + bitstream_off,
                     payload.data() + payload.size());
   return frame;
@@ -1610,8 +1671,14 @@ MoqBweAdapter::MoqBweAdapter(DataRate min_bitrate,
                              DataRate max_bitrate,
                              DataRate start_bitrate)
     : min_bitrate_(min_bitrate),
-      max_bitrate_(max_bitrate),
+      max_bitrate_(std::max(min_bitrate, max_bitrate)),
       start_bitrate_(start_bitrate) {}
+
+void MoqBweAdapter::Reset() {
+  std::lock_guard<std::mutex> lock(mu_);
+  app_limited_probe_rate_ = DataRate::Zero();
+  last_probe_step_ = Timestamp::MinusInfinity();
+}
 
 TargetTransferRate MoqBweAdapter::ConvertSnapshot(
     const QuicCongestionSnapshot& snap) const {
@@ -1651,7 +1718,18 @@ TargetTransferRate MoqBweAdapter::ConvertSnapshot(
        (snap.unsent_stream_bytes > snap.cwnd) ||
        (has_real_queue && snap.min_rtt > TimeDelta::Zero() &&
         snap.smoothed_rtt > snap.min_rtt * 1.35 + TimeDelta::Millis(5)));
-  if (snap.delivery_rate > DataRate::Zero() && pipe_saturated) {
+  // 丢包后在途字节会骤减，旧的带宽峰值仍可能持续多个往返。
+  // 同时出现显著丢包和时延膨胀时按实际送达速率限制探测，避免误判为空闲链路。
+  const bool congested_after_loss =
+      snap.recent_loss_ratio >= 0.10 && snap.min_rtt > TimeDelta::Zero() &&
+      rtt > snap.min_rtt * 1.5 + TimeDelta::Millis(10);
+  if (congested_after_loss && snap.delivery_rate > DataRate::Zero()) {
+    const DataRate headroom = std::max(snap.delivery_rate * 0.10,
+                                       DataRate::KilobitsPerSec(60));
+    target = std::min(target, snap.delivery_rate + headroom);
+    app_limited_probe_rate_ = DataRate::Zero();
+    last_probe_step_ = snap.timestamp;
+  } else if (snap.delivery_rate > DataRate::Zero() && pipe_saturated) {
     // [QCC-01] 仅当发送流缓冲区积压或飞行字节真正填满拥塞窗口时才判定为实质排队并施加 0.90 回推，
     // 彻底避免应用受限或纯抖动（如 ±60ms 抖动 0% 丢包）场景下因 RTT 波动触发 0.90^k 级联塌陷至 min_bitrate_。
     const bool heavy_queue =
@@ -1856,6 +1934,9 @@ std::string MoqRelayBackend::ExtractPeerIdFromIdOrSlash(
 
 int MoqRelayBackend::StartSession(const std::string& room_id,
                                   const std::string& local_peer_id) {
+  if (!ValidChannelText(local_peer_id) || !ValidChannelText(room_id)) {
+    return RTC_ERR_INVALID_ARG;
+  }
   if (!quic_engine_) {
     RTC_LOG(kError) << "MoqRelayBackend started without IMoqQuicEngine";
     return RTC_ERR_NOT_INITIALIZED;
@@ -1967,15 +2048,23 @@ void MoqRelayBackend::StopSession() {
     inbound_published_aliases_.clear();
     pending_pre_setup_frames_.clear();
     subscriptions_.clear();
+    audio_modes_.clear();
+    audio_group_ = 0;
     alias_to_track_id_.clear();
+    if (observer_) {
+      for (const auto& peer : audio_publishers_)
+        observer_->OnBackendAudioTrack(peer, peer + "_audio0", std::nullopt);
+      if (config_.audio.sends())
+        observer_->OnBackendAudioSendConfig(std::nullopt);
+    }
+    audio_publishers_.clear();
+    audio_subscriptions_.clear();
+    audio_aliases_.clear();
     data_channels_.clear();
     label_to_dc_id_.clear();
     notified_remote_dc_peers_.clear();
     ttl_data_streams_.clear();
-    {
-      std::lock_guard<std::mutex> lock(dc_handles_mu_);
-      valid_dc_ids_.clear();
-    }
+    pending_data_bytes_ = 0;
   });
 }
 
@@ -1986,6 +2075,7 @@ void MoqRelayBackend::OnQuicConnected() {
       return;
     }
     const bool was_reconnecting = reconnecting_;
+    bwe_adapter_.Reset();
     connected_ = true;
     reconnecting_ = false;
     reconnect_attempt_ = 0;
@@ -2002,6 +2092,15 @@ void MoqRelayBackend::OnQuicConnected() {
     active_track_alias_to_stream_.clear();
     inbound_published_aliases_.clear();
     alias_to_track_id_.clear();
+    if (observer_) {
+      for (const auto& peer : audio_publishers_)
+        observer_->OnBackendAudioTrack(peer, peer + "_audio0", std::nullopt);
+      if (config_.audio.sends())
+        observer_->OnBackendAudioSendConfig(std::nullopt);
+    }
+    audio_publishers_.clear();
+    audio_subscriptions_.clear();
+    audio_aliases_.clear();
     ttl_data_streams_.clear();
     active_group_[0].reset();
     active_group_[1].reset();
@@ -2044,22 +2143,36 @@ void MoqRelayBackend::OnQuicConnected() {
                               /*fin=*/false);
 
     // 3. 打开双向请求流发送 PUBLISH_NAMESPACE (0x06) 声明本端视频轨道命名空间。
-    pub_video_ns_stream_id_ = quic_engine_->OpenBidirectionalStream();
-    MoqControlMessage pub_ns;
-    pub_ns.type = MoqControlMessageType::kPublishNamespace;
-    pub_ns.request_id = AllocateClientRequestId();
-    pub_ns.track_namespace =
-        MoqtTrackNamespace::MakePeerNamespace(room_id_, local_peer_id_);
-    pub_ns.track_namespace.fields.push_back("video");
-    pub_ns.track_namespace.fields.push_back(
-        config_.publish_codec == RTC_CODEC_H265 ? "h265" : "h264");
-    OutboundBidiRequestState pub_ns_st;
-    pub_ns_st.kind = OutboundRequestKind::kPublishVideoNamespace;
-    pub_ns_st.stream_id = pub_video_ns_stream_id_;
-    pub_ns_st.request_id = pub_ns.request_id;
-    outbound_requests_[pub_video_ns_stream_id_] = std::move(pub_ns_st);
-    quic_engine_->WriteStream(pub_video_ns_stream_id_, pub_ns.Encode(),
-                              /*fin=*/false);
+    auto publish_media = [&](const char* kind, const char* codec, OutboundRequestKind request) {
+      const auto sid = quic_engine_->OpenBidirectionalStream();
+      MoqControlMessage pub_ns;
+      pub_ns.type = MoqControlMessageType::kPublishNamespace;
+      pub_ns.request_id = AllocateClientRequestId();
+      pub_ns.track_namespace = MoqtTrackNamespace::MakePeerNamespace(room_id_, local_peer_id_);
+      pub_ns.track_namespace.fields.push_back(kind);
+      pub_ns.track_namespace.fields.push_back(codec);
+      OutboundBidiRequestState pub_ns_st;
+      pub_ns_st.kind = request;
+      pub_ns_st.stream_id = sid;
+      pub_ns_st.request_id = pub_ns.request_id;
+      outbound_requests_[sid] = std::move(pub_ns_st);
+      quic_engine_->WriteStream(sid, pub_ns.Encode(), false);
+      return sid;
+    };
+    if (config_.enable_video)
+      pub_video_ns_stream_id_ =
+          publish_media("video", config_.publish_codec == RTC_CODEC_H265 ? "h265" : "h264",
+                        OutboundRequestKind::kPublishVideoNamespace);
+    if (config_.audio.sends()) {
+      publish_media("audio", "opus", OutboundRequestKind::kPublishAudioNamespace);
+      AudioSendConfig send;
+      send.format.channels = config_.audio.channels;
+      send.packet_ms = config_.audio.packet_ms;
+      send.fec = config_.audio.enable_fec;
+      send.dtx = config_.audio.enable_dtx;
+      if (observer_)
+        observer_->OnBackendAudioSendConfig(send);
+    }
 
     // 4. 若启用了数据通道，则订阅房间级数据轨道并声明已预创建的本地数据通道命名空间；
     //    待发送数据对象暂存至收到服务端 SETUP 后再由 FlushPendingPreSetupTraffic 发送。
@@ -2110,7 +2223,7 @@ void MoqRelayBackend::OnQuicConnected() {
     RTC_LOG(kInfo) << "MOQT draft-17 session "
                    << (was_reconnecting ? "reconnected" : "connected")
                    << " (ALPN=" << quic_engine_->negotiated_alpn()
-                   << ", namespace=" << pub_ns.track_namespace.ToSlashString()
+                   << ", peer=" << local_peer_id_
                    << ")";
     if (observer_ != nullptr) {
       observer_->OnBackendConnectionState(RTC_CONN_STATE_CONNECTED, 0);
@@ -2143,6 +2256,15 @@ void MoqRelayBackend::OnQuicDisconnected(int error_code) {
     active_track_alias_to_stream_.clear();
     inbound_published_aliases_.clear();
     alias_to_track_id_.clear();
+    if (observer_) {
+      for (const auto& peer : audio_publishers_)
+        observer_->OnBackendAudioTrack(peer, peer + "_audio0", std::nullopt);
+      if (config_.audio.sends())
+        observer_->OnBackendAudioSendConfig(std::nullopt);
+    }
+    audio_publishers_.clear();
+    audio_subscriptions_.clear();
+    audio_aliases_.clear();
     pending_pre_setup_frames_.clear();
     ttl_data_streams_.clear();
     active_group_[0].reset();
@@ -2231,6 +2353,27 @@ void MoqRelayBackend::OnQuicDisconnected(int error_code) {
   }));
 }
 
+void MoqRelayBackend::FinishOutboundGroup(
+    size_t layer_idx, std::optional<uint64_t> reset_code) {
+  RTC_DCHECK_RUN_ON(&work_checker_);
+  auto& group = active_group_[layer_idx];
+  if (!group) {
+    return;
+  }
+  for (const auto& [tid, stream] : group->subgroup_streams) {
+    (void)tid;
+    if (reset_code) {
+      quic_engine_->ResetStream(stream.stream_id, *reset_code);
+      if (*reset_code == kMoqtResetDeliveryTimeout) {
+        ++streams_reset_on_timeout_;
+      }
+    } else {
+      quic_engine_->WriteStream(stream.stream_id, {}, true);
+    }
+  }
+  group.reset();
+}
+
 void MoqRelayBackend::SetLayerActive(SpatialLayer layer, bool active) {
   queues_->worker()->PostTask(
       SafeTask(safety_.flag(), [this, layer, active]() {
@@ -2238,7 +2381,13 @@ void MoqRelayBackend::SetLayerActive(SpatialLayer layer, bool active) {
         const size_t idx = (layer == SpatialLayer::kHigh) ? 1 : 0;
         const bool was_active = layer_active_[idx];
         layer_active_[idx] = active;
-        if (!was_active && active && observer_ != nullptr) {
+        if (was_active && !active && active_group_[idx] && quic_engine_) {
+          // 暂停的层不再产生下一关键帧，主动回收该层所有子组及排队的重传。
+          FinishOutboundGroup(idx, kMoqtResetCancelled);
+          if (layer == SpatialLayer::kHigh && layer_active_[0] && observer_) {
+            observer_->OnBackendForceKeyFrame(SpatialLayer::kLow);
+          }
+        } else if (!was_active && active && observer_) {
           observer_->OnBackendForceKeyFrame(layer);
         }
       }));
@@ -2257,6 +2406,7 @@ void MoqRelayBackend::FlushPendingPreSetupTraffic() {
       while (!dch.pending_messages.empty()) {
         PendingMoqDataMsg msg = std::move(dch.pending_messages.front());
         dch.pending_messages.pop_front();
+        pending_data_bytes_ -= msg.payload.size();
         TransmitMoqDataMessageOnWorker(cid, msg.payload, msg.is_binary,
                                        /*is_close=*/false);
       }
@@ -2300,7 +2450,7 @@ void MoqRelayBackend::SendEncodedFrameOnWorker(EncodedVideoFrame f) {
 
   const Timestamp now = clock_->CurrentTime();
   if (active_group_[layer_idx].has_value()) {
-    auto& prev_grp = *active_group_[layer_idx];
+    const auto& prev_grp = *active_group_[layer_idx];
     const QuicCongestionSnapshot qsnap = quic_engine_->GetCongestionSnapshot();
     const DataRate drain_rate = std::max(
         DataRate::KilobitsPerSec(150),
@@ -2308,36 +2458,17 @@ void MoqRelayBackend::SendEncodedFrameOnWorker(EncodedVideoFrame f) {
                                                : qsnap.pacing_rate);
     const TimeDelta est_delivery_delay =
         qsnap.smoothed_rtt + (qsnap.unsent_stream_bytes / drain_rate);
-    // 仅当 GOP 持续时间与实际排队时延均超过 moq_delivery_timeout_ms 时才判定为投递超时，
-    // 使用 draft-17 表 16 DELIVERY_TIMEOUT (0x02) 错误码重置旧子组流。
-    const bool expired =
-        (now - prev_grp.started_at) >
-            TimeDelta::Millis(config_.moq_delivery_timeout_ms) &&
-        est_delivery_delay >
-            TimeDelta::Millis(config_.moq_delivery_timeout_ms);
-    if (f.dep.is_keyframe) {
-      for (const auto& [sg_tid, sg_st] : prev_grp.subgroup_streams) {
-        (void)sg_tid;
-        if (expired) {
-          quic_engine_->ResetStream(sg_st.stream_id, 0x02);
-          ++streams_reset_on_timeout_;
-        } else {
-          quic_engine_->WriteStream(sg_st.stream_id, ArrayView<const uint8_t>(),
-                                    /*fin=*/true);
-        }
-      }
-      active_group_[layer_idx].reset();
-    } else if (expired) {
-      RTC_LOG(kWarning)
-          << "MOQT GOP group_id=" << prev_grp.group_id
-          << " exceeded delivery_timeout_ms=" << config_.moq_delivery_timeout_ms
-          << ", issuing RESET_STREAM(DELIVERY_TIMEOUT=0x02) and IDR";
-      for (const auto& [sg_tid, sg_st] : prev_grp.subgroup_streams) {
-        (void)sg_tid;
-        quic_engine_->ResetStream(sg_st.stream_id, 0x02);
-        ++streams_reset_on_timeout_;
-      }
-      active_group_[layer_idx].reset();
+    // draft-17 第 9.3.3 节规定时限为零时不因超时重置流。
+    const auto timeout = TimeDelta::Millis(config_.moq_delivery_timeout_ms);
+    const bool expired = timeout > TimeDelta::Zero() &&
+                         now - prev_grp.started_at > timeout &&
+                         est_delivery_delay > timeout;
+    if (expired) {
+      FinishOutboundGroup(layer_idx, kMoqtResetDeliveryTimeout);
+    } else if (f.dep.is_keyframe) {
+      FinishOutboundGroup(layer_idx, std::nullopt);
+    }
+    if (expired && !f.dep.is_keyframe) {
       if (observer_ != nullptr) {
         observer_->OnBackendForceKeyFrame(f.layer);
       }
@@ -2411,6 +2542,7 @@ void MoqRelayBackend::SendEncodedFrameOnWorker(EncodedVideoFrame f) {
 
   auto& grp = *active_group_[layer_idx];
   auto sg_it = grp.subgroup_streams.find(tid);
+  std::vector<uint8_t> wire;
   if (sg_it == grp.subgroup_streams.end()) {
     const uint8_t pub_prio =
         static_cast<uint8_t>((layer_idx == 0 ? 16 : 32) + tid * 8);
@@ -2428,8 +2560,8 @@ void MoqRelayBackend::SendEncodedFrameOnWorker(EncodedVideoFrame f) {
     shdr.group_id = grp.group_id;
     shdr.subgroup_id = tid;
     shdr.publisher_priority = pub_prio;
-    const auto hdr_bytes = shdr.Encode();
-    quic_engine_->WriteStream(sid, hdr_bytes, /*fin=*/false);
+    // 将子组头和首个对象一起写入流，避免单独发送易丢失的小包阻塞首帧。
+    wire = shdr.Encode();
 
     sg_it = grp.subgroup_streams
                 .emplace(tid, OutboundSubgroupStream{sid, std::nullopt})
@@ -2437,10 +2569,21 @@ void MoqRelayBackend::SendEncodedFrameOnWorker(EncodedVideoFrame f) {
   }
 
   const uint64_t obj_id = grp.next_object_id++;
-  const auto obj_wire =
+  auto obj_wire =
       LocFramePackager::PackObject(obj_id, f, sg_it->second.prev_object_id);
+  if (wire.empty()) {
+    wire = std::move(obj_wire);
+  } else {
+    wire.insert(wire.end(), obj_wire.begin(), obj_wire.end());
+  }
+  if (quic_engine_->WriteStream(sg_it->second.stream_id, wire, false) < 0) {
+    FinishOutboundGroup(layer_idx, kMoqtResetCancelled);
+    if (observer_) {
+      observer_->OnBackendForceKeyFrame(f.layer);
+    }
+    return;
+  }
   sg_it->second.prev_object_id = obj_id;
-  quic_engine_->WriteStream(sg_it->second.stream_id, obj_wire, /*fin=*/false);
 }
 
 int MoqRelayBackend::SendEncodedFrame(EncodedVideoFrame frame) {
@@ -2508,6 +2651,108 @@ void MoqRelayBackend::SendSubscribePairForTrack(SubscribedTrackContext* ctx) {
       SpatialLayer::kHigh, OutboundRequestKind::kSubscribeVideoHigh);
 }
 
+int MoqRelayBackend::SetAudioSubscription(const std::string& peer, rtc_audio_subscription_e mode) {
+  queues_->worker()->PostTask(SafeTask(safety_.flag(), [this, peer, mode] {
+    if (mode == RTC_AUDIO_FOLLOW_VIDEO)
+      audio_modes_.erase(peer);
+    else
+      audio_modes_[peer] = mode;
+    ReconcileAudio(peer);
+  }));
+  return RTC_OK;
+}
+
+void MoqRelayBackend::RemoveAudioSubscription(uint64_t stream_id) {
+  auto req = outbound_requests_.find(stream_id);
+  if (req == outbound_requests_.end() || req->second.kind != OutboundRequestKind::kSubscribeAudio)
+    return;
+  const auto& peer = req->second.target_track_id;
+  auto sub = audio_subscriptions_.find(peer);
+  if (sub == audio_subscriptions_.end() || sub->second != stream_id)
+    return;
+  audio_subscriptions_.erase(sub);
+  for (auto it = audio_aliases_.begin(); it != audio_aliases_.end();) {
+    if (it->second == peer) {
+      active_track_alias_to_stream_.erase(it->first);
+      it = audio_aliases_.erase(it);
+    } else
+      ++it;
+  }
+  if (observer_)
+    observer_->OnBackendAudioReset(peer + "_audio0");
+}
+
+void MoqRelayBackend::ReconcileAudio(const std::string& peer) {
+  if (!connected_ || !quic_engine_ || !config_.audio.receives())
+    return;
+  auto mode = audio_modes_.find(peer);
+  bool want = audio_publishers_.count(peer) &&
+              (mode == audio_modes_.end() ? subscriptions_.count(peer) != 0
+                                          : mode->second == RTC_AUDIO_SUBSCRIBE);
+  auto sub = audio_subscriptions_.find(peer);
+  if (want == (sub != audio_subscriptions_.end()))
+    return;
+  if (!want) {
+    auto sid = sub->second;
+    quic_engine_->StopSending(sid, 0);
+    quic_engine_->ResetStream(sid, 0);
+    RemoveAudioSubscription(sid);
+    outbound_requests_.erase(sid);
+    return;
+  }
+  const auto sid = quic_engine_->OpenBidirectionalStream();
+  MoqControlMessage req;
+  req.type = MoqControlMessageType::kSubscribe;
+  req.request_id = AllocateClientRequestId();
+  req.track_namespace = MoqtTrackNamespace::MakePeerNamespace(room_id_, peer);
+  req.track_name = "audio/opus";
+  req.parameters.subscriber_priority = 4;
+  req.parameters.subscription_filter = MoqtSubscriptionFilter{MoqFilterType::kLargestObject, {}, 0};
+  auto& st = outbound_requests_[sid];
+  st.kind = OutboundRequestKind::kSubscribeAudio;
+  st.stream_id = sid;
+  st.request_id = req.request_id;
+  st.target_track_id = peer;
+  audio_subscriptions_[peer] = sid;
+  quic_engine_->WriteStream(sid, req.Encode(), false);
+}
+
+int MoqRelayBackend::SendAudioPacket(AudioPacket packet) {
+  if (!session_ready_.load())
+    return RTC_ERR_NOT_CONNECTED;
+  queues_->worker()->PostTask(SafeTask(safety_.flag(), [this, p = std::move(packet)] {
+    if (!connected_ || !peer_setup_received_)
+      return;
+    MoqtObjectDatagram dg;
+    dg.track_alias = kMoqUpstreamAudioTrackAlias;
+    dg.publisher_priority = 4;
+    dg.group_id = audio_group_++;
+    dg.end_of_group = true;
+    // 每组只有一包，保留采集时刻、媒体时钟和序号，使两种承载共用同一播放队列。
+    dg.payload.resize(14);
+    WriteBigEndian64(dg.payload.data(), p.capture_us);
+    WriteBigEndian32(dg.payload.data() + 8, p.timestamp);
+    WriteBigEndian16(dg.payload.data() + 12, static_cast<uint16_t>(dg.group_id));
+    dg.payload.insert(dg.payload.end(), p.data.begin(), p.data.end());
+    SendMoqAudioObject(quic_engine_.get(), std::move(dg));
+  }));
+  return RTC_OK;
+}
+
+void MoqRelayBackend::DeliverAudio(uint64_t alias, const std::vector<uint8_t>& payload) {
+  if (!observer_ || payload.size() <= 14)
+    return;
+  const auto& peer = audio_aliases_.at(alias);
+  AudioPacket p;
+  p.format.channels = config_.audio.channels;
+  p.capture_us = ReadBigEndian64(payload.data());
+  p.timestamp = ReadBigEndian32(payload.data() + 8);
+  p.sequence = ReadBigEndian16(payload.data() + 12);
+  p.arrival = clock_->CurrentTime();
+  p.data.assign(payload.begin() + 14, payload.end());
+  observer_->OnBackendAudioPacket(peer, peer + "_audio0", std::move(p));
+}
+
 int MoqRelayBackend::SubscribeRemoteTrack(const std::string& track_id,
                                           SpatialLayer preferred_layer) {
   queues_->worker()->PostTask(
@@ -2547,6 +2792,7 @@ int MoqRelayBackend::SubscribeRemoteTrack(const std::string& track_id,
         ctx->active_subscribed_layer = preferred_layer;
         SubscribedTrackContext* raw_ctx = ctx.get();
         subscriptions_[canonical_id] = std::move(ctx);
+        ReconcileAudio(canonical_id);
 
         if (connected_ && quic_engine_) {
           SendSubscribePairForTrack(raw_ctx);
@@ -2658,6 +2904,7 @@ int MoqRelayBackend::UnsubscribeRemoteTrack(const std::string& track_id) {
       active_track_alias_to_stream_.erase(*ctx->high_track_alias);
     }
     subscriptions_.erase(it);
+    ReconcileAudio(canonical_id);
   }));
   return RTC_OK;
 }
@@ -2695,12 +2942,18 @@ int MoqRelayBackend::EnsureDataChannelForLabelOnWorker(
     const std::string& label,
     const DataChannelConfig* explicit_cfg) {
   RTC_DCHECK_RUN_ON(&work_checker_);
+  if (!ValidChannelText(label)) {
+    return RTC_ERR_INVALID_ARG;
+  }
   const std::string norm_label = label.empty() ? "data" : label;
   const auto existing_it = label_to_dc_id_.find(norm_label);
   if (existing_it != label_to_dc_id_.end()) {
     const int cid = existing_it->second;
     auto& st = data_channels_[cid];
     if (explicit_cfg != nullptr) {
+      if (explicit_cfg->negotiated && explicit_cfg->id != cid) {
+        return RTC_ERR_INVALID_ARG;
+      }
       st.config = *explicit_cfg;
       st.config.label = norm_label;
       st.local_created = true;
@@ -2709,8 +2962,6 @@ int MoqRelayBackend::EnsureDataChannelForLabelOnWorker(
       st.state =
           connected_ ? RTC_DATA_CHANNEL_OPEN : RTC_DATA_CHANNEL_CONNECTING;
       st.local_open_notified = false;
-      std::lock_guard<std::mutex> lock(dc_handles_mu_);
-      valid_dc_ids_.insert(cid);
     }
     return cid;
   }
@@ -2719,12 +2970,18 @@ int MoqRelayBackend::EnsureDataChannelForLabelOnWorker(
     return RTC_ERR_NO_MEMORY;
   }
 
-  int cid = next_dc_id_++;
-  if (explicit_cfg != nullptr && explicit_cfg->negotiated &&
-      explicit_cfg->id >= 0 && explicit_cfg->id < 65535 &&
-      data_channels_.find(explicit_cfg->id) == data_channels_.end()) {
+  int cid;
+  if (explicit_cfg && explicit_cfg->negotiated) {
     cid = explicit_cfg->id;
-    next_dc_id_ = std::max(next_dc_id_, cid + 1);
+    if (data_channels_.count(cid) != 0) {
+      return RTC_ERR_INVALID_ARG;
+    }
+  } else {
+    while (data_channels_.count(next_dc_id_) != 0) {
+      next_dc_id_ = (next_dc_id_ + 1) % 65535;
+    }
+    cid = next_dc_id_;
+    next_dc_id_ = (next_dc_id_ + 1) % 65535;
   }
 
   MoqDataChannelState st;
@@ -2737,10 +2994,6 @@ int MoqRelayBackend::EnsureDataChannelForLabelOnWorker(
   st.state = connected_ ? RTC_DATA_CHANNEL_OPEN : RTC_DATA_CHANNEL_CONNECTING;
   data_channels_.emplace(cid, std::move(st));
   label_to_dc_id_[norm_label] = cid;
-  {
-    std::lock_guard<std::mutex> lock(dc_handles_mu_);
-    valid_dc_ids_.insert(cid);
-  }
   return cid;
 }
 
@@ -2770,7 +3023,7 @@ void MoqRelayBackend::AnnounceDataChannelNamespaceOnWorker(
   dch->announced = true;
 }
 
-void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
+int MoqRelayBackend::TransmitMoqDataMessageOnWorker(
     int channel_id,
     ArrayView<const uint8_t> payload,
     bool is_binary,
@@ -2778,7 +3031,7 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
   RTC_DCHECK_RUN_ON(&work_checker_);
   const auto it = data_channels_.find(channel_id);
   if (it == data_channels_.end() || !connected_ || !quic_engine_) {
-    return;
+    return RTC_ERR_NOT_CONNECTED;
   }
   MoqDataChannelState& dch = it->second;
   if (!dch.announced && !is_close) {
@@ -2800,7 +3053,7 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
 
   const bool persistent_ordered =
       dch.config.ordered && dch.config.max_packet_lifetime_ms < 0 &&
-      dch.config.max_retransmits < 0 && !is_close;
+      dch.config.max_retransmits < 0;
 
   // 若通道配置为无序零重传（max_retransmits == 0）且负载尺寸不超过单包数据报上限，
   // 直接使用 draft-17 OBJECT_DATAGRAM 承载于 QUIC/WebTransport 不可靠数据报上以获得零队头阻塞延迟。
@@ -2816,7 +3069,7 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
     dg.publisher_priority = 10;
     dg.payload = packed_data;
     if (quic_engine_->SendDatagram(dg.Encode()) == RTC_OK) {
-      return;
+      return RTC_OK;
     }
   }
 
@@ -2838,11 +3091,20 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
       shdr.group_id = dc_group_id;
       shdr.subgroup_id = 0;
       shdr.publisher_priority = 8;
-      quic_engine_->WriteStream(sid, shdr.Encode(), /*fin=*/false);
+      const int rc = quic_engine_->WriteStream(sid, shdr.Encode(), false);
+      if (rc < 0) {
+        dch.ordered_stream_id.reset();
+        quic_engine_->ResetStream(sid, 0);
+        return rc;
+      }
     }
+    // 有序通道的关闭消息跟随最后一条数据，避免独立的流先到达对端。
     const auto wire = sg_obj.Encode(dch.ordered_prev_obj_id, false);
+    const int rc = quic_engine_->WriteStream(*dch.ordered_stream_id, wire, false);
+    if (rc < 0) {
+      return rc;
+    }
     dch.ordered_prev_obj_id = obj.object_id;
-    quic_engine_->WriteStream(*dch.ordered_stream_id, wire, /*fin=*/false);
   } else {
     const int64_t clamped_obj_id = static_cast<int64_t>(
         std::min<uint64_t>(obj.object_id, uint64_t{1} << 46));
@@ -2860,7 +3122,11 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
     std::vector<uint8_t> combined = shdr.Encode();
     const auto obj_wire = sg_obj.Encode(std::nullopt, false);
     combined.insert(combined.end(), obj_wire.begin(), obj_wire.end());
-    quic_engine_->WriteStream(sid, combined, /*fin=*/true);
+    const int rc = quic_engine_->WriteStream(sid, combined, /*fin=*/true);
+    if (rc < 0) {
+      quic_engine_->ResetStream(sid, 0);
+      return rc;
+    }
 
     if (!is_close && (dch.config.max_packet_lifetime_ms >= 0 ||
                       dch.config.max_retransmits >= 0)) {
@@ -2881,13 +3147,16 @@ void MoqRelayBackend::TransmitMoqDataMessageOnWorker(
       ttl_data_streams_.emplace(now + TimeDelta::Millis(ttl_ms), sid);
     }
   }
+  return RTC_OK;
 }
 
 int MoqRelayBackend::CreateDataChannel(const DataChannelConfig& config) {
   if (!config_.enable_datachannel) {
     return RTC_ERR_PROTOCOL;
   }
-  if (config.negotiated && (config.id < 0 || config.id >= 65535)) {
+  if (!ValidChannelText(config.protocol) ||
+      (config.max_retransmits >= 0 && config.max_packet_lifetime_ms >= 0) ||
+      (config.negotiated && (config.id < 0 || config.id >= 65535))) {
     return RTC_ERR_INVALID_ARG;
   }
   int cid = RTC_ERR_INTERNAL;
@@ -2917,59 +3186,47 @@ int MoqRelayBackend::SendData(int channel_id,
   if (!config_.enable_datachannel) {
     return RTC_ERR_PROTOCOL;
   }
-  if (channel_id < 0 || (payload.size() > 0 && payload.data() == nullptr)) {
+  if (channel_id < 0 || payload.size() > kMaxDataPayloadBytes ||
+      (!payload.empty() && payload.data() == nullptr) ||
+      (!is_binary && !ValidTextPayload(payload))) {
     return RTC_ERR_INVALID_ARG;
   }
-  {
-    std::lock_guard<std::mutex> lock(dc_handles_mu_);
-    if (valid_dc_ids_.find(channel_id) == valid_dc_ids_.end()) {
-      return RTC_ERR_INVALID_ARG;
+  int rc = RTC_ERR_INVALID_ARG;
+  queues_->worker()->Invoke([this, channel_id, payload, is_binary, &rc]() {
+    RTC_DCHECK_RUN_ON(&work_checker_);
+    const auto it = data_channels_.find(channel_id);
+    if (it == data_channels_.end() || it->second.state == RTC_DATA_CHANNEL_CLOSED) {
+      return;
     }
-  }
-  std::vector<uint8_t> copy(payload.begin(), payload.end());
-  queues_->worker()->PostTask(SafeTask(
-      safety_.flag(),
-      [this, channel_id, buf = std::move(copy), is_binary]() {
-        RTC_DCHECK_RUN_ON(&work_checker_);
-        const auto it = data_channels_.find(channel_id);
-        if (it == data_channels_.end() ||
-            it->second.state == RTC_DATA_CHANNEL_CLOSED) {
-          return;
-        }
-        if (!connected_ || !peer_setup_received_ || !quic_engine_) {
-          if (it->second.pending_messages.size() < 512) {
-            it->second.pending_messages.push_back(
-                PendingMoqDataMsg{std::move(buf), is_binary});
-          }
-          return;
-        }
-        TransmitMoqDataMessageOnWorker(channel_id, buf, is_binary,
-                                       /*is_close=*/false);
-      }));
-  return RTC_OK;
+    if (!connected_ || !peer_setup_received_ || !quic_engine_) {
+      auto& pending = it->second.pending_messages;
+      if (pending.size() >= 512 || payload.size() > kMaxUniBufferBytes - pending_data_bytes_) {
+        rc = RTC_ERR_NO_MEMORY;
+        return;
+      }
+      pending.push_back(PendingMoqDataMsg{
+          std::vector<uint8_t>(payload.begin(), payload.end()), is_binary});
+      pending_data_bytes_ += payload.size();
+      rc = RTC_OK;
+      return;
+    }
+    rc = TransmitMoqDataMessageOnWorker(channel_id, payload, is_binary, false);
+  });
+  return rc;
 }
 
 int MoqRelayBackend::CloseDataChannel(int channel_id) {
   if (!config_.enable_datachannel) {
     return RTC_ERR_PROTOCOL;
   }
-  if (channel_id < 0) {
-    return RTC_ERR_INVALID_ARG;
-  }
-  {
-    std::lock_guard<std::mutex> lock(dc_handles_mu_);
-    if (valid_dc_ids_.find(channel_id) == valid_dc_ids_.end()) {
-      return RTC_ERR_INVALID_ARG;
-    }
-    valid_dc_ids_.erase(channel_id);
-  }
-  queues_->worker()->Invoke([this, channel_id]() {
+  int rc = RTC_ERR_INVALID_ARG;
+  queues_->worker()->Invoke([this, channel_id, &rc]() {
     RTC_DCHECK_RUN_ON(&work_checker_);
     const auto it = data_channels_.find(channel_id);
-    if (it == data_channels_.end() ||
-        it->second.state == RTC_DATA_CHANNEL_CLOSED) {
+    if (it == data_channels_.end() || it->second.state == RTC_DATA_CHANNEL_CLOSED) {
       return;
     }
+    rc = RTC_OK;
     MoqDataChannelState& dch = it->second;
     const std::string label = dch.config.label;
     if (connected_ && quic_engine_) {
@@ -2988,7 +3245,9 @@ int MoqRelayBackend::CloseDataChannel(int channel_id) {
       }
       dch.announced = false;
     }
-    dch.pending_messages.clear();
+    for (const auto& msg : dch.pending_messages) {
+      pending_data_bytes_ -= msg.payload.size();
+    }
     dch.state = RTC_DATA_CHANNEL_CLOSED;
     label_to_dc_id_.erase(label);
     for (auto np_it = notified_remote_dc_peers_.begin();
@@ -3005,7 +3264,7 @@ int MoqRelayBackend::CloseDataChannel(int channel_id) {
                                            RTC_DATA_CHANNEL_CLOSED);
     }
   });
-  return RTC_OK;
+  return rc;
 }
 
 int MoqRelayBackend::SetQuicCongestionControl(rtc_quic_cc_algo_e algo) {
@@ -3078,6 +3337,7 @@ void MoqRelayBackend::OnStreamData(uint64_t stream_id,
         if (out_it != outbound_requests_.end()) {
           HandleOutboundRequestResponseBytes(&out_it->second, buf, fin);
           if (fin) {
+            RemoveAudioSubscription(stream_id);
             outbound_requests_.erase(stream_id);
           }
           return;
@@ -3134,6 +3394,7 @@ void MoqRelayBackend::OnStreamReset(uint64_t stream_id,
         ++ait;
       }
     }
+    RemoveAudioSubscription(stream_id);
     outbound_requests_.erase(stream_id);
   }));
 }
@@ -3168,6 +3429,7 @@ void MoqRelayBackend::OnStreamStopSending(uint64_t stream_id,
         ++ait;
       }
     }
+    RemoveAudioSubscription(stream_id);
     outbound_requests_.erase(stream_id);
   }));
 }
@@ -3191,12 +3453,16 @@ void MoqRelayBackend::OnDatagramReceived(ArrayView<const uint8_t> data) {
         if (!dg.has_value() || dg->status != MoqtObjectStatus::kNormal) {
           return;
         }
+        if (audio_aliases_.count(dg->track_alias)) {
+          DeliverAudio(dg->track_alias, dg->payload);
+          return;
+        }
         if (dg->track_alias == downstream_data_alias_ ||
             dg->track_alias == kMoqDownstreamDataTrackAlias ||
             dg->track_alias == kMoqUpstreamDataTrackAlias) {
           size_t consumed = 0;
           auto data_obj = MoqDataPackager::UnpackObject(dg->payload, &consumed);
-          if (data_obj.has_value()) {
+          if (data_obj && consumed == dg->payload.size()) {
             DeliverUnpackedDataObject(std::move(*data_obj));
           }
         }
@@ -3228,6 +3494,14 @@ void MoqRelayBackend::HandleControlStreamBytes(std::vector<uint8_t>* buf) {
         quic_engine_->Close(kMoqtErrProtocolViolation);
         return;
       }
+      // 草案第 9.4.1 节：只有原生 QUIC 客户端可以发送这两个选项。
+      for (const auto& option : msg->setup_options) {
+        if (option.type == kMoqtSetupOptionAuthority || option.type == kMoqtSetupOptionPath) {
+          quic_engine_->Close(option.type == kMoqtSetupOptionAuthority ? kMoqtErrInvalidAuthority
+                                                                       : kMoqtErrInvalidPath);
+          return;
+        }
+      }
       peer_setup_received_ = true;
       FlushPendingPreSetupTraffic();
     } else if (msg->type == MoqControlMessageType::kGoaway) {
@@ -3247,7 +3521,7 @@ void MoqRelayBackend::HandleControlStreamBytes(std::vector<uint8_t>* buf) {
 void MoqRelayBackend::HandleNamespaceSuffixNotification(
     const MoqtTrackNamespace& suffix,
     bool is_done) {
-  // Suffix 结构约定：{remote_peer_id, "video", "h264"|"h265"} 或 {remote_peer_id, "data", label}。
+  // 后缀包括发布者、媒体类型和编码名称或数据通道标签。
   if (suffix.fields.empty()) {
     return;
   }
@@ -3258,6 +3532,22 @@ void MoqRelayBackend::HandleNamespaceSuffixNotification(
   }
   const std::string kind =
       (suffix.fields.size() >= 2) ? suffix.fields[1] : "video";
+  if (kind == "audio") {
+    if (!config_.audio.receives() || suffix.fields.size() != 3 || suffix.fields[2] != "opus")
+      return;
+    if (is_done)
+      audio_publishers_.erase(remote_peer);
+    else
+      audio_publishers_.insert(remote_peer);
+    ReconcileAudio(remote_peer);
+    if (observer_) {
+      std::optional<AudioFormat> format;
+      if (!is_done)
+        format = AudioFormat{RTC_AUDIO_OPUS, 48000, config_.audio.channels};
+      observer_->OnBackendAudioTrack(remote_peer, remote_peer + "_audio0", format);
+    }
+    return;
+  }
   if (kind == "data") {
     if (!config_.enable_datachannel) {
       return;
@@ -3285,6 +3575,7 @@ void MoqRelayBackend::HandleNamespaceSuffixNotification(
     return;
   }
 
+  if(kind!="video" || !config_.enable_video) return;
   if (!is_done) {
     const auto sub_it = subscriptions_.find(remote_peer);
     if (sub_it != subscriptions_.end()) {
@@ -3359,7 +3650,9 @@ void MoqRelayBackend::HandleOutboundRequestResponseBytes(
         }
         active_track_alias_to_stream_[msg->track_alias] = req_st->stream_id;
         req_st->ok_received = true;
-        if (req_st->kind == OutboundRequestKind::kSubscribeData) {
+        if (req_st->kind == OutboundRequestKind::kSubscribeAudio) {
+          audio_aliases_[msg->track_alias] = req_st->target_track_id;
+        } else if (req_st->kind == OutboundRequestKind::kSubscribeData) {
           downstream_data_alias_ = msg->track_alias;
         } else if (req_st->kind == OutboundRequestKind::kSubscribeVideoLow ||
                    req_st->kind == OutboundRequestKind::kSubscribeVideoHigh) {
@@ -3404,6 +3697,7 @@ void MoqRelayBackend::HandleOutboundRequestResponseBytes(
         break;
       case MoqControlMessageType::kPublishDone:
       case MoqControlMessageType::kRequestError:
+        RemoveAudioSubscription(req_st->stream_id);
         break;
       default:
         break;
@@ -3583,6 +3877,8 @@ void MoqRelayBackend::HandleInboundBidiRequestBytes(
           ok.track_alias = 1;
         } else if (msg->track_name == "video/high") {
           ok.track_alias = 2;
+        } else if (msg->track_name == "audio/opus") {
+          ok.track_alias = kMoqUpstreamAudioTrackAlias;
         } else {
           ok.track_alias = kMoqUpstreamDataTrackAlias;
         }
@@ -3731,7 +4027,7 @@ void MoqRelayBackend::HandleInboundUnidirectionalData(
     const size_t max_uni_buf =
         (st.kind == InboundUniStreamState::Kind::kControl)
             ? (256 * 1024)
-            : (8 * 1024 * 1024);
+            : kMaxUniBufferBytes;
     if (st.buffer.size() + data.size() > max_uni_buf) {
       if (quic_engine_) {
         quic_engine_->Close(kMoqtErrProtocolViolation);
@@ -3857,10 +4153,14 @@ void MoqRelayBackend::HandleInboundUnidirectionalData(
       continue;
     }
 
+    if (audio_aliases_.count(track_alias)) {
+      DeliverAudio(track_alias, sg_obj->payload);
+      continue;
+    }
     if (is_data_track) {
       size_t d_consumed = 0;
       auto data_obj = MoqDataPackager::UnpackObject(sg_obj->payload, &d_consumed);
-      if (data_obj.has_value()) {
+      if (data_obj && d_consumed == sg_obj->payload.size()) {
         DeliverUnpackedDataObject(std::move(*data_obj));
         if (!connected_) {
           return;

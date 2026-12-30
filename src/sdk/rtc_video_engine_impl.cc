@@ -8,6 +8,9 @@
 
 #include "call/webrtc_p2p_backend.h"
 #include "moq/moq_transport.h"
+#if RTC_ENABLE_AUDIO
+#include "modules/audio_coding/audio_pipeline.h"
+#endif
 #include "rtc_base/logging.h"
 
 namespace rtc {
@@ -19,7 +22,7 @@ SimulcastAllocatorConfig MakeSafeAllocatorConfig(const EngineConfig& config,
   const uint32_t min_total = std::max<uint32_t>(30'000, config.min_bitrate_bps);
   const uint32_t max_total = std::max<uint32_t>(min_total, config.max_bitrate_bps);
   const uint32_t low_max =
-      std::clamp<uint32_t>(config.low_layer_max_bps, 60'000, max_total);
+      std::min(max_total, std::max<uint32_t>(config.low_layer_max_bps, 60'000));
   const uint32_t low_min = std::min<uint32_t>(120'000, low_max);
   return SimulcastAllocatorConfig{
       use_simulcast, min_total, low_min, low_max, 400'000, 80'000, max_total};
@@ -31,7 +34,20 @@ std::unique_ptr<RtcVideoEngine> RtcVideoEngine::Create(
     const EngineConfig& config,
     IRtcEventObserver* observer,
     std::shared_ptr<IMoqQuicEngine> custom_moq_quic_engine) {
-  if (config.publish_codec != RTC_CODEC_H264 &&
+  if (!config.enable_video && config.audio.direction == RTC_AUDIO_DISABLED &&
+      !config.enable_datachannel)
+    return nullptr;
+  if (config.audio.direction != RTC_AUDIO_DISABLED) {
+#if RTC_ENABLE_AUDIO
+    if (!ValidAudioConfig(config.audio) ||
+        (config.transport_mode != RTC_TRANSPORT_MODE_WEBRTC_P2P &&
+         (config.audio.codec != RTC_AUDIO_OPUS || config.audio.channels > 2)))
+      return nullptr;
+#else
+    return nullptr;
+#endif
+  }
+  if (config.enable_video && config.publish_codec != RTC_CODEC_H264 &&
       config.publish_codec != RTC_CODEC_H265) {
     RTC_LOG(kError) << "RtcVideoEngine::Create failed: unsupported codec="
                     << static_cast<int>(config.publish_codec);
@@ -103,6 +119,11 @@ RtcVideoEngineImpl::RtcVideoEngineImpl(
     backend_ =
         std::make_unique<WebRtcP2pBackend>(clock_, queues_.get(), config_, this);
   }
+#if RTC_ENABLE_AUDIO
+  if (config_.audio.direction != RTC_AUDIO_DISABLED)
+    audio_ = std::make_unique<AudioPipeline>(config_, backend_.get(), observer_,
+                                             queues_->callback(), &cb_safety_);
+#endif
 }
 
 RtcVideoEngineImpl::~RtcVideoEngineImpl() {
@@ -111,6 +132,9 @@ RtcVideoEngineImpl::~RtcVideoEngineImpl() {
     RTC_DCHECK_RUN_ON(&cb_checker_);
     cb_safety_.flag()->SetNotAlive();
   });
+#if RTC_ENABLE_AUDIO
+  audio_.reset();
+#endif
   backend_.reset();
   queues_->ShutdownAll();
   RTC_LOG(kInfo) << "RtcVideoEngine destroyed cleanly";
@@ -146,11 +170,17 @@ int RtcVideoEngineImpl::LeaveRoom() {
     RTC_LOG(kInfo) << "Leaving session";
     if (backend_) {
       backend_->StopSession();
+#if RTC_ENABLE_AUDIO
+      if (audio_)
+        audio_->Stop();
+#endif
     }
     // 立即使旧会话排入 callback 队列但尚未执行的事件失效，防止残留回调泄漏至下一轮 JoinRoom 会话。
     cb_safety_.Reset(PendingTaskSafetyFlag::CreateDetached());
     {
       std::lock_guard<std::mutex> bwe_lock(bwe_alloc_mu_);
+      rate_allocator_ = SimulcastRateAllocator(
+          MakeSafeAllocatorConfig(config_, use_simulcast_));
       has_last_allocation_ = false;
       last_allocation_ = VideoBitrateAllocation{};
     }
@@ -161,7 +191,107 @@ int RtcVideoEngineImpl::LeaveRoom() {
   return RTC_OK;
 }
 
+int RtcVideoEngineImpl::PushAudioFrame(const rtc_audio_frame_t& frame) {
+#if RTC_ENABLE_AUDIO
+  if (!joined_.load() && !direct_sdp_active_.load())
+    return RTC_ERR_NOT_CONNECTED;
+  if (audio_)
+    return audio_->Push(frame);
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::PullAudioFrame(rtc_audio_frame_t* mix,
+                                       std::vector<rtc_audio_frame_t>* tracks) {
+#if RTC_ENABLE_AUDIO
+  if (!joined_.load() && !direct_sdp_active_.load())
+    return RTC_ERR_NOT_CONNECTED;
+  if (audio_)
+    return audio_->Pull(mix, tracks);
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::SetAudioMuted(bool muted, const std::string& id) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    return audio_->SetGain(id, muted, {});
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::SetAudioVolume(float gain, const std::string& id) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    return audio_->SetGain(id, {}, gain);
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::SetAudioPlayoutDelay(int low, int high) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    return audio_->SetDelay(low, high);
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::SendDtmf(uint8_t event, int duration, int gap) {
+#if RTC_ENABLE_AUDIO
+  if (!joined_.load() && !direct_sdp_active_.load())
+    return RTC_ERR_NOT_CONNECTED;
+  if (audio_)
+    return audio_->Dtmf(event, duration, gap);
+#endif
+  return RTC_ERR_CODEC_UNSUPPORTED;
+}
+
+int RtcVideoEngineImpl::SetAudioSubscription(const std::string& peer,
+                                             rtc_audio_subscription_e mode) {
+  if (peer.empty() || mode < RTC_AUDIO_FOLLOW_VIDEO || mode > RTC_AUDIO_UNSUBSCRIBE)
+    return RTC_ERR_INVALID_ARG;
+  if (!config_.audio.receives())
+    return RTC_ERR_PROTOCOL;
+  return backend_->SetAudioSubscription(peer, mode);
+}
+
+void RtcVideoEngineImpl::OnBackendAudioSendConfig(std::optional<AudioSendConfig> cfg) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    audio_->Configure(cfg);
+#endif
+}
+
+void RtcVideoEngineImpl::OnBackendAudioReset(const std::string& id) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    audio_->Remove(id);
+#endif
+}
+
+void RtcVideoEngineImpl::OnBackendAudioTrack(const std::string& peer, const std::string& id,
+                                             std::optional<AudioFormat> format) {
+  if (!format)
+    OnBackendAudioReset(id);
+  if (observer_)
+    queues_->callback()->PostTask(SafeTask(cb_safety_.flag(), [obs = observer_, peer, id, format] {
+      if (format)
+        obs->OnRemoteAudioTrackPublished(peer, id, format->codec);
+      else
+        obs->OnRemoteAudioTrackUnpublished(peer, id);
+    }));
+}
+
+void RtcVideoEngineImpl::OnBackendAudioPacket(const std::string& peer, const std::string& id,
+                                              AudioPacket p) {
+#if RTC_ENABLE_AUDIO
+  if (audio_)
+    audio_->Receive(peer, id, std::move(p));
+#endif
+}
+
 int RtcVideoEngineImpl::PushVideoFrame(const rtc_encoded_frame_t& frame) {
+  if (!config_.enable_video) return RTC_ERR_PROTOCOL;
   if (frame.data == nullptr || frame.size == 0) {
     return RTC_ERR_INVALID_ARG;
   }
@@ -336,14 +466,18 @@ void RtcVideoEngineImpl::OnBackendConnectionState(rtc_connection_state_e state,
 
 void RtcVideoEngineImpl::OnBackendTargetTransferRate(
     const TargetTransferRate& rate) {
+  if (!config_.enable_video && !config_.audio.sends())
+    return;
   const double raw_loss =
       std::isnan(rate.loss_rate_ratio) ? 0.0 : rate.loss_rate_ratio;
   const double loss = std::clamp(raw_loss, 0.0, 0.45);
   double overhead_ratio = 0.0;
   if (config_.transport_mode == RTC_TRANSPORT_MODE_MOQ ||
       config_.transport_mode == RTC_TRANSPORT_MODE_MOQ_WEBTRANSPORT) {
-    // LOC 封装头 + QUIC 1-RTT 流帧头（约 2.5%）+ ARQ 流重传开销。
-    overhead_ratio = 0.025 + (loss / (1.0 - loss));
+    // 每个视频分片还包括 QUIC 包头、认证标签和流帧头；小对象及帧尾包也占用预算。
+    // 低延迟模式将部分带宽留给控制流和瞬时帧大小波动。
+    const double header_ratio = config_.zero_playout_delay ? 0.08 : 0.045;
+    overhead_ratio = (1.0 + header_ratio) / (1.0 - loss) - 1.0;
   } else {
     // RTP 固定头 + RFC 8285 头部扩展 + RTCP TWCC/RR 反馈开销（约 3.0%）。
     constexpr double kRtpHeaderOverhead = 0.030;
@@ -363,11 +497,38 @@ void RtcVideoEngineImpl::OnBackendTargetTransferRate(
     overhead_ratio = kRtpHeaderOverhead + fec_ratio + rtx_ratio;
   }
 
+  DataRate budget = rate.target_rate;
+#if RTC_ENABLE_AUDIO
+  if (audio_ && config_.audio.sends() && budget.IsFinite()) {
+    budget = DataRate::BitsPerSec(budget.bps() - audio_->Network(budget.bps(), loss));
+  }
+#endif
+  if (!config_.enable_video)
+    return;
+  budget = std::min(budget, rate.video_limit);
   VideoBitrateAllocation alloc;
   bool notify_layers[2] = {false, false};
   {
     std::lock_guard<std::mutex> bwe_lock(bwe_alloc_mu_);
-    alloc = rate_allocator_.Allocate(rate.target_rate, overhead_ratio);
+    alloc = rate_allocator_.Allocate(budget, overhead_ratio);
+    if ((config_.audio.sends() || rate.video_limit.IsFinite()) &&
+        alloc.TotalBitrateBps() > budget.bps()) {
+      uint32_t remaining = static_cast<uint32_t>(budget.bps());
+      for (auto& layer : alloc.layers) {
+        layer.target_bitrate_bps = std::min(remaining, layer.target_bitrate_bps);
+        remaining -= layer.target_bitrate_bps;
+        if (!layer.target_bitrate_bps)
+          layer = {};
+      }
+    }
+    // 对端协商上限和 RTP 熔断优先于本地编码器最低码率。
+    const bool p2p = config_.transport_mode == RTC_TRANSPORT_MODE_WEBRTC_P2P;
+    if (p2p && alloc.layers[1].target_bitrate_bps > rate.target_rate.bps()) {
+      alloc.layers[1].target_bitrate_bps = static_cast<uint32_t>(rate.target_rate.bps());
+      if (rate.target_rate.IsZero()) {
+        alloc.layers[1] = {};
+      }
+    }
     for (int i = 0; i < 2; ++i) {
       if (!use_simulcast_ && i == 0) {
         continue;
@@ -376,11 +537,15 @@ void RtcVideoEngineImpl::OnBackendTargetTransferRate(
       const auto& prev = last_allocation_.layers[i];
       notify_layers[i] =
           !has_last_allocation_ || (cur.active != prev.active) ||
+          ((p2p || config_.audio.sends()) && prev.target_bitrate_bps > budget.bps()) ||
           (cur.target_fps != prev.target_fps) ||
           (std::abs(static_cast<int64_t>(cur.target_bitrate_bps) -
                     static_cast<int64_t>(prev.target_bitrate_bps)) >= 25'000);
+      // 以实际通知过的码率为基准，避免连续小步调整永远达不到通知阈值。
+      if (notify_layers[i]) {
+        last_allocation_.layers[i] = cur;
+      }
     }
-    last_allocation_ = alloc;
     has_last_allocation_ = true;
     for (int i = 0; i < 2; ++i) {
       const SpatialLayer sl =
@@ -455,6 +620,14 @@ void RtcVideoEngineImpl::OnBackendRemoteTrackUnpublished(
 void RtcVideoEngineImpl::OnBackendDecodableFrame(const std::string& peer_id,
                                                  const std::string& track_id,
                                                  EncodedVideoFrame frame) {
+#if RTC_ENABLE_AUDIO
+  if (audio_ && !config_.zero_playout_delay) {
+    const int64_t capture = config_.transport_mode == RTC_TRANSPORT_MODE_WEBRTC_P2P
+                                ? frame.sync_time_us
+                                : frame.capture_time.us();
+    frame.render_time = audio_->VideoRender(peer_id, capture, frame.render_time);
+  }
+#endif
   IRtcEventObserver* const obs = observer_;
   if (obs == nullptr) {
     return;

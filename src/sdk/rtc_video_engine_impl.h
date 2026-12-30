@@ -17,6 +17,8 @@
 
 namespace rtc {
 
+class AudioPipeline;
+
 class RtcVideoEngineImpl final : public RtcVideoEngine,
                                  public ISessionBackendObserver {
  public:
@@ -29,6 +31,18 @@ class RtcVideoEngineImpl final : public RtcVideoEngine,
   int JoinRoom(const std::string& room_id,
                const std::string& local_peer_id) override;
   int LeaveRoom() override;
+  int PushAudioFrame(const rtc_audio_frame_t& frame) override;
+  int PullAudioFrame(rtc_audio_frame_t* mix, std::vector<rtc_audio_frame_t>* tracks) override;
+  int SetAudioSubscription(const std::string& peer_id, rtc_audio_subscription_e mode) override;
+  int SetAudioMuted(bool muted, const std::string& track_id) override;
+  int SetAudioVolume(float gain, const std::string& track_id) override;
+  int SetAudioPlayoutDelay(int min_ms, int max_ms) override;
+  int SendDtmf(uint8_t event, int duration_ms, int gap_ms) override;
+  void OnBackendAudioSendConfig(std::optional<AudioSendConfig>) override;
+  void OnBackendAudioTrack(const std::string&, const std::string&,
+                           std::optional<AudioFormat>) override;
+  void OnBackendAudioPacket(const std::string&, const std::string&, AudioPacket) override;
+  void OnBackendAudioReset(const std::string&) override;
   int PushVideoFrame(const rtc_encoded_frame_t& frame) override;
   int ReportDecodeTime(uint32_t decode_time_us) override;
   int SubscribeTrack(const std::string& remote_track_id,
@@ -96,6 +110,9 @@ class RtcVideoEngineImpl final : public RtcVideoEngine,
   bool has_last_allocation_ = false;
 
   std::unique_ptr<ISessionBackend> backend_;
+#if RTC_ENABLE_AUDIO
+  std::unique_ptr<AudioPipeline> audio_;
+#endif
   std::atomic<bool> joined_{false};
   std::atomic<bool> direct_sdp_active_{false};
   SequenceChecker cb_checker_;

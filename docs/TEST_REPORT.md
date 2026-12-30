@@ -1,6 +1,10 @@
 # RTCSDK 全量测试与弱网拥塞控制实测报告
 
-本文档记录 `RTCSDK`（嵌入式零音频纯视频双模通信 SDK：`WebRTC P2P` + `IETF MoQ`）的全量自动化测试、真实操作系统 UDP 瓶颈拥塞控制实测、IETF RFC 8868 / ITU-T G.1050 标准弱网评测及极限“地狱模式”弱网压力测试结果。
+> 本文保留原有日志对应的历史测量结果。本轮 Linux 双模式验证及其适用范围见[复核记录](SDK_AUDIT_REPORT.md)。
+
+[2.0 音频验证](AUDIO.md#验证方法)记录了发布版及 ASan/UBSan 各 21 项音频测试和 Chromium 三条接收链路。`verify_neteq` 通过[全部 76 条对照轨迹](NETEQ_RESULTS.md)，共 43,085 个 10 ms 播放块。下列历史视频数据不包含音频质量测量。
+
+本文档记录 `RTCSDK` 早期纯视频版本（`WebRTC P2P` + `IETF MoQ`）的全量自动化测试、真实操作系统 UDP 瓶颈拥塞控制实测、IETF RFC 8868 / ITU-T G.1050 标准弱网评测及极限“地狱模式”弱网压力测试结果。
 
 原始控制台完整执行日志归档于 [`docs/test_logs/`](test_logs/) 目录：
 - [`01_unit_e2e_and_examples.log`](test_logs/01_unit_e2e_and_examples.log)：核心单元测试、端到端集成测试与全部 C++17 及浏览器网关/播放器示例自检原始日志。

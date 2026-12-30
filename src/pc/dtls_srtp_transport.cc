@@ -1,6 +1,8 @@
 #include "pc/dtls_srtp_transport.h"
+#include "rtc_video_engine.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <cstring>
 #include <iomanip>
@@ -140,14 +142,14 @@ void SrtpSessionPair::Reset() {
   }
 }
 
-bool SrtpSessionPair::SetupKeys(
-    SrtpCipherProfile profile,
-    ArrayView<const uint8_t> send_master_key_and_salt,
-    ArrayView<const uint8_t> recv_master_key_and_salt) {
+bool SrtpSessionPair::SetupKeys(SrtpCipherProfile profile,
+                                ArrayView<const uint8_t> send_master_key_and_salt,
+                                ArrayView<const uint8_t> recv_master_key_and_salt,
+                                int encrypted_ext) {
   Reset();
 
-  auto init_one = [profile](srtp_t* out_ctx, srtp_ssrc_type_t ssrc_type,
-                            ArrayView<const uint8_t> key_salt) -> bool {
+  auto init_one = [profile, &encrypted_ext](srtp_t* out_ctx, srtp_ssrc_type_t ssrc_type,
+                                            ArrayView<const uint8_t> key_salt) -> bool {
     srtp_policy_t policy{};
     std::memset(&policy, 0, sizeof(policy));
     if (profile == SrtpCipherProfile::kAeadAes128Gcm) {
@@ -162,6 +164,10 @@ bool SrtpSessionPair::SetupKeys(
       }
       srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtp);
       srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
+    }
+    if (encrypted_ext) {
+      policy.enc_xtn_hdr = &encrypted_ext;
+      policy.enc_xtn_hdr_count = 1;
     }
     policy.ssrc.type = ssrc_type;
     policy.ssrc.value = 0;
@@ -393,6 +399,10 @@ DtlsSrtpTransport::~DtlsSrtpTransport() {
   network_queue_->Invoke([this]() {
     RTC_DCHECK_RUN_ON(&net_checker_);
     safety_.flag()->SetNotAlive();
+    if (ssl_ && handshake_complete_.load(std::memory_order_relaxed)) {
+      // 底层使用数据报 BIO，主动发送关闭通知后不阻塞等待对方应答。
+      SSL_shutdown(ssl_);
+    }
     ResetDtlsHandshakeState();
     srtp_.Reset();
     if (ssl_ctx_ != nullptr) {
@@ -418,22 +428,20 @@ void DtlsSrtpTransport::ResetDtlsHandshakeState() {
   handshake_started_at_ = Timestamp::MinusInfinity();
 }
 
-void DtlsSrtpTransport::SetDtlsRoleAndRemoteFingerprint(
-    DtlsRole role,
-    std::string expected_sha256_fp) {
-  network_queue_->PostTask(SafeTask(
-      safety_.flag(),
-      [this, role, fp = std::move(expected_sha256_fp)]() mutable {
-        RTC_DCHECK_RUN_ON(&net_checker_);
-        if (handshake_started_ &&
-            (role_ != role || expected_remote_fingerprint_ != fp)) {
-          ResetDtlsHandshakeState();
-          srtp_.Reset();
-        }
-        role_ = role;
-        expected_remote_fingerprint_ = std::move(fp);
-        StartHandshakeIfReady();
-      }));
+void DtlsSrtpTransport::SetDtlsRoleAndRemoteFingerprint(DtlsRole role,
+                                                        std::string expected_sha256_fp,
+                                                        bool restart) {
+  network_queue_->PostTask(SafeTask(safety_.flag(), [this, role, restart,
+                                                     fp = std::move(expected_sha256_fp)]() mutable {
+    RTC_DCHECK_RUN_ON(&net_checker_);
+    if (handshake_started_ && (restart || role_ != role || expected_remote_fingerprint_ != fp)) {
+      ResetDtlsHandshakeState();
+      srtp_.Reset();
+    }
+    role_ = role;
+    expected_remote_fingerprint_ = std::move(fp);
+    StartHandshakeIfReady();
+  }));
 }
 
 void DtlsSrtpTransport::SetRtpHeaderExtensionMap(
@@ -605,16 +613,20 @@ void DtlsSrtpTransport::ProcessDtlsDatagram(ArrayView<const uint8_t> packet,
       if (n <= 0) {
         const int ssl_err = SSL_get_error(ssl_, n);
         if (ssl_err == SSL_ERROR_ZERO_RETURN || ssl_err == SSL_ERROR_SSL) {
-          RTC_LOG(kWarning) << "DTLS session closed or fatal post-handshake "
-                               "error (ssl_err="
-                            << ssl_err << ")";
+          const bool orderly_close = ssl_err == SSL_ERROR_ZERO_RETURN;
+          if (orderly_close) {
+            // RFC 5246 第 7.2.1 节要求收到关闭通知后回复并停止发送应用数据。
+            SSL_shutdown(ssl_);
+          }
+          expected_remote_fingerprint_.clear();
           ResetDtlsHandshakeState();
           srtp_.Reset();
           if (observer_ != nullptr) {
-            observer_->OnDtlsSrtpError(
-                ssl_err == SSL_ERROR_ZERO_RETURN
-                    ? "DTLS peer sent close_notify"
-                    : "DTLS post-handshake fatal SSL error");
+            if (orderly_close) {
+              observer_->OnDtlsSrtpClosed();
+            } else {
+              observer_->OnDtlsSrtpError("DTLS post-handshake fatal SSL error");
+            }
           }
         }
         break;
@@ -739,8 +751,10 @@ bool DtlsSrtpTransport::ExportAndInstallSrtpKeys() {
   RTC_LOG(kInfo) << "Negotiated DTLS-SRTP profile=" << srtp_prof->name;
   const bool ok =
       (role_ == DtlsRole::kClient)
-          ? srtp_.SetupKeys(cipher, client_key_salt, server_key_salt)
-          : srtp_.SetupKeys(cipher, server_key_salt, client_key_salt);
+          ? srtp_.SetupKeys(cipher, client_key_salt, server_key_salt,
+                            rtp_ext_map_.encrypt_audio_level ? rtp_ext_map_.audio_level_id : 0)
+          : srtp_.SetupKeys(cipher, server_key_salt, client_key_salt,
+                            rtp_ext_map_.encrypt_audio_level ? rtp_ext_map_.audio_level_id : 0);
   OPENSSL_cleanse(material.data(), material.size());
   OPENSSL_cleanse(client_key_salt.data(), client_key_salt.size());
   OPENSSL_cleanse(server_key_salt.data(), server_key_salt.size());
@@ -959,7 +973,61 @@ bool RtpDemuxer::OnRtpPacket(const RtpPacket& packet, Timestamp receive_time) {
   return true;
 }
 
-// ======================= PureVideoSdpDescription 纯视频 SDP 序列化与解析 =======================
+// ======================= PureVideoSdpDescription 音视频 SDP 序列化与解析 =======================
+
+RtpHeaderExtensionMap RtpMediaTrackDesc::ExtensionsFor(bool sending) const {
+  if (sending ? !direction_send : !direction_recv) {
+    return RtpHeaderExtensionMap::Empty();
+  }
+  auto map = ext_map;
+  auto filter = [&](uint8_t& id) {
+    const auto it = ext_directions.find(id);
+    if (it != ext_directions.end() &&
+        (it->second == "inactive" || it->second == (sending ? "recvonly" : "sendonly"))) {
+      id = 0;
+    }
+  };
+  filter(map.absolute_send_time_id);
+  filter(map.mid_id);
+  filter(map.audio_level_id);
+  filter(map.playout_delay_id);
+  filter(map.dependency_descriptor_id);
+  filter(map.transport_sequence_number_id);
+  if (!feedback.count("transport-cc")) {
+    map.transport_sequence_number_id = 0;
+  }
+  return map;
+}
+
+std::vector<SdpMediaLine> PureVideoSdpDescription::ReadMediaLines(std::string_view text) {
+  std::vector<SdpMediaLine> lines;
+  std::istringstream in{std::string(text)};
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line.rfind("m=", 0) == 0) {
+      auto& m = lines.emplace_back();
+      std::istringstream media(line.substr(2));
+      std::string port;
+      media >> m.kind >> port >> m.proto;
+      m.zero_port = port == "0";
+    } else if (!lines.empty()) {
+      auto& m = lines.back();
+      if (line.rfind("a=mid:", 0) == 0) {
+        m.mid = line.substr(6);
+      } else if (line == "a=bundle-only") {
+        m.bundle_only = true;
+      } else if (line == "a=rtcp-mux") {
+        m.rtcp_mux = true;
+      } else if (line == "a=rtcp-mux-only") {
+        m.rtcp_mux_only = true;
+      }
+    }
+  }
+  return lines;
+}
 
 std::string PureVideoSdpDescription::Serialize() const {
   std::ostringstream sdp;
@@ -975,40 +1043,85 @@ std::string PureVideoSdpDescription::Serialize() const {
     for (size_t i = 0; i < video_m_sections.size(); ++i) {
       order.push_back(SdpMediaKind::kVideo);
     }
+    if (audio_m_section)
+      order.push_back(SdpMediaKind::kAudio);
     if (data_m_section.has_value()) {
       order.push_back(SdpMediaKind::kApplication);
     }
   }
 
-  std::vector<std::string> bundle_mids;
-  size_t b_vid_idx = 0;
-  bool b_data_used = false;
-  for (SdpMediaKind kind : order) {
-    if (kind == SdpMediaKind::kVideo && b_vid_idx < video_m_sections.size()) {
-      bundle_mids.push_back(video_m_sections[b_vid_idx++].mid);
-    } else if (kind == SdpMediaKind::kApplication &&
-               data_m_section.has_value() && !b_data_used) {
-      bundle_mids.push_back(data_m_section->mid);
-      b_data_used = true;
+  std::vector<std::string> bundled;
+  for (const auto& mid : bundle_mids) {
+    if ((audio_m_section && audio_m_section->mid == mid) ||
+        (data_m_section && data_m_section->mid == mid) ||
+        std::any_of(video_m_sections.begin(), video_m_sections.end(),
+                    [&](const auto& m) { return m.mid == mid; })) {
+      bundled.push_back(mid);
     }
   }
-  while (b_vid_idx < video_m_sections.size()) {
-    order.push_back(SdpMediaKind::kVideo);
-    bundle_mids.push_back(video_m_sections[b_vid_idx++].mid);
-  }
-  if (data_m_section.has_value() && !b_data_used) {
-    order.push_back(SdpMediaKind::kApplication);
-    bundle_mids.push_back(data_m_section->mid);
-  }
-
-  if (!bundle_mids.empty()) {
+  if (!bundled.empty()) {
     sdp << "a=group:BUNDLE";
-    for (const auto& mid : bundle_mids) {
+    for (const auto& mid : bundled) {
       sdp << " " << mid;
     }
     sdp << "\r\n";
   }
-  sdp << "a=extmap-allow-mixed\r\n";
+  if (extmap_allow_mixed) {
+    sdp << "a=extmap-allow-mixed\r\n";
+  }
+
+  if (!ice_options.empty()) {
+    sdp << "a=ice-options:";
+    for (auto it = ice_options.begin(); it != ice_options.end(); ++it) {
+      sdp << (it == ice_options.begin() ? "" : " ") << *it;
+    }
+    sdp << "\r\n";
+  }
+
+  // RFC 9429 第 5.2.1、5.3.1 节允许将共享属性提升到会话级，供各媒体段继承。
+  const bool shared_transport = bundled.size() > 1;
+  auto write_credentials = [&]() {
+    sdp << "a=ice-ufrag:" << ice_params.ufrag << "\r\n"
+        << "a=ice-pwd:" << ice_params.pwd << "\r\n"
+        << "a=fingerprint:sha-256 " << dtls_fingerprint_sha256 << "\r\n"
+        << "a=setup:" << dtls_setup << "\r\n";
+  };
+  if (shared_transport) {
+    write_credentials();
+  }
+
+  // 单传输模式下，初次提出的附加段只允许捆绑，后续描述沿用已协商的传输。
+  auto is_secondary = [&](const std::string& mid) {
+    return !bundled.empty() && mid != bundled.front() &&
+           std::find(bundled.begin(), bundled.end(), mid) != bundled.end();
+  };
+  auto write_transport = [&](const std::string& mid) {
+    sdp << "c=IN IP4 0.0.0.0\r\na=mid:" << mid << "\r\n";
+    if (is_secondary(mid)) {
+      if (initial_bundle && session_type == "offer") {
+        sdp << "a=bundle-only\r\n";
+      }
+      return;
+    }
+    if (!shared_transport) {
+      write_credentials();
+    }
+    if (!tls_id.empty()) {
+      sdp << "a=tls-id:" << tls_id << "\r\n";
+    }
+    if (!video_m_sections.empty() || audio_m_section || bundle_rtcp_mux) {
+      sdp << "a=rtcp-mux\r\n";
+      if (rtcp_mux_only) {
+        sdp << "a=rtcp-mux-only\r\n";
+      }
+    }
+    for (const auto& c : candidates) {
+      sdp << "a=" << c.ToSdpAttribute() << "\r\n";
+    }
+  };
+  auto port = [&](const std::string& mid) {
+    return session_type == "offer" && initial_bundle && is_secondary(mid) ? 0 : 9;
+  };
 
   std::string wms_streams = "*";
   if (!video_m_sections.empty() && !video_m_sections.front().stream_id.empty()) {
@@ -1025,7 +1138,6 @@ std::string PureVideoSdpDescription::Serialize() const {
   size_t vid_idx = 0;
   size_t rej_idx = 0;
   bool data_emitted = false;
-  size_t emitted_m_count = 0;
   for (SdpMediaKind kind : order) {
     if (kind == SdpMediaKind::kUnsupported) {
       if (rej_idx >= rejected_m_sections.size()) {
@@ -1041,6 +1153,16 @@ std::string PureVideoSdpDescription::Serialize() const {
       }
       continue;
     }
+    if (kind == SdpMediaKind::kAudio && audio_m_section) {
+      const auto& a = *audio_m_section;
+      sdp << "m=audio " << port(a.mid) << " UDP/TLS/RTP/SAVPF";
+      for (int pt : a.pts)
+        sdp << " " << pt;
+      sdp << "\r\n";
+      write_transport(a.mid);
+      sdp << a.Attributes();
+      continue;
+    }
     if (kind == SdpMediaKind::kApplication) {
       if (!data_m_section.has_value() || data_emitted) {
         sdp << "m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n"
@@ -1049,22 +1171,10 @@ std::string PureVideoSdpDescription::Serialize() const {
       }
       data_emitted = true;
       const auto& dm = *data_m_section;
-      sdp << "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
-          << "c=IN IP4 0.0.0.0\r\n"
-          << "a=ice-ufrag:" << ice_params.ufrag << "\r\n"
-          << "a=ice-pwd:" << ice_params.pwd << "\r\n"
-          << "a=ice-options:trickle\r\n"
-          << "a=fingerprint:sha-256 " << dtls_fingerprint_sha256 << "\r\n"
-          << "a=setup:" << dtls_setup << "\r\n"
-          << "a=mid:" << dm.mid << "\r\n"
-          << "a=sctp-port:" << dm.sctp_port << "\r\n"
+      sdp << "m=application " << port(dm.mid) << " UDP/DTLS/SCTP webrtc-datachannel\r\n";
+      write_transport(dm.mid);
+      sdp << "a=sctp-port:" << dm.sctp_port << "\r\n"
           << "a=max-message-size:" << dm.max_message_size << "\r\n";
-      if (emitted_m_count == 0) {
-        for (const auto& c : candidates) {
-          sdp << "a=" << c.ToSdpAttribute() << "\r\n";
-        }
-      }
-      ++emitted_m_count;
       continue;
     }
 
@@ -1075,47 +1185,39 @@ std::string PureVideoSdpDescription::Serialize() const {
       continue;
     }
     const auto& m = video_m_sections[vid_idx++];
-    sdp << "m=video 9 UDP/TLS/RTP/SAVPF " << static_cast<int>(m.video_pt);
+    sdp << "m=video " << port(m.mid) << " UDP/TLS/RTP/SAVPF " << static_cast<int>(m.video_pt);
     if (m.has_rtx) {
       sdp << " " << static_cast<int>(m.rtx_pt);
     }
     if (m.has_flexfec) {
       sdp << " " << static_cast<int>(m.flexfec_pt);
     }
-    sdp << "\r\n"
-        << "c=IN IP4 0.0.0.0\r\n"
-        << "a=rtcp:9 IN IP4 0.0.0.0\r\n"
-        << "a=ice-ufrag:" << ice_params.ufrag << "\r\n"
-        << "a=ice-pwd:" << ice_params.pwd << "\r\n"
-        << "a=ice-options:trickle\r\n"
-        << "a=fingerprint:sha-256 " << dtls_fingerprint_sha256 << "\r\n"
-        << "a=setup:" << dtls_setup << "\r\n"
-        << "a=mid:" << m.mid << "\r\n"
-        << "a=rtcp-mux\r\n"
-        << "a=rtcp-rsize\r\n";
+    sdp << "\r\n";
+    write_transport(m.mid);
+    if (m.rtcp_rsize) {
+      sdp << "a=rtcp-rsize\r\n";
+    }
 
-    if (m.ext_map.transport_sequence_number_id != 0) {
-      sdp << "a=extmap:"
-          << static_cast<int>(m.ext_map.transport_sequence_number_id)
-          << " http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n";
-    }
-    if (m.ext_map.absolute_send_time_id != 0) {
-      sdp << "a=extmap:" << static_cast<int>(m.ext_map.absolute_send_time_id)
-          << " http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n";
-    }
-    if (m.ext_map.mid_id != 0) {
-      sdp << "a=extmap:" << static_cast<int>(m.ext_map.mid_id)
-          << " urn:ietf:params:rtp-hdrext:sdes:mid\r\n";
-    }
-    if (m.ext_map.playout_delay_id != 0) {
-      sdp << "a=extmap:" << static_cast<int>(m.ext_map.playout_delay_id)
-          << " http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n";
-    }
-    if (m.ext_map.dependency_descriptor_id != 0) {
-      sdp << "a=extmap:"
-          << static_cast<int>(m.ext_map.dependency_descriptor_id)
-          << " urn:rtc-sdk:rtp-hdrext:compact-frame-dependency-01\r\n";
-    }
+    auto write_ext = [&](uint8_t id, std::string_view uri) {
+      if (id == 0) {
+        return;
+      }
+      sdp << "a=extmap:" << static_cast<int>(id);
+      const auto direction = m.ext_directions.find(id);
+      if (direction != m.ext_directions.end()) {
+        sdp << "/" << direction->second;
+      }
+      sdp << " " << uri << "\r\n";
+    };
+    write_ext(m.ext_map.transport_sequence_number_id,
+              "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01");
+    write_ext(m.ext_map.absolute_send_time_id,
+              "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time");
+    write_ext(m.ext_map.mid_id, "urn:ietf:params:rtp-hdrext:sdes:mid");
+    write_ext(m.ext_map.playout_delay_id,
+              "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay");
+    write_ext(m.ext_map.dependency_descriptor_id,
+              "urn:rtc-sdk:rtp-hdrext:compact-frame-dependency-01");
 
     if (m.direction_send && m.direction_recv) {
       sdp << "a=sendrecv\r\n";
@@ -1138,14 +1240,12 @@ std::string PureVideoSdpDescription::Serialize() const {
           m.h264_profile_level_id.empty() ? "42e01f" : m.h264_profile_level_id;
       sdp << "a=rtpmap:" << vpt << " H264/90000\r\n"
           << "a=fmtp:" << vpt
-          << " level-asymmetry-allowed=1;packetization-mode=1;profile-level-id="
-          << plid << "\r\n";
+          << " level-asymmetry-allowed=1;packetization-mode="
+          << (m.h264_single_nalu ? 0 : 1) << ";profile-level-id=" << plid << "\r\n";
     }
-    sdp << "a=rtcp-fb:" << vpt << " goog-remb\r\n"
-        << "a=rtcp-fb:" << vpt << " transport-cc\r\n"
-        << "a=rtcp-fb:" << vpt << " ccm fir\r\n"
-        << "a=rtcp-fb:" << vpt << " nack\r\n"
-        << "a=rtcp-fb:" << vpt << " nack pli\r\n";
+    for (const auto& fb : m.feedback) {
+      sdp << "a=rtcp-fb:" << vpt << " " << fb << "\r\n";
+    }
 
     if (m.has_rtx) {
       const int rpt = static_cast<int>(m.rtx_pt);
@@ -1190,26 +1290,22 @@ std::string PureVideoSdpDescription::Serialize() const {
         sdp << "a=ssrc:" << m.flexfec_ssrc << " cname:" << cname << "\r\n";
       }
     }
-
-    if (emitted_m_count == 0) {
-      for (const auto& c : candidates) {
-        sdp << "a=" << c.ToSdpAttribute() << "\r\n";
-      }
-    }
-    ++emitted_m_count;
   }
   return sdp.str();
 }
 
-std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
-    std::string_view sdp_text,
-    VideoCodec preferred_codec) {
+std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(std::string_view sdp_text,
+                                                                      VideoCodec preferred_codec,
+                                                                      bool enable_datachannel,
+                                                                      const AudioConfig* audio,
+                                                                      bool enable_video) {
   struct MSectionCodecScratch {
     std::string proto = "UDP/TLS/RTP/SAVPF";
     std::string first_fmt = "96";
+    std::bitset<128> offered_pts;
+    std::bitset<128> rtx_pts;
     std::vector<uint8_t> h264_pts;
-    std::vector<uint8_t> h264_cb_pts;
-    std::vector<uint8_t> h264_pm1_pts;
+    std::map<uint8_t, std::string> packetization_modes;
     std::map<uint8_t, std::string> pt_to_profile_level_id;
     std::vector<uint8_t> h265_pts;
     std::map<uint8_t, uint8_t> apt_to_rtx_pt;
@@ -1218,6 +1314,9 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     std::map<uint8_t, uint32_t> pt_to_repair_window_us;
     bool has_fid_primary = false;
     bool saw_extmap = false;
+    std::optional<uint32_t> tias_bps;
+    std::optional<uint32_t> as_kbps;
+    std::map<std::string, std::set<std::string>> feedback;
     RtpHeaderExtensionMap parsed_ext_map{0, 0, 0, 0, 0, 0, 0};
   };
 
@@ -1232,40 +1331,65 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
   };
 
   PureVideoSdpDescription out;
+  out.media_lines = ReadMediaLines(sdp_text);
+  out.extmap_allow_mixed = false;
+  out.ice_options.clear();
+  bool session_send = true;
+  bool session_recv = true;
+  MSectionCodecScratch audio_scratch;
+  auto apply_limits = [&](RtpMediaTrackDesc& media, const MSectionCodecScratch& sc) {
+    // RFC 9429 §5.10：媒体级 TIAS 优先，AS 扣除 RTCP 和包头预算。
+    media.max_send_rate = out.session_limit;
+    if (sc.tias_bps)
+      media.max_send_rate = std::min(out.session_limit, DataRate::BitsPerSec(*sc.tias_bps));
+    else if (sc.as_kbps)
+      media.max_send_rate = std::min(out.session_limit,
+                                     DataRate::BitsPerSec(*sc.as_kbps * 950LL - 16000));
+  };
+  std::map<uint8_t, std::string> session_ext_directions;
   std::vector<MSectionCodecScratch> scratches;
   RtpHeaderExtensionMap session_ext_map{0, 0, 0, 0, 0, 0, 0};
   bool saw_session_extmap = false;
   bool saw_any_active_video_m = false;
 
-  // 保护会话级 / 首个被接受 BUNDLE 段的 ICE 与 DTLS 传输参数不被尾部附加媒体段覆盖，
-  // 同时保留被拒 BUNDLE 首段（如浏览器 Audio+Video Offer 中的 m=audio）作为兜底参数来源。
-  bool has_primary_ufrag = false;
-  bool has_primary_pwd = false;
-  bool has_primary_fp = false;
-  bool has_primary_setup = false;
-  std::string fallback_ufrag;
-  std::string fallback_pwd;
-  std::string fallback_fp;
-  std::string fallback_setup;
-  size_t accepted_m_count = 0;
+  // 先按媒体段分别保存传输参数，确定支持的编解码器和 BUNDLE 代表段后再选取。
+  struct TransportAttributes {
+    std::string ufrag;
+    std::string pwd;
+    std::string fingerprint;
+    std::string setup;
+    std::string tls_id;
+    std::vector<std::string> candidates;
+  };
+  TransportAttributes session;
+  std::vector<TransportAttributes> transports(out.media_lines.size());
 
   std::istringstream iss{std::string(sdp_text)};
   std::string line;
   VideoMediaTrackDesc* cur_m = nullptr;
   MSectionCodecScratch* cur_scratch = nullptr;
   RejectedMediaDesc* cur_rejected = nullptr;
-  bool cur_rejected_was_active_in_offer = false;
+  AudioMediaTrackDesc* cur_audio = nullptr;
   bool in_data_m = false;
+  bool require_sctp_port = false;
+  bool saw_sctp_port = false;
+  bool saw_max_message_size = false;
 
-  auto parse_extmap_line = [](std::string_view ext_body,
-                              RtpHeaderExtensionMap* target_map) {
+  auto parse_extmap_line = [](std::string_view ext_body, RtpHeaderExtensionMap* target_map,
+                              std::map<uint8_t, std::string>* directions) {
     const size_t sp = ext_body.find(' ');
     if (sp == std::string_view::npos) {
       return false;
     }
     std::string_view id_part = ext_body.substr(0, sp);
     const size_t slash = id_part.find('/');
+    std::string_view direction;
     if (slash != std::string_view::npos) {
+      direction = id_part.substr(slash + 1);
+      if (direction != "sendonly" && direction != "recvonly" && direction != "sendrecv" &&
+          direction != "inactive") {
+        return false;
+      }
       id_part = id_part.substr(0, slash);
     }
     uint16_t ext_id = 0;
@@ -1276,12 +1400,22 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     while (!uri.empty() && uri.front() == ' ') {
       uri.remove_prefix(1);
     }
+    constexpr std::string_view prefix="urn:ietf:params:rtp-hdrext:encrypt ";
+    const bool encrypted=uri.substr(0,prefix.size())==prefix;
+    if(encrypted) uri.remove_prefix(prefix.size());
     const size_t trailing_sp = uri.find(' ');
+    const bool vad_off = trailing_sp != std::string_view::npos &&
+                         uri.substr(trailing_sp + 1) == "vad=off";
     if (trailing_sp != std::string_view::npos) {
       uri = uri.substr(0, trailing_sp);
     }
 
     const uint8_t eid = static_cast<uint8_t>(ext_id);
+    if (direction.empty()) {
+      directions->erase(eid);
+    } else {
+      (*directions)[eid] = std::string(direction);
+    }
     auto clear_conflicting_id = [eid](RtpHeaderExtensionMap* m) {
       if (m->transport_sequence_number_id == eid) {
         m->transport_sequence_number_id = 0;
@@ -1289,6 +1423,8 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       if (m->absolute_send_time_id == eid) {
         m->absolute_send_time_id = 0;
       }
+      if (m->audio_level_id == eid)
+        m->audio_level_id = 0;
       if (m->mid_id == eid) {
         m->mid_id = 0;
       }
@@ -1306,7 +1442,14 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       }
     };
 
-    if (uri.find("transport-wide-cc-extensions-01") != std::string_view::npos) {
+    if (uri == "urn:ietf:params:rtp-hdrext:ssrc-audio-level") {
+      clear_conflicting_id(target_map);
+      target_map->audio_level_id = eid;
+      target_map->encrypt_audio_level = encrypted;
+      target_map->audio_level_vad = !vad_off;
+    } else if (encrypted)
+      return false;
+    else if (uri.find("transport-wide-cc-extensions-01") != std::string_view::npos) {
       clear_conflicting_id(target_map);
       target_map->transport_sequence_number_id = eid;
     } else if (uri.find("abs-send-time") != std::string_view::npos) {
@@ -1318,8 +1461,7 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     } else if (uri.find("playout-delay") != std::string_view::npos) {
       clear_conflicting_id(target_map);
       target_map->playout_delay_id = eid;
-    } else if (uri.find("compact-frame-dependency-01") !=
-               std::string_view::npos) {
+    } else if (uri.find("compact-frame-dependency-01") != std::string_view::npos) {
       clear_conflicting_id(target_map);
       target_map->dependency_descriptor_id = eid;
     }
@@ -1351,15 +1493,64 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       continue;
     }
 
+    if (out.m_section_order.empty()) {
+      if (line.rfind("a=group:BUNDLE ", 0) == 0) {
+        // 只有一个 ICE/DTLS 传输，不能把多个独立分组拼成一个。
+        if (!out.bundle_mids.empty()) {
+          return std::nullopt;
+        }
+        std::istringstream group(line.substr(15));
+        std::string mid;
+        while (group >> mid) {
+          out.bundle_mids.push_back(mid);
+        }
+        continue;
+      }
+      if (line == "a=sendrecv" || line == "a=sendonly" || line == "a=recvonly" ||
+          line == "a=inactive") {
+        session_send = line == "a=sendrecv" || line == "a=sendonly";
+        session_recv = line == "a=sendrecv" || line == "a=recvonly";
+        continue;
+      }
+    }
+    if (line.rfind("a=ice-options:", 0) == 0) {
+      std::istringstream options(line.substr(14));
+      std::string option;
+      while (options >> option) {
+        if (option == "trickle" || option == "ice2") {
+          out.ice_options.insert(option);
+        }
+      }
+      continue;
+    }
+    if (line == "a=extmap-allow-mixed") {
+      out.extmap_allow_mixed = true;
+      continue;
+    }
+    if (line.rfind("m=", 0) == 0) {
+      cur_audio = nullptr;
+      const auto& entry = out.media_lines[out.m_section_order.size()];
+      if ((entry.bundle_only &&
+           (!entry.zero_port || std::find(out.bundle_mids.begin(), out.bundle_mids.end(),
+                                          entry.mid) == out.bundle_mids.end())) ||
+          (entry.rtcp_mux_only && !entry.rtcp_mux)) {
+        return std::nullopt;
+      }
+    }
     if (line.rfind("m=video ", 0) == 0) {
       in_data_m = false;
       cur_rejected = nullptr;
-      cur_rejected_was_active_in_offer = false;
       std::istringstream vms(line.substr(8));
       std::string port_tok;
       std::string proto_tok;
       std::string fmt_tok;
-      if ((vms >> port_tok >> proto_tok >> fmt_tok) && port_tok == "0") {
+      uint16_t port = 0;
+      if (!(vms >> port_tok >> proto_tok >> fmt_tok) ||
+          !ParseUint16(port_tok, &port)) {
+        return std::nullopt;
+      }
+      if (!enable_video || (port == 0 && !out.media_lines[out.m_section_order.size()].bundle_only) ||
+          proto_tok != "UDP/TLS/RTP/SAVPF") {
         cur_m = nullptr;
         cur_scratch = nullptr;
         out.m_section_order.push_back(SdpMediaKind::kUnsupported);
@@ -1369,11 +1560,12 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
         continue;
       }
       saw_any_active_video_m = true;
-      ++accepted_m_count;
       out.m_section_order.push_back(SdpMediaKind::kVideo);
       out.video_m_sections.emplace_back();
       scratches.emplace_back();
       cur_m = &out.video_m_sections.back();
+      cur_m->rtcp_rsize = false;
+      cur_m->ext_directions = session_ext_directions;
       cur_scratch = &scratches.back();
       if (saw_session_extmap) {
         // RFC 8285 第 5 节：媒体段默认继承会话级 a=extmap 映射，并允许媒体级同名或同 ID 属性覆写。
@@ -1383,19 +1575,26 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       if (!proto_tok.empty()) {
         cur_scratch->proto = proto_tok;
       }
-      if (!fmt_tok.empty()) {
-        cur_scratch->first_fmt = fmt_tok;
-      }
-      // RFC 3264 第 5.1 节：若未显式声明方向属性，默认方向为 sendrecv。
-      cur_m->direction_send = true;
-      cur_m->direction_recv = true;
+      cur_scratch->first_fmt = fmt_tok;
+      do {
+        uint16_t pt = 0;
+        if (!ParseUint16(fmt_tok, &pt) || pt > 127) {
+          return std::nullopt;
+        }
+        // RFC 5761 第 4 节：复用端口时避开可能与 RTCP 混淆的负载类型。
+        if (pt < 64 || pt > 95) {
+          cur_scratch->offered_pts.set(pt);
+        }
+      } while (vms >> fmt_tok);
+      // 媒体段继承会话方向，段内显式属性优先。
+      cur_m->direction_send = session_send;
+      cur_m->direction_recv = session_recv;
       continue;
     }
     if (line.rfind("m=application ", 0) == 0) {
       cur_m = nullptr;
       cur_scratch = nullptr;
       cur_rejected = nullptr;
-      cur_rejected_was_active_in_offer = false;
       in_data_m = false;
       // 解析 RFC 8841 `m=application <port> UDP/DTLS/SCTP webrtc-datachannel`
       // 及旧版草案 `m=application <port> DTLS/SCTP <sctp-port>`。
@@ -1403,20 +1602,24 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       std::string port_tok;
       std::string proto_tok;
       std::string fmt_tok;
-      if ((ms >> port_tok >> proto_tok >> fmt_tok) && port_tok != "0") {
+      uint16_t port = 0;
+      if ((ms >> port_tok >> proto_tok >> fmt_tok) && ParseUint16(port_tok, &port) &&
+          (port > 0 || out.media_lines[out.m_section_order.size()].bundle_only)) {
         std::string proto_upper = proto_tok;
         std::transform(proto_upper.begin(), proto_upper.end(),
                        proto_upper.begin(), [](unsigned char c) {
                          return static_cast<char>(std::toupper(c));
                        });
-        if (proto_upper.find("SCTP") != std::string::npos &&
-            !out.data_m_section.has_value()) {
-          ++accepted_m_count;
+        uint16_t legacy_port = 0;
+        const bool legacy = proto_upper == "DTLS/SCTP" &&
+                            ParseUint16(fmt_tok, &legacy_port) && legacy_port > 0;
+        const bool modern = proto_upper == "UDP/DTLS/SCTP" &&
+                            fmt_tok == "webrtc-datachannel";
+        if (enable_datachannel && (legacy || modern) && !out.data_m_section.has_value()) {
           DataChannelMediaDesc ddesc;
-          uint16_t legacy_port = 0;
-          if (ParseUint16(fmt_tok, &legacy_port) && legacy_port > 0) {
-            ddesc.sctp_port = legacy_port;
-          }
+          require_sctp_port = modern;
+          ddesc.sctp_port = legacy_port;
+          ddesc.max_message_size = 65536;  // RFC 8841 第 6 节的接收缺省值。
           out.data_m_section = ddesc;
           out.m_section_order.push_back(SdpMediaKind::kApplication);
           in_data_m = true;
@@ -1430,11 +1633,10 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
                             fmt_tok.empty() ? "webrtc-datachannel" : fmt_tok,
                             ""});
       cur_rejected = &out.rejected_m_sections.back();
-      cur_rejected_was_active_in_offer = (port_tok != "0");
       continue;
     }
     if (line.rfind("m=", 0) == 0) {
-      // 记录非视频/非数据通道的 m= 媒体段（如音频段），在 Answer 中按 RFC 3264 输出端口 0 拒绝行。
+      // 其余媒体段按原顺序保留，不支持的段用零端口拒绝。
       cur_m = nullptr;
       cur_scratch = nullptr;
       in_data_m = false;
@@ -1444,102 +1646,117 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       std::string proto_tok;
       std::string fmt_tok;
       oms >> kind_tok >> port_tok >> proto_tok >> fmt_tok;
+      const auto& entry = out.media_lines[out.m_section_order.size()];
+      if (kind_tok == "audio" && audio && audio->direction != RTC_AUDIO_DISABLED &&
+          !out.audio_m_section && proto_tok == "UDP/TLS/RTP/SAVPF" &&
+          (!entry.zero_port || entry.bundle_only)) {
+        cur_rejected = nullptr;
+        cur_audio = &out.audio_m_section.emplace();
+        cur_scratch = &audio_scratch;
+        cur_audio->mid = entry.mid;
+        cur_audio->direction_send = session_send;
+        cur_audio->direction_recv = session_recv;
+        cur_audio->rtcp_rsize = false;
+        cur_audio->ext_map = session_ext_map;
+        cur_audio->ext_directions = session_ext_directions;
+        cur_audio->feedback.clear();
+        cur_audio->packet_ms = audio->packet_ms;
+        do {
+          uint16_t pt = 0;
+          if (!ParseUint16(fmt_tok, &pt) || pt > 127)
+            return std::nullopt;
+          cur_audio->pts.push_back(pt);
+        } while (oms >> fmt_tok);
+        out.m_section_order.push_back(SdpMediaKind::kAudio);
+        continue;
+      }
       out.m_section_order.push_back(SdpMediaKind::kUnsupported);
       out.rejected_m_sections.push_back(RejectedMediaDesc{
           kind_tok.empty() ? "audio" : kind_tok,
           proto_tok.empty() ? "UDP/TLS/RTP/SAVPF" : proto_tok,
           fmt_tok.empty() ? "0" : fmt_tok, ""});
       cur_rejected = &out.rejected_m_sections.back();
-      cur_rejected_was_active_in_offer = (port_tok != "0");
       continue;
     }
 
-    if (cur_rejected != nullptr) {
-      if (line.rfind("a=mid:", 0) == 0) {
-        cur_rejected->mid = trim_ws(std::string_view(line).substr(6));
-      } else if (cur_rejected_was_active_in_offer) {
-        // RFC 8843 BUNDLE：浏览器常将全部 ICE 候选及共享传输属性置于首个 m=audio 段内！
-        if (line.rfind("a=candidate:", 0) == 0) {
-          record_candidate_line(line);
-        } else if (line.rfind("a=ice-ufrag:", 0) == 0 && fallback_ufrag.empty()) {
-          fallback_ufrag = trim_ws(std::string_view(line).substr(12));
-        } else if (line.rfind("a=ice-pwd:", 0) == 0 && fallback_pwd.empty()) {
-          fallback_pwd = trim_ws(std::string_view(line).substr(10));
-        } else if (line.rfind("a=fingerprint:", 0) == 0 && fallback_fp.empty()) {
-          const size_t sp = line.find(' ', 14);
-          if (sp != std::string::npos) {
-            std::string hash_alg = line.substr(14, sp - 14);
-            std::transform(hash_alg.begin(), hash_alg.end(), hash_alg.begin(),
-                           [](unsigned char c) {
-                             return static_cast<char>(std::tolower(c));
-                           });
-            if (hash_alg == "sha-256") {
-              fallback_fp = trim_ws(std::string_view(line).substr(sp + 1));
-            }
-          }
-        } else if (line.rfind("a=setup:", 0) == 0 && fallback_setup.empty()) {
-          fallback_setup = trim_ws(std::string_view(line).substr(8));
-        }
+    const size_t count = out.m_section_order.size();
+    auto& transport = count == 0 ? session : transports[count - 1];
+    if (line.rfind("b=", 0) == 0) {
+      const auto colon = line.find(':', 2);
+      uint32_t value = 0;
+      if (colon == std::string::npos || colon == 2 ||
+          !ParseUint32(trim_ws(std::string_view(line).substr(colon + 1)), &value)) {
+        return std::nullopt;
       }
-      continue;
-    }
-
-    const bool allow_transport_update = (accepted_m_count <= 1);
-    if (line == "a=ice-lite") {
+      const auto type = std::string_view(line).substr(2, colon - 2);
+      if (count == 0 && type == "CT") {
+        out.session_limit = DataRate::KilobitsPerSec(value);
+      } else if (type == "RS" || type == "RR") {
+        RtcpBandwidth* rtcp = !count ? &out.session_rtcp : cur_audio ? &cur_audio->rtcp
+                                                               : cur_m ? &cur_m->rtcp : nullptr;
+        if (rtcp)
+          (type == "RS" ? rtcp->sender_bps : rtcp->receiver_bps) = value;
+      } else if (cur_scratch && type == "TIAS") {
+        cur_scratch->tias_bps = value;
+      } else if (cur_scratch && type == "AS") {
+        cur_scratch->as_kbps = value;
+      }
+    } else if (line.rfind("a=tls-id:", 0) == 0 && count != 0) {
+      const auto id = trim_ws(std::string_view(line).substr(9));
+      if (id.size() < 20 || id.size() > 255 ||
+          id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                               "0123456789+/-_") != std::string::npos) {
+        return std::nullopt;
+      }
+      transport.tls_id = id;
+    } else if (line == "a=ice-lite" && count == 0) {
       out.ice_params.ice_lite = true;
     } else if (line.rfind("a=ice-ufrag:", 0) == 0) {
-      const std::string val = trim_ws(std::string_view(line).substr(12));
-      if (!val.empty() && (!has_primary_ufrag || allow_transport_update)) {
-        out.ice_params.ufrag = val;
-        has_primary_ufrag = true;
-      }
+      transport.ufrag = trim_ws(std::string_view(line).substr(12));
     } else if (line.rfind("a=ice-pwd:", 0) == 0) {
-      const std::string val = trim_ws(std::string_view(line).substr(10));
-      if (!val.empty() && (!has_primary_pwd || allow_transport_update)) {
-        out.ice_params.pwd = val;
-        has_primary_pwd = true;
-      }
+      transport.pwd = trim_ws(std::string_view(line).substr(10));
     } else if (line.rfind("a=fingerprint:", 0) == 0) {
       const size_t sp = line.find(' ', 14);
       if (sp != std::string::npos) {
         std::string hash_alg = line.substr(14, sp - 14);
         std::transform(hash_alg.begin(), hash_alg.end(), hash_alg.begin(),
-                       [](unsigned char c) {
-                         return static_cast<char>(std::tolower(c));
-                       });
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (hash_alg == "sha-256") {
-          const std::string fp_val =
-              trim_ws(std::string_view(line).substr(sp + 1));
-          if (!fp_val.empty() && (!has_primary_fp || allow_transport_update)) {
-            out.dtls_fingerprint_sha256 = fp_val;
-            has_primary_fp = true;
-          }
+          transport.fingerprint = trim_ws(std::string_view(line).substr(sp + 1));
         }
       }
     } else if (line.rfind("a=setup:", 0) == 0) {
-      const std::string val = trim_ws(std::string_view(line).substr(8));
-      if (!val.empty() && (!has_primary_setup || allow_transport_update)) {
-        out.dtls_setup = val;
-        has_primary_setup = true;
+      transport.setup = trim_ws(std::string_view(line).substr(8));
+    } else if (line.rfind("a=candidate:", 0) == 0 && count != 0) {
+      transport.candidates.push_back(line);
+    } else if (cur_audio) {
+      if (line.rfind("a=extmap:", 0) == 0)
+        parse_extmap_line(std::string_view(line).substr(9), &cur_audio->ext_map,
+                          &cur_audio->ext_directions);
+      else
+        cur_audio->ParseAttribute(line);
+    } else if (cur_rejected) {
+      if (line.rfind("a=mid:", 0) == 0) {
+        cur_rejected->mid = trim_ws(std::string_view(line).substr(6));
       }
-    } else if (line.rfind("a=candidate:", 0) == 0) {
-      record_candidate_line(line);
-    } else if (line.rfind("a=extmap:", 0) == 0 && cur_m == nullptr &&
-               !in_data_m) {
-      if (parse_extmap_line(std::string_view(line).substr(9),
-                            &session_ext_map)) {
+    } else if (line.rfind("a=extmap:", 0) == 0 && cur_m == nullptr && !in_data_m) {
+      if (parse_extmap_line(std::string_view(line).substr(9), &session_ext_map,
+                            &session_ext_directions)) {
         saw_session_extmap = true;
       }
     } else if (in_data_m && out.data_m_section.has_value()) {
       if (line.rfind("a=mid:", 0) == 0) {
         out.data_m_section->mid = trim_ws(std::string_view(line).substr(6));
       } else if (line.rfind("a=sctp-port:", 0) == 0) {
-        uint16_t sp = 5000;
-        if (ParseUint16(trim_ws(std::string_view(line).substr(12)), &sp) &&
-            sp > 0) {
-          out.data_m_section->sctp_port = sp;
+        const std::string value = trim_ws(std::string_view(line).substr(12));
+        uint16_t sp = 0;
+        if (saw_sctp_port || (value.size() > 1 && value[0] == '0') ||
+            !ParseUint16(value, &sp)) {
+          return std::nullopt;
         }
-      } else if (line.rfind("a=sctpmap:", 0) == 0) {
+        saw_sctp_port = true;
+        out.data_m_section->sctp_port = sp;
+      } else if (!require_sctp_port && line.rfind("a=sctpmap:", 0) == 0) {
         const std::string_view rest = std::string_view(line).substr(10);
         const size_t space = rest.find(' ');
         const std::string_view port_part =
@@ -1550,10 +1767,13 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
         }
       } else if (line.rfind("a=max-message-size:", 0) == 0) {
         // RFC 8841 §6：max-message-size=0 为合法值，代表不限制最大消息字节数。
-        uint32_t mms = 262144;
-        if (ParseUint32(trim_ws(std::string_view(line).substr(19)), &mms)) {
-          out.data_m_section->max_message_size = mms;
+        uint32_t mms = 0;
+        if (saw_max_message_size ||
+            !ParseUint32(trim_ws(std::string_view(line).substr(19)), &mms)) {
+          return std::nullopt;
         }
+        saw_max_message_size = true;
+        out.data_m_section->max_message_size = mms;
       }
     } else if (cur_m != nullptr && cur_scratch != nullptr) {
       if (line.rfind("a=mid:", 0) == 0) {
@@ -1570,12 +1790,22 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       } else if (line == "a=inactive") {
         cur_m->direction_send = false;
         cur_m->direction_recv = false;
+      } else if (line == "a=rtcp-rsize") {
+        cur_m->rtcp_rsize = true;
+      } else if (line.rfind("a=rtcp-fb:", 0) == 0) {
+        const size_t sp = line.find(' ', 10);
+        if (sp != std::string::npos) {
+          const auto parameter = trim_ws(std::string_view(line).substr(sp + 1));
+          if (cur_m->feedback.count(parameter) || parameter.rfind("trr-int ", 0) == 0) {
+            cur_scratch->feedback[line.substr(10, sp - 10)].insert(parameter);
+          }
+        }
       } else if (line.rfind("a=msid:", 0) == 0) {
         std::istringstream ms(line.substr(7));
         ms >> cur_m->stream_id >> cur_m->track_id;
       } else if (line.rfind("a=extmap:", 0) == 0) {
-        if (parse_extmap_line(std::string_view(line).substr(9),
-                              &cur_scratch->parsed_ext_map)) {
+        if (parse_extmap_line(std::string_view(line).substr(9), &cur_scratch->parsed_ext_map,
+                              &cur_m->ext_directions)) {
           cur_scratch->saw_extmap = true;
         }
       } else if (line.rfind("a=rtpmap:", 0) == 0) {
@@ -1584,20 +1814,25 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
         uint16_t pt = 0;
         if (sp != std::string_view::npos &&
             ParseUint16(rest.substr(0, sp), &pt) && pt <= 127) {
-          std::string codec_part(rest.substr(sp + 1));
+          if (!cur_scratch->offered_pts.test(pt)) {
+            continue;
+          }
+          std::string codec_part = trim_ws(rest.substr(sp + 1));
           std::transform(codec_part.begin(), codec_part.end(),
                          codec_part.begin(), [](unsigned char c) {
                            return static_cast<char>(std::toupper(c));
                          });
-          if (codec_part.rfind("H264/90000", 0) == 0) {
+          if (codec_part == "H264/90000") {
             cur_scratch->h264_pts.push_back(static_cast<uint8_t>(pt));
-          } else if (codec_part.rfind("H265/90000", 0) == 0 ||
-                     codec_part.rfind("HEVC/90000", 0) == 0) {
+          } else if (codec_part == "H265/90000" ||
+                     codec_part == "HEVC/90000") {
             cur_scratch->h265_pts.push_back(static_cast<uint8_t>(pt));
-          } else if (codec_part.rfind("FLEXFEC/90000", 0) == 0) {
+          } else if (codec_part == "RTX/90000") {
+            cur_scratch->rtx_pts.set(pt);
+          } else if (codec_part == "FLEXFEC/90000") {
             cur_scratch->flexfec_pt = static_cast<uint8_t>(pt);
             cur_scratch->flexfec_subtype = "flexfec";
-          } else if (codec_part.rfind("FLEXFEC-03/90000", 0) == 0) {
+          } else if (codec_part == "FLEXFEC-03/90000") {
             if (!cur_scratch->flexfec_pt.has_value()) {
               cur_scratch->flexfec_pt = static_cast<uint8_t>(pt);
               cur_scratch->flexfec_subtype = "flexfec-03";
@@ -1610,62 +1845,40 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
         uint16_t pt = 0;
         if (sp != std::string_view::npos &&
             ParseUint16(rest.substr(0, sp), &pt) && pt <= 127) {
-          const std::string_view params = rest.substr(sp + 1);
-          const size_t apt_pos = params.find("apt=");
-          if (apt_pos != std::string_view::npos) {
-            std::string_view apt_val = params.substr(apt_pos + 4);
-            const size_t semi = apt_val.find(';');
-            if (semi != std::string_view::npos) {
-              apt_val = apt_val.substr(0, semi);
-            }
-            uint16_t assoc_pt = 0;
-            if (ParseUint16(trim_ws(apt_val), &assoc_pt) && assoc_pt <= 127) {
-              cur_scratch->apt_to_rtx_pt[static_cast<uint8_t>(assoc_pt)] =
-                  static_cast<uint8_t>(pt);
-            }
+          if (!cur_scratch->offered_pts.test(pt)) {
+            continue;
           }
-          const size_t rw_pos = params.find("repair-window=");
-          if (rw_pos != std::string_view::npos) {
-            std::string_view rw_val = params.substr(rw_pos + 14);
-            const size_t semi = rw_val.find(';');
-            if (semi != std::string_view::npos) {
-              rw_val = rw_val.substr(0, semi);
+          // 独立解析分号分隔的参数，避免将 x-apt 或 mode=10 误认为精确匹配。
+          const auto payload_type = static_cast<uint8_t>(pt);
+          std::istringstream params{std::string(rest.substr(sp + 1))};
+          std::string param;
+          while (std::getline(params, param, ';')) {
+            const auto eq = param.find('=');
+            if (eq == std::string::npos) {
+              continue;
             }
-            uint32_t rw_us = 0;
-            if (ParseUint32(trim_ws(rw_val), &rw_us) && rw_us > 0) {
-              cur_scratch->pt_to_repair_window_us[static_cast<uint8_t>(pt)] =
-                  rw_us;
-            }
-          }
-          std::string lower_params(params);
-          std::transform(lower_params.begin(), lower_params.end(),
-                         lower_params.begin(), [](unsigned char c) {
-                           return static_cast<char>(std::tolower(c));
-                         });
-          const size_t plid_pos = lower_params.find("profile-level-id=");
-          if (plid_pos != std::string::npos) {
-            std::string_view plid_sv =
-                std::string_view(lower_params).substr(plid_pos + 17);
-            const size_t semi = plid_sv.find_first_of("; \t");
-            if (semi != std::string_view::npos) {
-              plid_sv = plid_sv.substr(0, semi);
-            }
-            if (plid_sv.size() == 6 &&
-                std::all_of(plid_sv.begin(), plid_sv.end(),
-                            [](unsigned char c) { return std::isxdigit(c); })) {
-              cur_scratch->pt_to_profile_level_id[static_cast<uint8_t>(pt)] =
-                  std::string(plid_sv);
-            }
-          }
-          const bool has_pm1 =
-              lower_params.find("packetization-mode=1") != std::string::npos;
-          if (has_pm1) {
-            cur_scratch->h264_pm1_pts.push_back(static_cast<uint8_t>(pt));
-            if (lower_params.find("42e0") != std::string::npos ||
-                lower_params.find("4200") != std::string::npos ||
-                lower_params.find("4280") != std::string::npos ||
-                lower_params.find("42c0") != std::string::npos) {
-              cur_scratch->h264_cb_pts.push_back(static_cast<uint8_t>(pt));
+            std::transform(param.begin(), param.end(), param.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            const auto name = trim_ws(std::string_view(param).substr(0, eq));
+            const auto value = trim_ws(std::string_view(param).substr(eq + 1));
+            if (name == "apt") {
+              uint16_t assoc = 0;
+              if (ParseUint16(value, &assoc) && assoc <= 127 && assoc != pt) {
+                cur_scratch->apt_to_rtx_pt[static_cast<uint8_t>(assoc)] =
+                    payload_type;
+              }
+            } else if (name == "repair-window") {
+              uint32_t rw = 0;
+              if (ParseUint32(value, &rw) && rw > 0) {
+                cur_scratch->pt_to_repair_window_us[payload_type] = rw;
+              }
+            } else if (name == "profile-level-id" && value.size() == 6 &&
+                       std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                         return std::isxdigit(c);
+                       })) {
+              cur_scratch->pt_to_profile_level_id[payload_type] = value;
+            } else if (name == "packetization-mode") {
+              cur_scratch->packetization_modes[payload_type] = value;
             }
           }
         }
@@ -1698,17 +1911,8 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     }
   }
 
-  if (out.ice_params.ufrag.empty() && !fallback_ufrag.empty()) {
-    out.ice_params.ufrag = fallback_ufrag;
-  }
-  if (out.ice_params.pwd.empty() && !fallback_pwd.empty()) {
-    out.ice_params.pwd = fallback_pwd;
-  }
-  if (out.dtls_fingerprint_sha256.empty() && !fallback_fp.empty()) {
-    out.dtls_fingerprint_sha256 = fallback_fp;
-  }
-  if (!has_primary_setup && !fallback_setup.empty()) {
-    out.dtls_setup = fallback_setup;
+  if (require_sctp_port && !saw_sctp_port) {
+    return std::nullopt;
   }
 
   // 过滤无 H.264/H.265 负载类型的 m=video 段（如纯 VP8/VP9/AV1 视频段），绝不凭空伪造 PT=96 H.264！
@@ -1729,10 +1933,49 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       rebuilt_order.push_back(SdpMediaKind::kApplication);
       continue;
     }
+    if (kind == SdpMediaKind::kAudio) {
+      auto& a = *out.audio_m_section;
+      if (!a.ValidRtxMapping())
+        return std::nullopt;
+      apply_limits(a, audio_scratch);
+      if (a.Select(*audio))
+        rebuilt_order.push_back(kind);
+      else {
+        rebuilt_order.push_back(SdpMediaKind::kUnsupported);
+        rebuilt_rejected.push_back(
+            {"audio", "UDP/TLS/RTP/SAVPF", std::to_string(a.pts.front()), a.mid});
+        out.audio_m_section.reset();
+      }
+      continue;
+    }
     const size_t vi = orig_vid_idx++;
     auto& m = out.video_m_sections[vi];
     const auto& sc = scratches[vi];
-    if (sc.h264_pts.empty() && sc.h265_pts.empty()) {
+    apply_limits(m, sc);
+    for (const auto& [apt, rtx] : sc.apt_to_rtx_pt)
+      if (sc.rtx_pts.test(rtx) && (!sc.offered_pts.test(apt) || sc.rtx_pts.test(apt)))
+        return std::nullopt;
+    // RFC 6184 第 8.1 节：未提供打包模式时只允许单 NAL，模式 2 不受支持。
+    std::optional<uint8_t> chosen_h264_pt;
+    int best_score = -1;
+    for (uint8_t pt : sc.h264_pts) {
+      const auto mode = sc.packetization_modes.find(pt);
+      if (mode != sc.packetization_modes.end() &&
+          mode->second != "0" && mode->second != "1") {
+        continue;
+      }
+      const bool single = mode == sc.packetization_modes.end() || mode->second == "0";
+      const auto profile = sc.pt_to_profile_level_id.find(pt);
+      const bool baseline = profile != sc.pt_to_profile_level_id.end() &&
+                            profile->second.compare(0, 2, "42") == 0;
+      const int score = single ? 0 : (baseline ? 2 : 1);
+      if (score > best_score) {
+        best_score = score;
+        chosen_h264_pt = pt;
+        m.h264_single_nalu = single;
+      }
+    }
+    if (!chosen_h264_pt && sc.h265_pts.empty()) {
       rebuilt_order.push_back(SdpMediaKind::kUnsupported);
       rebuilt_rejected.push_back(
           RejectedMediaDesc{"video", sc.proto, sc.first_fmt, m.mid});
@@ -1750,26 +1993,9 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
     if (preferred_codec == VideoCodec::kH265 && !sc.h265_pts.empty()) {
       m.codec = VideoCodec::kH265;
       m.video_pt = sc.h265_pts.front();
-    } else if (!sc.h264_pts.empty()) {
+    } else if (chosen_h264_pt) {
       m.codec = VideoCodec::kH264;
-      std::optional<uint8_t> chosen_h264_pt;
-      for (uint8_t cand_pt : sc.h264_cb_pts) {
-        if (std::find(sc.h264_pts.begin(), sc.h264_pts.end(), cand_pt) !=
-            sc.h264_pts.end()) {
-          chosen_h264_pt = cand_pt;
-          break;
-        }
-      }
-      if (!chosen_h264_pt.has_value()) {
-        for (uint8_t cand_pt : sc.h264_pm1_pts) {
-          if (std::find(sc.h264_pts.begin(), sc.h264_pts.end(), cand_pt) !=
-              sc.h264_pts.end()) {
-            chosen_h264_pt = cand_pt;
-            break;
-          }
-        }
-      }
-      m.video_pt = chosen_h264_pt.value_or(sc.h264_pts.front());
+      m.video_pt = *chosen_h264_pt;
       const auto plid_it = sc.pt_to_profile_level_id.find(m.video_pt);
       if (plid_it != sc.pt_to_profile_level_id.end()) {
         m.h264_profile_level_id = plid_it->second;
@@ -1779,8 +2005,22 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
       m.video_pt = sc.h265_pts.front();
     }
 
+    m.feedback.clear();
+    for (const auto& [target, parameters] : sc.feedback) {
+      if (target == "*" || target == std::to_string(m.video_pt)) {
+        for (const auto& parameter : parameters) {
+          uint32_t interval = 0;
+          if (parameter.rfind("trr-int ", 0) == 0) {
+            if (ParseUint32(parameter.substr(8), &interval))
+              m.rtcp.trr_int_ms = std::max(m.rtcp.trr_int_ms, interval);
+          } else {
+            m.feedback.insert(parameter);
+          }
+        }
+      }
+    }
     const auto rtx_it = sc.apt_to_rtx_pt.find(m.video_pt);
-    if (rtx_it != sc.apt_to_rtx_pt.end()) {
+    if (rtx_it != sc.apt_to_rtx_pt.end() && sc.rtx_pts.test(rtx_it->second)) {
       m.has_rtx = true;
       m.rtx_pt = rtx_it->second;
     } else {
@@ -1806,10 +2046,57 @@ std::optional<PureVideoSdpDescription> PureVideoSdpDescription::Parse(
   out.m_section_order = std::move(rebuilt_order);
   out.rejected_m_sections = std::move(rebuilt_rejected);
 
-  if (saw_any_active_video_m && out.video_m_sections.empty()) {
+  if (saw_any_active_video_m && out.video_m_sections.empty() && !out.audio_m_section &&
+      !out.data_m_section) {
     return std::nullopt;
   }
-  if (out.ice_params.ufrag.empty() && out.video_m_sections.empty() &&
+
+  // 单传输模式优先使用首个可用媒体段所在组的代表段。
+  const auto& order = out.m_section_order;
+  auto position = [&](SdpMediaKind kind) {
+    return static_cast<size_t>(std::find(order.begin(), order.end(), kind) - order.begin());
+  };
+  const size_t video = position(SdpMediaKind::kVideo);
+  const size_t data = position(SdpMediaKind::kApplication);
+  const auto sound = position(SdpMediaKind::kAudio);
+  size_t selected = std::min({video, data, sound});
+  if (selected < order.size()) {
+    const auto& group = out.bundle_mids;
+    const auto bundled = [&](size_t i) {
+      return i < order.size() &&
+             std::find(group.begin(), group.end(), out.media_lines[i].mid) != group.end();
+    };
+    if (bundled(selected)) {
+      for (auto i : {video, data, sound}) {
+        if (bundled(i) && std::find(group.begin(), group.end(), out.media_lines[i].mid) <
+                              std::find(group.begin(), group.end(), out.media_lines[selected].mid))
+          selected = i;
+      }
+    }
+    // 兼容只在音频代表段中提供共享传输参数的对端，不合并其他独立传输的候选。
+    if (bundled(selected) && transports[selected].ufrag.empty() && session.ufrag.empty()) {
+      for (size_t i = 0; i < order.size(); ++i) {
+        if (out.media_lines[i].mid == group.front() && !out.media_lines[i].zero_port) {
+          selected = i;
+          break;
+        }
+      }
+    }
+  }
+  const auto& primary = selected < order.size() ? transports[selected] : session;
+  out.ice_params.ufrag = primary.ufrag.empty() ? session.ufrag : primary.ufrag;
+  out.ice_params.pwd = primary.pwd.empty() ? session.pwd : primary.pwd;
+  out.dtls_fingerprint_sha256 =
+      primary.fingerprint.empty() ? session.fingerprint : primary.fingerprint;
+  const auto& setup = primary.setup.empty() ? session.setup : primary.setup;
+  if (!setup.empty()) {
+    out.dtls_setup = setup;
+  }
+  out.tls_id = primary.tls_id;
+  for (const auto& candidate : primary.candidates) {
+    record_candidate_line(candidate);
+  }
+  if (out.ice_params.ufrag.empty() && out.video_m_sections.empty() && !out.audio_m_section &&
       !out.data_m_section.has_value()) {
     return std::nullopt;
   }

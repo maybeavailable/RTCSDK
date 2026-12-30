@@ -24,10 +24,13 @@
 
 #include "api/session_backend_interface.h"
 #include "modules/congestion_controller/goog_cc/goog_cc_controller.h"
+#include "modules/congestion_controller/rtp_circuit_breaker.h"
+#include "modules/congestion_controller/tmmbr.h"
 #include "modules/congestion_controller/scream/scream_controller.h"
 #include "modules/pacing/pacing_module.h"
 #include "modules/rtp_rtcp/flexfec_codec.h"
 #include "modules/rtp_rtcp/rtcp_packets.h"
+#include "modules/rtp_rtcp/rtcp_session.h"
 #include "modules/rtp_rtcp/rtp_packet_history.h"
 #include "modules/rtp_rtcp/rtp_video_packetizer.h"
 #include "modules/video_coding/video_coding_module.h"
@@ -61,6 +64,10 @@ class WebRtcP2pBackend final : public ISessionBackend,
                    const std::string& local_peer_id) override;
   void StopSession() override;
 
+  int SendAudioPacket(AudioPacket packet) override;
+  void UpdateAudioTargetDelay(int delay_ms) override {
+    audio_target_ms_.store(delay_ms, std::memory_order_relaxed);
+  }
   int SendEncodedFrame(EncodedVideoFrame frame) override;
   void ReportDecodeTime(TimeDelta decode_time) override;
   int SubscribeRemoteTrack(const std::string& track_id,
@@ -88,6 +95,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
 
   // DtlsSrtpObserver 接口重写（在 `network` 队列上回调执行）：
   void OnDtlsSrtpHandshakeComplete() override;
+  void OnDtlsSrtpClosed() override;
   void OnDtlsSrtpError(std::string_view reason) override;
   void OnIceTransportState(IceTransportState state) override;
   void OnDecryptedRtpPacket(const RtpPacket& packet,
@@ -123,9 +131,7 @@ class WebRtcP2pBackend final : public ISessionBackend,
     uint16_t next_rtp_seq = 1000;
     std::atomic<uint16_t> last_media_seq{999};
     std::atomic<uint16_t> next_rtx_seq{20000};
-    uint32_t media_pkts_sent = 0;
-    uint32_t media_octets_sent = 0;
-    uint32_t last_rtp_timestamp = 0;
+    RtpTransmission primary, rtx, repair;
     uint16_t next_dep_frame_num = 0;
     std::optional<uint16_t> last_dep_base_frame_num;
     std::optional<uint16_t> last_dep_tl_frame_num[4];
@@ -168,20 +174,8 @@ class WebRtcP2pBackend final : public ISessionBackend,
     Timestamp base_capture_time = Timestamp::MinusInfinity();
     int64_t last_emitted_capture_us = 0;
 
-    uint32_t highest_seq_received = 0;
-    uint64_t packets_received = 0;
-    uint64_t wire_media_packets_received = 0;
-    RtpSeqUnwrapper wire_seq_unwrapper;
-    std::optional<int64_t> base_wire_unwrapped_seq;
-    std::optional<int64_t> max_wire_unwrapped_seq;
-    std::optional<int64_t> prev_wire_rx_ticks90k;
-    std::optional<uint32_t> prev_wire_rtp_ts;
-    double rfc3550_jitter_ticks = 0.0;
-    int64_t prev_rr_max_seq = -1;
-    uint64_t prev_rr_pkts = 0;
+    RtpReception primary, rtx;
     float latest_downlink_loss = 0.0f;
-    uint32_t last_remote_sr_compact_ntp = 0;
-    Timestamp last_remote_sr_rx_time = Timestamp::MinusInfinity();
     RtpTimestampUnwrapper jitter_ts_unwrapper;
     std::optional<int64_t> prev_jitter_unwrapped_ts;
     std::optional<Timestamp> prev_frame_arrival;
@@ -225,20 +219,21 @@ class WebRtcP2pBackend final : public ISessionBackend,
                                 TurnServerSpec* out_spec);
 
   bool EnsureTransportInitializedOnSigQueue();
-  PureVideoSdpDescription BuildLocalSdpOnSigQueue(
-      const std::string& session_type,
-      const std::string& dtls_setup,
-      bool direction_send,
-      bool direction_recv) const;
-  bool ApplyRemoteSdpOnSigQueue(const PureVideoSdpDescription& remote_desc,
-                                bool remote_is_offer,
-                                std::string* out_answer_sdp);
+  void DispatchLocalCandidate(const std::string& candidate);
+  std::string BuildLocalSdpOnSigQueue(const std::string& session_type,
+                                      const std::string& dtls_setup, bool direction_send,
+                                      bool direction_recv,
+                                      const PureVideoSdpDescription* remote_offer = nullptr);
+  int ApplyRemoteSdpOnSigQueue(const PureVideoSdpDescription& remote_desc,
+                               bool remote_is_offer,
+                               std::string* out_answer_sdp);
 
   void ConnectSignalingOnSigQueue();
   void OnSignalingConnected();
   void OnSignalingMessage(const std::string& json_text);
   void OnSignalingClosed(int code, const std::string& reason);
 
+  void SuspendRtp(RtpCircuitBreaker::Result reason);
   void ApplyNetworkControlUpdate(const NetworkControlUpdate& update);
   void HandleMediaPaddingPacketOnWorker(uint16_t seq_num,
                                         uint32_t ssrc,
@@ -251,6 +246,18 @@ class WebRtcP2pBackend final : public ISessionBackend,
                                     bool is_recovered = false);
   void OnWorkerPeriodicTick();
   void SendCompoundRtcpFeedback(Timestamp now);
+  void SendRtcp(std::vector<uint8_t> report, std::vector<uint8_t> feedback, uint32_t source = 0);
+  void UpdateTmmb(Timestamp now, const ParsedCompoundRtcp& rtcp);
+  void NotifyAudioSendConfig();
+  void ConfigureAudio(std::optional<AudioMediaTrackDesc> description);
+  bool ReceiveAudio(const RtpPacket& packet, Timestamp now);
+  void AudioTick(Timestamp now, TimeDelta rtt);
+  void AudioReport(Timestamp now, Timestamp utc);
+  void ReportSource(uint32_t ssrc, RtpTransmission& tx, int hz, Timestamp now, Timestamp utc,
+                    RtpCircuitBreaker* breaker, std::vector<RtcpReportBlock> blocks = {});
+  void UpdateReportIntervals(bool remote_sender = false);
+  void RetransmitAudio(const RtcpNack& nack, Timestamp now);
+  void SendNack(uint32_t media_ssrc, std::vector<uint16_t> nacks);
   void SendPliForRemoteStream(Timestamp now);
 
   Clock* const clock_;
@@ -284,6 +291,8 @@ class WebRtcP2pBackend final : public ISessionBackend,
   // 已协商的 SDP 参数（signaling 队列归属，通过 PostTask/原子变量同步至 worker 与 pacer 队列）。
   std::string negotiated_mid_ = "0";
   std::string negotiated_data_mid_ = "1";
+  std::optional<AudioMediaTrackDesc> negotiated_audio_;
+  std::optional<AudioMediaTrackDesc> offered_audio_;
   bool negotiated_has_video_ = true;
   bool negotiated_has_datachannel_ = true;
   std::atomic<uint16_t> local_sctp_port_{5000};
@@ -292,9 +301,19 @@ class WebRtcP2pBackend final : public ISessionBackend,
   std::string negotiated_remote_ice_pwd_;
   uint64_t local_sdp_session_id_ = 4611731400430051336ULL;
   uint32_t local_sdp_session_version_ = 1;
+  std::vector<SdpMediaLine> pending_offer_lines_;
+  std::vector<std::string> negotiated_bundle_mids_;
+  bool negotiated_bundle_rtcp_mux_ = false;
+  std::string local_tls_id_;
+  std::string remote_tls_id_;
+  std::string local_cname_;
+  std::string local_ice_mid_;
+  int local_ice_index_ = -1;
+  std::vector<std::string> pending_local_candidates_;
   std::vector<SdpMediaKind> negotiated_m_order_;
   std::vector<RejectedMediaDesc> negotiated_rejected_m_;
   VideoCodec negotiated_codec_ = VideoCodec::kH264;
+  bool negotiated_h264_single_nalu_ = false;
   std::string negotiated_h264_profile_level_id_ = "42e01f";
   DtlsRole negotiated_dtls_role_ = DtlsRole::kClient;
   std::string negotiated_remote_fp_;
@@ -317,11 +336,14 @@ class WebRtcP2pBackend final : public ISessionBackend,
   // worker 队列专属协商状态副本（消除与 signaling 队列的跨线程读写竞争）。
   VideoCodec worker_codec_ = VideoCodec::kH264;
   bool worker_codec_negotiated_ = false;
+  bool worker_h264_single_nalu_ = false;
   bool worker_has_video_ = true;
   bool worker_can_send_video_ = true;
   std::string worker_mid_ = "0";
   RtpHeaderExtensionMap worker_ext_map_ =
       RtpHeaderExtensionMap::BrowserDefault();
+  RtpHeaderExtensionMap worker_rx_ext_map_ = RtpHeaderExtensionMap::Empty();
+  std::set<std::string> worker_feedback_;
   bool worker_has_rtx_ = true;
   bool worker_has_flexfec_ = true;
   uint8_t worker_flexfec_pt_ = 118;
@@ -339,34 +361,54 @@ class WebRtcP2pBackend final : public ISessionBackend,
   std::unique_ptr<INetworkController> p2p_cc_;
   bool awaiting_congestion_idr_ = false;
   Timestamp congestion_idr_requested_at_ = Timestamp::MinusInfinity();
+  RtpCircuitBreaker circuit_breaker_;
+  std::atomic<bool> rtp_suspended_{false};
   TransportFeedbackAdapter twcc_adapter_;
   FecControllerDefault fec_controller_;
   std::unique_ptr<TaskQueuePacedSender> paced_sender_;
 
   OutboundStreamState outbound_;
   std::unique_ptr<InboundStreamState> inbound_;
+  std::map<uint32_t, Tmmbr> tmmb_limits_;
+  struct AudioStream {
+    AudioMediaTrackDesc remote;
+    RtpHeaderExtensionMap tx;
+    RtpPacketHistory history{128};
+    RtpCircuitBreaker breaker;
+    std::optional<AudioPacket> previous;
+    RtpReception primary, rtx;
+    RtpTransmission sent, retransmitted;
+    std::map<int64_t, Timestamp> missing;
+  };
+  std::unique_ptr<AudioStream> audio_;
+  uint16_t audio_seq_ = 0, audio_rtx_seq_ = 0;
+  uint32_t audio_ssrc_ = 0;
+  std::atomic<int> audio_target_ms_{80};
   uint64_t next_playout_timer_token_ = 0;
   RtpDemuxer demuxer_;
-  std::atomic<uint16_t> next_twcc_seq_{1};
+  uint16_t next_twcc_seq_ = 1;
 
   std::vector<std::pair<uint16_t, Timestamp>> rx_twcc_records_;
   std::optional<uint16_t> next_expected_twcc_seq_;
-  std::vector<uint8_t> pending_rr_wire_;
   std::deque<std::pair<Timestamp, TimeDelta>> twcc_rtt_samples_;
   std::map<uint32_t, uint8_t> last_fir_seq_by_ssrc_;
   Timestamp last_idr_forced_at_ = Timestamp::MinusInfinity();
   uint8_t twcc_fb_pkt_count_ = 0;
-  bool has_received_twcc_ = false;
+  Timestamp last_twcc_received_ = Timestamp::MinusInfinity();
   Timestamp last_twcc_sent_ = Timestamp::MinusInfinity();
-  Timestamp last_sr_rr_sent_ = Timestamp::MinusInfinity();
+  Timestamp last_stats_ = Timestamp::MinusInfinity();
+  RtcpSession rtcp_;
+  RtpPayloadBudget audio_budget_;
+  DataRate video_limit_ = DataRate::Infinity();
 
   std::atomic<uint64_t> stat_pkts_sent_{0};
   std::atomic<uint64_t> stat_pkts_rtx_{0};
   std::atomic<uint64_t> stat_fec_sent_{0};
   std::atomic<uint64_t> stat_frames_decoded_{0};
   std::atomic<uint64_t> stat_pli_sent_{0};
-  DataRate latest_target_rate_ = DataRate::Zero();
-  DataRate latest_pacing_rate_ = DataRate::Zero();
+  DataRate max_send_rate_ = DataRate::Infinity();
+  TargetTransferRate latest_target_;
+  PacerConfig latest_pacer_config_;
   double latest_uplink_loss_ = 0.0;
 
   ScopedTaskSafety sig_safety_;

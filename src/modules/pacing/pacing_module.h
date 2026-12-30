@@ -51,6 +51,30 @@ class IntervalBudget {
   bool can_build_up_underuse_ = false;
 };
 
+// 在共享队列出队处分别核算各媒体段的实际净载荷，包含 RTX 和冗余。
+class RtpPayloadBudget {
+ public:
+  void SetRate(DataRate rate) {
+    if (rate != rate_)
+      next_ = Timestamp::MinusInfinity();
+    rate_ = rate;
+  }
+  DataRate rate() const { return rate_; }
+  Timestamp next_time() const { return next_; }
+  bool Admit(Timestamp now, size_t bytes, TimeDelta credit) {
+    if (!rate_.IsFinite())
+      return true;
+    if (rate_.IsZero() || next_ > now)
+      return false;
+    next_ = std::max(next_, now - credit) + DataSize::Bytes(bytes) / rate_;
+    return true;
+  }
+
+ private:
+  DataRate rate_ = DataRate::Infinity();
+  Timestamp next_ = Timestamp::MinusInfinity();
+};
+
 class BitrateProber {
  public:
   BitrateProber() = default;
@@ -110,6 +134,7 @@ class RoundRobinPacketQueue {
             Timestamp enqueue_time,
             std::unique_ptr<RtpPacket> packet);
   QueuedPacket Pop();
+  bool HasAudioOrControl() const;
 
   bool Empty() const { return size_packets_ == 0; }
   size_t SizeInPackets() const { return size_packets_; }
@@ -188,7 +213,9 @@ class PacingController {
 
   void CreateProbeClusters(
       const std::vector<ProbeClusterConfig>& probe_cluster_configs);
-  void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
+  void SetPacingRates(DataRate pacing_rate, DataRate padding_rate,
+                      DataRate max_send_rate = DataRate::Infinity(),
+                      DataRate video_limit = DataRate::Infinity());
   void SetCongestionWindow(DataSize congestion_window_size);
   void UpdateOutstandingData(DataSize outstanding_data);
   void set_queue_time_limit(TimeDelta limit) { queue_time_limit_ = limit; }
@@ -226,6 +253,8 @@ class PacingController {
   BitrateProber prober_;
 
   DataRate pacing_rate_ = DataRate::KilobitsPerSec(1500);
+  DataRate max_send_rate_ = DataRate::Infinity();
+  RtpPayloadBudget video_budget_;
   DataRate adjusted_media_rate_ = DataRate::KilobitsPerSec(1500);
   DataRate padding_rate_ = DataRate::Zero();
 
@@ -247,7 +276,9 @@ class TaskQueuePacedSender {
 
   void EnsureStarted();
   void Clear();
-  void SetPacingRates(DataRate pacing_rate, DataRate padding_rate);
+  void SetPacingRates(DataRate pacing_rate, DataRate padding_rate,
+                      DataRate max_send_rate = DataRate::Infinity(),
+                      DataRate video_limit = DataRate::Infinity());
   void CreateProbeClusters(std::vector<ProbeClusterConfig> clusters);
   void SetCongestionWindow(DataSize cwnd);
   void UpdateOutstandingData(DataSize in_flight);

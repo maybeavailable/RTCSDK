@@ -88,7 +88,7 @@ void ScreamNetworkController::UpdateBaseOwd(Timestamp now,
     return;
   }
 
-  // RFC 8298 §4.1.1.2~4.1.1.3 工业级防基线漂移保护：
+  // 基线漂移保护：
   //   - 空载或低排队期正常跟随 60 秒滑窗最小值（兼容路由切换与晶振正向温漂）；
   //   - 持续满载排队期限制每秒上移不超过 250us（覆盖 ±250ppm 石英晶振温漂，同时彻底杜绝长时驻留队列被误吸收进 base_owd）。
   const bool actively_queued =
@@ -198,7 +198,7 @@ void ScreamNetworkController::UpdateQueueTrendAndCompetingFlows(Timestamp now) {
     qdelay_norm_hist_.pop_front();
   }
 
-  // RFC 8298 §4.1.2.2：利用最近半窗口均值相对前半窗口均值的抬升计算排队趋势因子。
+  // 利用最近半窗口均值相对前半窗口均值的抬升计算排队趋势因子。
   if (qdelay_norm_hist_.size() >= 6) {
     const size_t half = qdelay_norm_hist_.size() / 2;
     double first_sum = 0.0;
@@ -242,11 +242,10 @@ NetworkControlUpdate ScreamNetworkController::OnNetworkAvailability(
     bool network_available) {
   network_available_ = network_available;
   if (!network_available) {
-    has_received_twcc_ = false;
+    last_twcc_time_ = Timestamp::MinusInfinity();
   }
   NetworkControlUpdate update;
   if (network_available) {
-    last_rate_update_time_ = at_time;
     PopulateControlUpdate(&update, at_time, /*force_emit=*/true);
   }
   return update;
@@ -276,9 +275,8 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
   if (report.packet_feedbacks.empty()) {
     return update;
   }
-  has_received_twcc_ = true;
-
   const Timestamp now = report.feedback_time;
+  last_twcc_time_ = now;
   RecordInFlightSample(
       now, std::max(report.prior_in_flight.bytes(), report.data_in_flight.bytes()));
 
@@ -335,23 +333,22 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
   const TimeDelta cooldown_rtt =
       std::max(TimeDelta::Millis(25), smoothed_rtt_);
 
-  // 1. 丢包响应：区分无线射频底噪随机误码（队列近空且单包或低比例丢失）与真实拥塞溢出。
+  // RFC 8298 第 4.1.2.1、4.1.3 节：每个往返周期只退避一次，
+  // 同一份反馈中已确认的字节不能再触发增窗或上调媒体码率。
   if (lost_count > 0 &&
       (!last_loss_event_time_.IsFinite() ||
        (now - last_loss_event_time_) >= cooldown_rtt)) {
-    if (qdelay_us_ < effective_qdelay_target_us_ * 3 / 10 &&
-        (lost_count == 1 || batch_loss <= 0.10)) {
-      cwnd_bytes_ = std::max(min_cwnd_bytes_,
-                             static_cast<int64_t>(cwnd_bytes_ * 0.95));
-    } else {
-      in_fast_increase_ = false;
-      cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
-      cwnd_bytes_ = std::max(
-          min_cwnd_bytes_,
-          static_cast<int64_t>(static_cast<double>(cwnd_bytes_) *
-                               config_.beta_loss));
-    }
+    in_fast_increase_ = false;
+    low_qdelay_since_ = Timestamp::MinusInfinity();
+    cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
+    const bool light_loss = qdelay_us_ < effective_qdelay_target_us_ * 3 / 10 &&
+                            batch_loss <= 0.10;
+    const double beta = light_loss ? 0.95 : config_.beta_loss;
+    cwnd_bytes_ = std::max(min_cwnd_bytes_, static_cast<int64_t>(cwnd_bytes_ * beta));
+    target_rate_ = std::max(config_.min_bitrate, target_rate_ * (light_loss ? 0.95 : 0.9));
     last_loss_event_time_ = now;
+    PopulateControlUpdate(&update, now, true);
+    return update;
   }
 
   // 2. 无线带宽断崖骤降保护：当单向排队时延突破 1.5 倍目标值时，按实际管道承载量立即收敛 cwnd。
@@ -379,7 +376,7 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
     }
   }
 
-  // 3. RFC 8298 §4.1.2.1 快速递增（Fast Increase）状态切换。
+  // 3. RFC 8298 第 4.1.2.7 节的快速递增状态切换。
   if (qdelay_us_ < effective_qdelay_target_us_ * 35 / 100 &&
       qdelay_trend_ < 0.25) {
     if (!low_qdelay_since_.IsFinite()) {
@@ -391,7 +388,8 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
     }
   } else {
     low_qdelay_since_ = Timestamp::MinusInfinity();
-    if (qdelay_us_ >= effective_qdelay_target_us_ * 65 / 100) {
+    if (qdelay_trend_ >= 0.2 ||
+        qdelay_us_ >= effective_qdelay_target_us_ * 65 / 100) {
       if (in_fast_increase_) {
         cwnd_last_max_bytes_ = std::max(cwnd_last_max_bytes_, cwnd_bytes_);
       }
@@ -447,8 +445,11 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
         }
       }
     } else if (off_target < 0.0) {
+      // RFC 8298 第 4.1.2 节的负反馈同样按 MSS / 窗口缩放，避免多个
+      // 延迟反馈在同一轮 RTT 内反复扣掉整个窗口。
       cwnd_bytes_ += static_cast<int64_t>(
-          0.65 * off_target * static_cast<double>(newly_acked_bytes));
+          off_target * static_cast<double>(newly_acked_bytes) *
+          static_cast<double>(mss_bytes_) / static_cast<double>(cwnd_bytes_));
     }
     cwnd_bytes_ = std::clamp(cwnd_bytes_, min_cwnd_bytes_, max_cwnd_bytes_);
   }
@@ -461,8 +462,6 @@ NetworkControlUpdate ScreamNetworkController::OnTransportPacketsFeedback(
 void ScreamNetworkController::RecomputeTargetMediaRate(
     Timestamp now,
     std::optional<DataRate> acked_bitrate) {
-  last_rate_update_time_ = now;
-
   const TimeDelta base_rtt = std::max(TimeDelta::Millis(8), min_rtt_);
   const TimeDelta bounded_qdelay = TimeDelta::Micros(
       std::min(qdelay_us_, effective_qdelay_target_us_));
@@ -488,6 +487,7 @@ void ScreamNetworkController::RecomputeTargetMediaRate(
       ceiling = ceiling * q_scale;
     }
 
+    ceiling = std::min(ceiling, target_rate_);
     if (qdelay_us_ > effective_qdelay_target_us_ * 3 / 2 ||
         rtp_queue_delay_ > TimeDelta::Millis(100)) {
       target_rate_ = std::min(target_rate_, ceiling);
@@ -542,8 +542,8 @@ NetworkControlUpdate ScreamNetworkController::OnReceiverReport(
   const double rr_loss = static_cast<double>(fraction_lost) / 256.0;
   // 当会话已建立细粒度 TWCC 传输反馈时，仅使用 RTCP RR 更新 RTT，不覆盖逐包计算的 cwnd_bytes_ 与 target_rate_。
   const bool twcc_active =
-      has_received_twcc_ && last_rate_update_time_.IsFinite() &&
-      (at_time - last_rate_update_time_) <= TimeDelta::Seconds(2);
+      last_twcc_time_.IsFinite() &&
+      (at_time - last_twcc_time_) <= TimeDelta::Seconds(2);
   if (!twcc_active) {
     loss_ratio_ = 0.7 * loss_ratio_ + 0.3 * rr_loss;
     if (rr_loss > 0.08) {
@@ -552,9 +552,10 @@ NetworkControlUpdate ScreamNetworkController::OnReceiverReport(
           config_.min_bitrate,
           target_rate_ * std::max(0.65, 1.0 - 0.5 * rr_loss));
     } else if (rr_loss < 0.02) {
+      const DataRate limit = std::max(
+          config_.min_bitrate, std::min(config_.max_bitrate, remb_limit_));
       target_rate_ = std::min(
-          config_.max_bitrate,
-          target_rate_ * 1.05 + DataRate::KilobitsPerSec(20));
+          limit, target_rate_ * 1.05 + DataRate::KilobitsPerSec(20));
     }
     const TimeDelta win_rtt =
         std::max(TimeDelta::Millis(10), min_rtt_ + config_.qdelay_target / 2);
@@ -609,6 +610,8 @@ void ScreamNetworkController::PopulateControlUpdate(
     NetworkControlUpdate* update,
     Timestamp at_time,
     bool force_emit) {
+  // 接收方给出的上限可以低于本地编码下限，切换算法后也要保留。
+  target_rate_ = std::min(target_rate_, remb_limit_);
   double pacing_gain = in_fast_increase_ ? config_.pacing_gain_fast
                                          : config_.pacing_gain_normal;
   if (qdelay_us_ >= effective_qdelay_target_us_) {
@@ -617,13 +620,23 @@ void ScreamNetworkController::PopulateControlUpdate(
   } else if (rtp_queue_delay_ > config_.max_rtp_queue_delay) {
     pacing_gain = std::max(pacing_gain, 1.30);
   }
-  const DataRate pacing_rate =
-      std::max(config_.min_bitrate, target_rate_) * pacing_gain;
+  DataRate pacing_rate = target_rate_ * pacing_gain;
+  if (rtp_queue_delay_ > config_.max_rtp_queue_delay &&
+      qdelay_us_ < effective_qdelay_target_us_ * 65 / 100) {
+    // 发送队列积压但网络队列已排空时，降低新帧码率的同时继续发送旧包。
+    // 若同步收紧发包速率，预计排队时间反而增加，编码器会被持续压在下限。
+    const DataRate drain_rate = rtp_queue_bytes_ / config_.max_rtp_queue_delay;
+    const DataRate window_rate = DataSize::Bytes(cwnd_bytes_) /
+        (std::max(min_rtt_, TimeDelta::Millis(8)) + TimeDelta::Micros(qdelay_us_));
+    const DataRate limit = std::min({window_rate, config_.max_bitrate, remb_limit_});
+    pacing_rate = std::max(pacing_rate, std::min(drain_rate, limit));
+  }
 
   const bool target_changed =
-      std::abs((target_rate_ - last_emitted_target_).bps()) >= 8'000;
+      last_emitted_target_ > remb_limit_ ||
+      std::abs(target_rate_.bps() - last_emitted_target_.bps()) >= 8'000;
   const bool pacing_changed =
-      std::abs((pacing_rate - last_emitted_pacing_).bps()) >= 12'000;
+      std::abs(pacing_rate.bps() - last_emitted_pacing_.bps()) >= 12'000;
   const bool cwnd_changed =
       std::abs(cwnd_bytes_ - last_emitted_cwnd_bytes_) >= (mss_bytes_ / 2);
   const bool rtt_changed =
@@ -693,7 +706,7 @@ NetworkControlUpdate ScreamNetworkController::ImportMigrationState(
       std::max(TimeDelta::Millis(10), min_rtt_ + config_.qdelay_target / 2);
   cwnd_bytes_ = std::clamp(((target_rate_ * 1.25) * win_rtt).bytes(),
                            min_cwnd_bytes_, max_cwnd_bytes_);
-  last_rate_update_time_ = at_time;
+  last_twcc_time_ = Timestamp::MinusInfinity();
 
   NetworkControlUpdate update;
   PopulateControlUpdate(&update, at_time, /*force_emit=*/true);

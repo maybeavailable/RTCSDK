@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(rtc_video_sdk VERSION 1.3.0 LANGUAGES C CXX)
+project(rtc_video_sdk VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+option(RTC_ENABLE_AUDIO "启用音频编解码、混音与 NetEq" ON)
 option(RTC_BUILD_SHARED_SDK "Build pure C++17 shared library librtc_video_sdk.so with hidden internal symbols" ON)
 option(RTC_BUILD_SERVERS    "Build companion P2P WS Signaling and MoQ Relay servers" ON)
 option(RTC_BUILD_EXAMPLES   "Build complete C++17 SDK usage examples" ON)
@@ -52,12 +53,16 @@ set(RTC_CORE_SOURCES
   src/modules/rtp_rtcp/rtp_packet_history.cc
   src/modules/rtp_rtcp/flexfec_codec.cc
   src/modules/rtp_rtcp/rtcp_packets.cc
+  src/modules/rtp_rtcp/rtcp_session.cc
   src/modules/pacing/pacing_module.cc
+  src/modules/congestion_controller/rtp_circuit_breaker.cc
+  src/modules/congestion_controller/tmmbr.cc
   src/modules/congestion_controller/goog_cc/goog_cc_controller.cc
   src/modules/congestion_controller/scream/scream_controller.cc
   src/modules/video_coding/video_coding_module.cc
   src/p2p/stun_turn_ice.cc
   src/pc/dtls_srtp_transport.cc
+  src/pc/audio_sdp.cc
   src/pc/sctp_data_channel.cc
   src/signaling/wss_signaling_client.cc
   src/moq/quic_congestion_control.cc
@@ -65,18 +70,49 @@ set(RTC_CORE_SOURCES
   src/moq/http3_webtransport.cc
   src/moq/moq_transport.cc
   src/call/webrtc_p2p_backend.cc
+  src/call/audio_transport.cc
   src/sdk/rtc_video_engine_impl.cc
 )
 
+if(RTC_ENABLE_AUDIO)
+  include(FetchContent)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_OPUS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus")
+  endif()
+  set(OPUS_BUILD_SHARED_LIBRARY OFF)
+  set(OPUS_BUILD_TESTING OFF)
+  FetchContent_Declare(opus
+    URL https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+        https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz
+    URL_HASH SHA256=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1)
+  FetchContent_MakeAvailable(opus)
+  FetchContent_Declare(g722
+    URL https://files.pythonhosted.org/packages/d4/a7/376aa9e1ad558a128d5d7c40bbb5162b65efba0fe88b10580365000367be/g722-1.2.9.tar.gz
+    URL_HASH SHA256=723cc5e832675afc3005b606a4222e1f7cef120527ebf72b8d68780301650d4c)
+  FetchContent_MakeAvailable(g722)
+  set(RTC_AUDIO_TARGET opus)
+  list(APPEND RTC_CORE_SOURCES ${g722_SOURCE_DIR}/g722_encode.c ${g722_SOURCE_DIR}/g722_decode.c)
+  list(APPEND RTC_CORE_SOURCES
+    src/modules/audio_coding/audio_codec.cc
+    src/modules/audio_coding/neteq.cc
+    src/modules/audio_coding/neteq_dsp.cc
+    src/modules/audio_coding/audio_pipeline.cc)
+endif()
+
 set(RTC_STRICT_CXX_FLAGS -Wall -Wextra -Wshadow -Wnon-virtual-dtor -Wno-unused-parameter)
 
+add_compile_definitions(RTC_ENABLE_AUDIO=$<BOOL:${RTC_ENABLE_AUDIO}>)
 add_library(rtc_video_objs OBJECT ${RTC_CORE_SOURCES})
 target_include_directories(rtc_video_objs
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_compile_options(rtc_video_objs PRIVATE ${RTC_STRICT_CXX_FLAGS})
+target_include_directories(rtc_video_objs PRIVATE ${g722_SOURCE_DIR})
+target_compile_options(rtc_video_objs PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${RTC_STRICT_CXX_FLAGS}>")
 if(RTC_ENABLE_DCHECK)
   target_compile_definitions(rtc_video_objs PUBLIC RTC_DCHECK_IS_ON=1)
 endif()
@@ -86,6 +122,7 @@ target_link_libraries(rtc_video_objs
     Boost::thread
     OpenSSL::SSL
     OpenSSL::Crypto
+    ${RTC_AUDIO_TARGET}
     ${RTC_SRTP_TARGET}
     Threads::Threads
 )
@@ -113,6 +150,7 @@ target_link_libraries(rtc_video_core
     Boost::thread
     OpenSSL::SSL
     OpenSSL::Crypto
+    ${RTC_AUDIO_TARGET}
     ${RTC_SRTP_TARGET}
     Threads::Threads
 )
@@ -125,7 +163,7 @@ if(RTC_BUILD_SHARED_SDK)
     if(RTC_ENABLE_DCHECK)
       target_compile_definitions(rtc_video_sdk PRIVATE RTC_DCHECK_IS_ON=1)
     endif()
-    target_include_directories(rtc_video_sdk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(rtc_video_sdk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${g722_SOURCE_DIR})
   else()
     add_library(rtc_video_sdk SHARED $<TARGET_OBJECTS:rtc_video_objs>)
   endif()
@@ -143,6 +181,7 @@ if(RTC_BUILD_SHARED_SDK)
     $<BUILD_INTERFACE:Boost::thread>
     $<BUILD_INTERFACE:OpenSSL::SSL>
     $<BUILD_INTERFACE:OpenSSL::Crypto>
+    $<BUILD_INTERFACE:${RTC_AUDIO_TARGET}>
     $<BUILD_INTERFACE:${RTC_SRTP_TARGET}>
     $<BUILD_INTERFACE:Threads::Threads>
   )
@@ -263,7 +302,40 @@ if(RTC_BUILD_TESTS)
   enable_testing()
   find_package(GTest REQUIRED)
 
-  add_executable(rtc_core_unit_tests tests/rtc_core_unit_tests.cc)
+  if(RTC_ENABLE_AUDIO)
+    add_executable(neteq_replay EXCLUDE_FROM_ALL tests/neteq_replay.cc)
+    target_link_libraries(neteq_replay PRIVATE rtc_video_core)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+      # 仅显式验收时下载并构建独立上游程序，常规构建、安装和测试不依赖上游。
+      add_custom_target(verify_neteq
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/build_neteq_reference.sh"
+                "${CMAKE_BINARY_DIR}" "${opus_SOURCE_DIR}" "$<TARGET_FILE:opus>"
+        COMMAND "${CMAKE_COMMAND}" -E env OPENBLAS_NUM_THREADS=1
+                python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_neteq.py"
+                "${CMAKE_BINARY_DIR}/neteq_reference" "$<TARGET_FILE:neteq_replay>"
+                --extra-seed 12345 --extra-seed 1 --save "${CMAKE_BINARY_DIR}/neteq-results"
+        COMMAND "${CMAKE_COMMAND}" -E env OPENBLAS_NUM_THREADS=1
+                python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_neteq.py"
+                "${CMAKE_BINARY_DIR}/neteq_reference" "$<TARGET_FILE:neteq_replay>"
+                --seed 2026 --extra-seed 99 --extra-seed 7 --extra-seed 321 --codecs Opus RED
+        DEPENDS neteq_replay
+        USES_TERMINAL VERBATIM)
+    endif()
+    add_executable(rtc_audio_tests tests/rtc_audio_tests.cc)
+    target_compile_options(rtc_audio_tests PRIVATE ${RTC_STRICT_CXX_FLAGS})
+    target_link_libraries(rtc_audio_tests PRIVATE rtc_video_core GTest::gtest_main)
+    if(RTC_BUILD_SERVERS)
+      target_compile_definitions(rtc_audio_tests PRIVATE RTC_AUDIO_TEST_RELAY)
+      target_link_libraries(rtc_audio_tests PRIVATE rtc_companion_servers)
+    endif()
+    add_test(NAME RtcAudioTests COMMAND rtc_audio_tests)
+    set_tests_properties(RtcAudioTests PROPERTIES TIMEOUT 90)
+  endif()
+
+  add_executable(rtc_core_unit_tests
+    tests/rtc_core_unit_tests.cc
+    tests/rtc_rfc_regression_tests.cc
+  )
   target_compile_options(rtc_core_unit_tests PRIVATE ${RTC_STRICT_CXX_FLAGS})
   target_link_libraries(rtc_core_unit_tests PRIVATE
     rtc_video_core
@@ -271,6 +343,7 @@ if(RTC_BUILD_TESTS)
     GTest::gtest_main
   )
   add_test(NAME RtcCoreUnitTests COMMAND rtc_core_unit_tests)
+  set_tests_properties(RtcCoreUnitTests PROPERTIES TIMEOUT 60)
 
   if(RTC_BUILD_SHARED_SDK)
     add_executable(rtc_cpp17_shared_sdk_test tests/rtc_cpp17_shared_sdk_test.cc)
@@ -292,6 +365,7 @@ if(RTC_BUILD_TESTS)
       GTest::gtest
       GTest::gtest_main
     )
+    add_dependencies(rtc_e2e_integration_tests rtc_p2p_ws_signaling_server)
     add_test(NAME RtcE2EIntegrationTests COMMAND rtc_e2e_integration_tests)
 
     add_executable(rtc_real_cc_benchmark_test tests/rtc_real_cc_benchmark_test.cc)
@@ -337,10 +411,18 @@ if(RTC_BUILD_TESTS)
       )
     endif()
     if(TARGET rtc_screen_push_client AND TARGET rtc_screen_pull_client)
+      # 让推流端先发完 30 帧，再通知拉流端统计并校验至少 20 帧。
       add_test(NAME SdkExampleScreenShareP2p
-        COMMAND bash -c
-          "$<TARGET_FILE:rtc_screen_pull_client> --listen 127.0.0.1:19490 --headless --max-frames 20 & PULL_PID=$!; $<TARGET_FILE:rtc_screen_push_client> --peer 127.0.0.1:19490 --capture synthetic --width 640 --height 360 --fps 30 --max-frames 30 && wait $PULL_PID"
+        COMMAND bash -c [=[
+          "$1" --listen 127.0.0.1:19490 --headless --min-frames 20 &
+          pull_pid=$!
+          "$2" --peer 127.0.0.1:19490 --capture synthetic --width 640 --height 360 --fps 30 --max-frames 30
+          push_rc=$?
+          kill -TERM "$pull_pid" 2>/dev/null || true
+          wait "$pull_pid" && exit "$push_rc"
+        ]=] screen-share "$<TARGET_FILE:rtc_screen_pull_client>" "$<TARGET_FILE:rtc_screen_push_client>"
       )
+      set_tests_properties(SdkExampleScreenShareP2p PROPERTIES TIMEOUT 45)
     endif()
   endif()
 endif()
@@ -361,6 +443,15 @@ install(TARGETS rtc_video_core
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT sdk
 )
 
+if(RTC_ENABLE_AUDIO)
+  install(FILES $<TARGET_FILE:opus> DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT sdk)
+  install(FILES "${opus_SOURCE_DIR}/COPYING" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/rtc_video_sdk
+    RENAME opus-COPYING COMPONENT sdk)
+  install(FILES third_party/neteq/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/rtc_video_sdk
+    RENAME neteq-excitation-LICENSE COMPONENT sdk)
+  install(FILES "${g722_SOURCE_DIR}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/rtc_video_sdk
+    RENAME g722-LICENSE COMPONENT sdk)
+endif()
 if(TARGET srtp2)
   install(FILES $<TARGET_FILE:srtp2>
     DESTINATION ${CMAKE_INSTALL_LIBDIR}

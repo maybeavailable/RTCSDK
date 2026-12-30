@@ -83,6 +83,7 @@ class BoostBeastSignalingClient final : public ISignalingTransport {
   struct Session;
 
   static bool ParseWsUrl(std::string_view url, ParsedUrl* out);
+  static void CloseSession(const std::shared_ptr<Session>& sess, uint16_t code);
   static void CancelSessionStreams(const std::shared_ptr<Session>& sess);
   void DoReadLoop(const std::shared_ptr<Session>& sess);
   void FlushWriteQueue(const std::shared_ptr<Session>& sess);

@@ -37,13 +37,14 @@ struct SlabPacketBuffer : public boost::intrusive::slist_base_hook<> {
 
   bool Assign(ArrayView<const uint8_t> src) {
     Reset();
-    const bool fits = (src.size() <= Tailroom());
-    const size_t copy_len = fits ? src.size() : Tailroom();
-    if (copy_len > 0 && src.data() != nullptr) {
-      std::memcpy(MutableData(), src.data(), copy_len);
+    if (src.size() > Tailroom() || (!src.empty() && !src.data())) {
+      return false;
     }
-    size = copy_len;
-    return fits;
+    if (!src.empty()) {
+      std::memmove(MutableData(), src.data(), src.size());
+    }
+    size = src.size();
+    return true;
   }
 };
 

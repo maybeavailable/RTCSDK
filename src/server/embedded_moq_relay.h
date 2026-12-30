@@ -33,7 +33,9 @@ namespace rtc {
 
 class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
  public:
-  explicit EmbeddedMoqRelayServer(std::string bind_ip = "0.0.0.0");
+  explicit EmbeddedMoqRelayServer(
+      std::string bind_ip = "0.0.0.0",
+      Http3ServerConnection::OriginValidator origin_validator = {});
   ~EmbeddedMoqRelayServer() override;
 
   EmbeddedMoqRelayServer(const EmbeddedMoqRelayServer&) = delete;
@@ -48,6 +50,9 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
   std::array<uint8_t, 32> certificate_sha256() const {
     return quic_server_ ? quic_server_->certificate_sha256()
                         : std::array<uint8_t, 32>{};
+  }
+  std::vector<uint8_t> certificate_der() const {
+    return quic_server_ ? quic_server_->certificate_der() : std::vector<uint8_t>{};
   }
   std::string certificate_sha256_hex() const {
     return quic_server_ ? quic_server_->certificate_sha256_hex()
@@ -122,6 +127,7 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
       kSubscribeNamespace,
       kPublishNamespace,
       kSubscribeVideo,
+      kSubscribeAudio,
       kSubscribeData,
       kPublishTrack,
       kDetachedRequestUpdate,
@@ -157,6 +163,9 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
     std::string peer_id;
     MoqtTrackNamespace video_peer_namespace;
     bool is_video_publisher = false;
+    std::optional<uint64_t> upstream_audio_sub_sid;
+    MoqtTrackNamespace audio_peer_namespace;
+    std::map<MoqtTrackNamespace, LayerSubStreamInfo> audio_subscriptions;
     uint64_t upstream_low_alias = 1;
     uint64_t upstream_high_alias = 2;
     std::optional<uint64_t> upstream_low_sub_sid;
@@ -219,6 +228,7 @@ class EmbeddedMoqRelayServer final : public IQuicServerVisitor {
 
   Clock* const clock_;
   std::string bind_ip_;
+  Http3ServerConnection::OriginValidator origin_validator_;
   mutable std::mutex auth_mu_;
   std::string required_auth_token_;
   std::unique_ptr<TaskQueueBoost> net_queue_;

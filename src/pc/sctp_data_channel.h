@@ -64,6 +64,7 @@ class SctpDataChannelManager {
   void ConfigureAndStart(DtlsRole dtls_role,
                          uint16_t local_port,
                          uint16_t remote_port);
+  void SetRemoteAddressFamily(bool ipv6);
 
   // 关闭关联并清理所有挂起队列与握手/流状态；若 notify_closed 为 true，则向未关闭通道派发 CLOSED 状态通知。
   void Shutdown(bool notify_closed = false);
@@ -99,7 +100,19 @@ class SctpDataChannelManager {
     kCookieWait = 1,
     kCookieEchoed = 2,
     kEstablished = 3,
+    kShutdownReceived,
+    kShutdownAckSent,
   };
+
+  bool IsShuttingDown() const {
+    return assoc_state_ == AssocState::kShutdownReceived ||
+           assoc_state_ == AssocState::kShutdownAckSent;
+  }
+  bool CanDrainData() const {
+    return assoc_state_ == AssocState::kEstablished ||
+           assoc_state_ == AssocState::kShutdownReceived;
+  }
+  void SendShutdownAck(Timestamp now);
 
   struct PendingUserMessage {
     std::vector<uint8_t> payload;
@@ -113,6 +126,10 @@ class SctpDataChannelManager {
     std::optional<uint16_t> sctp_sid;
     rtc_data_channel_state_e state = RTC_DATA_CHANNEL_CONNECTING;
     bool open_sent = false;
+    bool peer_confirmed = false;
+    bool SendOrdered() const {
+      return config.ordered || (!config.negotiated && !peer_confirmed);
+    }
     bool open_notified = false;
     bool outbound_reset_queued = false;
     bool outbound_reset_done = false;
@@ -123,6 +140,8 @@ class SctpDataChannelManager {
   };
 
   struct OutboundDataChunk {
+    size_t PaddedSize() const { return (16 + payload.size() + 3) & ~size_t{3}; }
+
     uint64_t msg_seq_id = 0;
     uint32_t tsn = 0;
     uint16_t sid = 0;
@@ -188,7 +207,8 @@ class SctpDataChannelManager {
   uint32_t CurrentPeerReconfigRespSeq() const;
   void InitializeLocalAssociationParams();
   void ResetAssociationTransportState();
-  void ClearStreamRxState(uint16_t sid, bool clear_early_rx);
+  void ClearStreamRxState(uint16_t sid);
+  void RejectChannel(uint16_t sid);
 
   static bool IsTsnBefore(uint32_t a, uint32_t b) {
     return static_cast<int32_t>(a - b) < 0;
@@ -227,7 +247,7 @@ class SctpDataChannelManager {
   void HandleDataChunk(uint8_t chunk_flags,
                        ArrayView<const uint8_t> chunk_body,
                        Timestamp now);
-  void HandleSackChunk(ArrayView<const uint8_t> chunk_body, Timestamp now);
+  void HandleSackChunk(ArrayView<const uint8_t> chunk_body, Timestamp now, bool shutdown = false);
   void HandleHeartbeatChunk(ArrayView<const uint8_t> chunk_body);
   void HandleForwardTsnChunk(ArrayView<const uint8_t> chunk_body, Timestamp now);
   void HandleReconfigChunk(ArrayView<const uint8_t> chunk_body, Timestamp now);
@@ -290,6 +310,7 @@ class SctpDataChannelManager {
   uint16_t peer_mis_ = 1024;
   uint32_t peer_rwnd_ = 1024 * 1024;
   int64_t next_tx_tsn_unwrapped_ = 0;
+  int64_t highest_sent_tsn_unwrapped_ = -1;
   int64_t last_acked_tx_tsn_unwrapped_ = -1;
   int64_t advanced_peer_ack_point_unwrapped_ = -1;
   bool peer_supports_prsctp_ = true;
@@ -306,8 +327,6 @@ class SctpDataChannelManager {
   size_t ordered_ready_bytes_ = 0;
   size_t ordered_ready_count_ = 0;
   size_t partial_rx_bytes_ = 0;
-  size_t early_rx_bytes_ = 0;
-  size_t early_rx_count_ = 0;
   bool sack_needed_ = false;
   uint32_t packets_since_sack_ = 0;
   Timestamp sack_deadline_ = Timestamp::PlusInfinity();
@@ -317,8 +336,11 @@ class SctpDataChannelManager {
   Timestamp last_handshake_tx_ = Timestamp::MinusInfinity();
   uint32_t handshake_rtx_count_ = 0;
 
-  // 拥塞窗口、对端接收窗口与重传定时器参数（遵循 RFC 4960 第 6 / 7 节）。
-  size_t cwnd_bytes_ = 4 * 1200;
+  // RFC 9260 第 6、7 节的拥塞窗口和重传定时器。
+  size_t initial_cwnd_bytes_ = 4404;
+  size_t cwnd_bytes_ = initial_cwnd_bytes_;
+  Timestamp last_data_sent_ = Timestamp::MinusInfinity();
+  bool timeout_recovery_ = false;
   size_t ssthresh_bytes_ = 128 * 1024;
   size_t partial_bytes_acked_ = 0;
   size_t flight_bytes_ = 0;
@@ -329,6 +351,7 @@ class SctpDataChannelManager {
   int64_t rto_us_ = 200'000;
   bool has_rtt_sample_ = false;
   uint32_t assoc_rtx_count_ = 0;
+  Timestamp t2_shutdown_deadline_ = Timestamp::PlusInfinity();
   Timestamp t3_rtx_deadline_ = Timestamp::PlusInfinity();
 
   uint64_t next_msg_seq_id_ = 1;
@@ -352,8 +375,6 @@ class SctpDataChannelManager {
   uint16_t next_odd_sid_ = 1;
   std::map<int, ChannelEntry> channels_;
   std::map<uint16_t, int> sid_to_channel_id_;
-  std::map<uint16_t, std::deque<std::pair<bool, std::vector<uint8_t>>>>
-      early_rx_messages_;
 };
 
 }  // namespace rtc

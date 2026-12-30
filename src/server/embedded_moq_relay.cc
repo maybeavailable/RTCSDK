@@ -72,9 +72,12 @@ uint64_t RemapPublisherDataGroupId(uint64_t publisher_tag,
 
 }  // namespace
 
-EmbeddedMoqRelayServer::EmbeddedMoqRelayServer(std::string bind_ip)
+EmbeddedMoqRelayServer::EmbeddedMoqRelayServer(
+    std::string bind_ip,
+    Http3ServerConnection::OriginValidator origin_validator)
     : clock_(Clock::GetRealTimeClock()),
       bind_ip_(std::move(bind_ip)),
+      origin_validator_(std::move(origin_validator)),
       net_queue_(std::make_unique<TaskQueueBoost>("moq-relay",
                                                   TaskQueuePriority::kHigh)),
       net_checker_(net_queue_.get()),
@@ -194,6 +197,15 @@ void EmbeddedMoqRelayServer::SupersedeStalePublisherSessions(
           (new_pub->is_video_publisher && pub_it->second.fields.size() >= 4 &&
            pub_it->second.fields[3] == "video" &&
            other->video_peer_namespace == new_pub->video_peer_namespace);
+      if (same_ns && published_ns.fields.size() >= 4 && published_ns.fields[3] == "audio") {
+        other->audio_peer_namespace = {};
+        if (other->upstream_audio_sub_sid) {
+          if (other->quic)
+            other->quic->ResetStream(*other->upstream_audio_sub_sid, 0);
+          other->upstream_sub_rx_bufs.erase(*other->upstream_audio_sub_sid);
+          other->upstream_audio_sub_sid.reset();
+        }
+      }
       if (same_ns || same_video_peer) {
         pub_it = other->published_namespaces.erase(pub_it);
       } else {
@@ -222,6 +234,7 @@ void EmbeddedMoqRelayServer::SupersedeStalePublisherSessions(
       for (auto& [in_sid, fanout] : other->inbound_uni_streams) {
         (void)in_sid;
         if (fanout.kind == UpstreamSubgroupFanout::Kind::kSubgroup &&
+            fanout.header.track_alias != kMoqUpstreamAudioTrackAlias &&
             fanout.header.track_alias != kMoqUpstreamDataTrackAlias) {
           for (const auto& target : fanout.downstream_targets) {
             stale_downstream_resets.push_back(target);
@@ -310,7 +323,7 @@ void EmbeddedMoqRelayServer::OnServerSessionConnected(
     };
     auto h3_conn = std::make_shared<Http3ServerConnection>(
         std::move(session), this, std::vector<std::string>{kMoqtDraft17Alpn},
-        std::move(h3_handler));
+        std::move(h3_handler), 0, net_queue_.get(), origin_validator_);
     h3_conns_[sid] = h3_conn;
     h3_conn->Start();
     return;
@@ -494,8 +507,15 @@ void EmbeddedMoqRelayServer::OnServerStreamReset(uint64_t session_id,
     if (fan_it == peer->inbound_uni_streams.end()) {
       return;
     }
-    for (const auto& [sub_sess_id, down_sid] :
-         fan_it->second.downstream_targets) {
+    const auto& fan = fan_it->second;
+    if (app_error_code == kMoqtResetCancelled &&
+        fan.kind == UpstreamSubgroupFanout::Kind::kSubgroup &&
+        fan.header.subgroup_id == 0 &&
+        fan.header.track_alias == peer->upstream_high_alias &&
+        fan.header.group_id == peer->largest_group[1]) {
+      peer->last_high_time = Timestamp::MinusInfinity();
+    }
+    for (const auto& [sub_sess_id, down_sid] : fan.downstream_targets) {
       const auto sub_it = sessions_.find(sub_sess_id);
       if (sub_it != sessions_.end() && sub_it->second->quic) {
         sub_it->second->quic->ResetStream(down_sid, app_error_code);
@@ -581,6 +601,19 @@ void EmbeddedMoqRelayServer::OnServerDatagramReceived(
   if (!dg.has_value()) {
     return;
   }
+  if (dg->track_alias == kMoqUpstreamAudioTrackAlias && pub_peer->upstream_audio_sub_sid) {
+    for (auto& [id, sub] : sessions_) {
+      if (id == pub_peer->session_id || !sub->quic || !sub->authenticated ||
+          sub->room_id != pub_peer->room_id)
+        continue;
+      auto audio_sub = sub->audio_subscriptions.find(pub_peer->audio_peer_namespace);
+      if (audio_sub == sub->audio_subscriptions.end())
+        continue;
+      dg->track_alias = audio_sub->second.downstream_track_alias;
+      SendMoqAudioObject(sub->quic.get(), *dg);
+    }
+    return;
+  }
   if (dg->track_alias == kMoqUpstreamDataTrackAlias) {
     const uint64_t remapped_gid =
         RemapPublisherDataGroupId(pub_peer->publisher_tag, dg->group_id);
@@ -621,8 +654,7 @@ void EmbeddedMoqRelayServer::BroadcastNamespaceChange(
 
 void EmbeddedMoqRelayServer::OpenUpstreamSubscriptionsToPublisher(
     PeerSession* pub_peer) {
-  if (pub_peer == nullptr || !pub_peer->quic ||
-      pub_peer->upstream_high_sub_sid.has_value()) {
+  if (pub_peer == nullptr || !pub_peer->quic) {
     return;
   }
   auto open_up_sub = [&](const char* track_name, uint8_t prio) {
@@ -630,7 +662,9 @@ void EmbeddedMoqRelayServer::OpenUpstreamSubscriptionsToPublisher(
     MoqControlMessage sub;
     sub.type = MoqControlMessageType::kSubscribe;
     sub.request_id = AllocateServerRequestId(pub_peer);
-    sub.track_namespace = pub_peer->video_peer_namespace;
+    sub.track_namespace = std::string_view(track_name) == "audio/opus"
+                              ? pub_peer->audio_peer_namespace
+                              : pub_peer->video_peer_namespace;
     sub.track_name = track_name;
     sub.parameters.forward = 1;
     sub.parameters.subscriber_priority = prio;
@@ -640,6 +674,10 @@ void EmbeddedMoqRelayServer::OpenUpstreamSubscriptionsToPublisher(
     pub_peer->quic->WriteStream(sid, sub.Encode(), /*fin=*/false);
     return sid;
   };
+  if (!pub_peer->audio_peer_namespace.fields.empty() && !pub_peer->upstream_audio_sub_sid)
+    pub_peer->upstream_audio_sub_sid = open_up_sub("audio/opus", 4);
+  if (!pub_peer->is_video_publisher || pub_peer->upstream_high_sub_sid)
+    return;
   pub_peer->upstream_low_sub_sid = open_up_sub("video/low", 16);
   pub_peer->upstream_high_sub_sid = open_up_sub("video/high", 32);
 }
@@ -836,6 +874,13 @@ void EmbeddedMoqRelayServer::RemoveClientRequestStream(PeerSession* peer,
   if (pub_it != peer->published_namespaces.end()) {
     const MoqtTrackNamespace ns = pub_it->second;
     peer->published_namespaces.erase(pub_it);
+    if (ns.fields.size() >= 4 && ns.fields[3] == "audio" && peer->upstream_audio_sub_sid) {
+      peer->audio_peer_namespace = {};
+      if (peer->quic)
+        peer->quic->ResetStream(*peer->upstream_audio_sub_sid, 0);
+      peer->upstream_sub_rx_bufs.erase(*peer->upstream_audio_sub_sid);
+      peer->upstream_audio_sub_sid.reset();
+    }
     if (ns.fields.size() >= 4 && ns.fields[3] == "video") {
       peer->is_video_publisher = false;
       if (peer->upstream_low_sub_sid.has_value()) {
@@ -865,7 +910,11 @@ void EmbeddedMoqRelayServer::RemoveClientRequestStream(PeerSession* peer,
       peer->client_published_aliases.erase(
           *req_it->second.published_track_alias);
     }
-    if (req_it->second.role == ClientRequestStreamState::Role::kSubscribeVideo) {
+    if (req_it->second.role == ClientRequestStreamState::Role::kSubscribeAudio) {
+      auto it = peer->audio_subscriptions.find(req_it->second.ns);
+      if (it != peer->audio_subscriptions.end() && it->second.bidi_stream_id == stream_id)
+        peer->audio_subscriptions.erase(it);
+    } else if (req_it->second.role == ClientRequestStreamState::Role::kSubscribeVideo) {
       const auto grp_it = peer->video_subscriptions.find(req_it->second.ns);
       if (grp_it != peer->video_subscriptions.end()) {
         if (grp_it->second.low_sub.has_value() &&
@@ -881,8 +930,7 @@ void EmbeddedMoqRelayServer::RemoveClientRequestStream(PeerSession* peer,
           peer->video_subscriptions.erase(grp_it);
         }
       }
-    } else if (req_it->second.role ==
-               ClientRequestStreamState::Role::kSubscribeData) {
+    } else if (req_it->second.role == ClientRequestStreamState::Role::kSubscribeData) {
       peer->has_data_subscription = false;
     }
     peer->client_request_streams.erase(req_it);
@@ -1094,6 +1142,10 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
           peer->peer_id = msg->track_namespace.fields[2];
         }
         peer->published_namespaces[stream_id] = msg->track_namespace;
+        if (msg->track_namespace.fields.size() == 5 && msg->track_namespace.fields[3] == "audio" &&
+            msg->track_namespace.fields[4] == "opus")
+          peer->audio_peer_namespace =
+              MoqtTrackNamespace::MakePeerNamespace(peer->room_id, peer->peer_id);
 
         if (msg->track_namespace.fields.size() >= 4 &&
             msg->track_namespace.fields[3] == "video") {
@@ -1111,8 +1163,8 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
         rok.type = MoqControlMessageType::kRequestOk;
         peer->quic->WriteStream(stream_id, rok.Encode(), /*fin=*/false);
 
+        OpenUpstreamSubscriptionsToPublisher(peer);
         if (peer->is_video_publisher) {
-          OpenUpstreamSubscriptionsToPublisher(peer);
           for (const auto& [sub_id, sub_peer] : sessions_) {
             if (sub_id == peer->session_id) {
               continue;
@@ -1163,6 +1215,15 @@ void EmbeddedMoqRelayServer::HandleClientRequestBytes(
           peer->room_id = msg->track_namespace.fields[1];
         }
 
+        if (msg->track_name == "audio/opus") {
+          rst.role = ClientRequestStreamState::Role::kSubscribeAudio;
+          MoqControlMessage ok;
+          ok.type = MoqControlMessageType::kSubscribeOk;
+          ok.track_alias = ++peer->next_track_alias;
+          peer->audio_subscriptions[rst.ns] = {stream_id, ok.track_alias, SpatialLayer::kHigh, 1};
+          peer->quic->WriteStream(stream_id, ok.Encode(), false);
+          break;
+        }
         if (msg->track_name.rfind("data", 0) == 0) {
           rst.role = ClientRequestStreamState::Role::kSubscribeData;
           peer->has_data_subscription = true;
@@ -1443,7 +1504,23 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
     fanout.kind = UpstreamSubgroupFanout::Kind::kSubgroup;
     fanout.header = *hdr;
 
-    if (hdr->track_alias == kMoqUpstreamDataTrackAlias) {
+    if (hdr->track_alias == kMoqUpstreamAudioTrackAlias && publisher->upstream_audio_sub_sid) {
+      for (auto& [id, sub] : sessions_) {
+        if (id == publisher->session_id || !sub->quic || !sub->authenticated ||
+            sub->room_id != publisher->room_id)
+          continue;
+        auto it = sub->audio_subscriptions.find(publisher->audio_peer_namespace);
+        if (it == sub->audio_subscriptions.end())
+          continue;
+        auto sid = sub->quic->OpenUnidirectionalStream(4, (int64_t{1} << 51) + hdr->group_id);
+        auto down = *hdr;
+        down.track_alias = it->second.downstream_track_alias;
+        sub->quic->WriteStream(sid, down.Encode(), false);
+        fanout.downstream_targets.emplace_back(id, sid);
+      }
+      payload_to_forward = {fanout.header_buf.data() + hdr_consumed,
+                            fanout.header_buf.size() - hdr_consumed};
+    } else if (hdr->track_alias == kMoqUpstreamDataTrackAlias) {
       // 零拷贝高优扇出房间内 MoQ 数据轨道子组流，并按发布者会话重映射 group_id 消除多发布者同房间碰撞。
       const uint64_t remapped_gid =
           RemapPublisherDataGroupId(publisher->publisher_tag, hdr->group_id);
@@ -1499,9 +1576,18 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
               ? SpatialLayer::kLow
               : SpatialLayer::kHigh;
       const size_t lidx = (stream_layer == SpatialLayer::kHigh) ? 1 : 0;
+      // 迟到的旧组不能恢复已经暂停的层，也不能使订阅者回退到旧关键帧。
+      if (hdr->group_id < publisher->largest_group[lidx]) {
+        fanout.header_buf.clear();
+        if (fanout.fin_received) {
+          publisher->inbound_uni_streams.erase(stream_id);
+        } else {
+          publisher->quic->StopSending(stream_id, kMoqtResetCancelled);
+        }
+        return;
+      }
       publisher->largest_group[lidx] =
-          std::max(publisher->largest_group[lidx],
-                   std::min(hdr->group_id, kMaxQuicVarIntValue - 1));
+          std::min(hdr->group_id, kMaxQuicVarIntValue - 1);
 
       if (stream_layer == SpatialLayer::kLow) {
         publisher->has_low_layer = true;
@@ -1528,8 +1614,8 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
             (target_sub_it != sessions_.end()) ? target_sub_it->second->quic.get()
                                                : nullptr;
         for (auto& [in_sid, in_fan] : publisher->inbound_uni_streams) {
-          if (in_sid == stream_id ||
-              in_fan.kind != UpstreamSubgroupFanout::Kind::kSubgroup ||
+          if (in_sid == stream_id || in_fan.kind != UpstreamSubgroupFanout::Kind::kSubgroup ||
+              in_fan.header.track_alias == kMoqUpstreamAudioTrackAlias ||
               in_fan.header.track_alias == kMoqUpstreamDataTrackAlias) {
             continue;
           }
@@ -1558,8 +1644,8 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
                                                         QuicServerSessionHandle*
                                                             slow_quic) {
         for (auto& [in_sid, in_fan] : publisher->inbound_uni_streams) {
-          if (in_sid == stream_id ||
-              in_fan.kind != UpstreamSubgroupFanout::Kind::kSubgroup ||
+          if (in_sid == stream_id || in_fan.kind != UpstreamSubgroupFanout::Kind::kSubgroup ||
+              in_fan.header.track_alias == kMoqUpstreamAudioTrackAlias ||
               in_fan.header.track_alias == kMoqUpstreamDataTrackAlias) {
             continue;
           }
@@ -1710,9 +1796,17 @@ void EmbeddedMoqRelayServer::HandleUnidirectionalBytes(
   }
 
   if (!payload_to_forward.empty() || fanout.fin_received) {
-    const bool is_media_subgroup =
-        (fanout.kind == UpstreamSubgroupFanout::Kind::kSubgroup &&
-         fanout.header.track_alias != kMoqUpstreamDataTrackAlias);
+    const bool is_media_subgroup = (fanout.kind == UpstreamSubgroupFanout::Kind::kSubgroup &&
+                                    fanout.header.track_alias != kMoqUpstreamAudioTrackAlias &&
+                                    fanout.header.track_alias != kMoqUpstreamDataTrackAlias);
+    // 同一子组会连续承载多帧，按媒体数据的最近到达时间检测暂停。
+    if (is_media_subgroup && !payload_to_forward.empty() && fanout.header.subgroup_id == 0) {
+      const bool low = fanout.header.track_alias == publisher->upstream_low_alias;
+      if (fanout.header.group_id == publisher->largest_group[low ? 0 : 1]) {
+        auto& last = low ? publisher->last_low_time : publisher->last_high_time;
+        last = clock_->CurrentTime();
+      }
+    }
     for (auto tit = fanout.downstream_targets.begin();
          tit != fanout.downstream_targets.end();) {
       const uint64_t sub_sess_id = tit->first;

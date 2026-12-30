@@ -41,6 +41,9 @@ inline constexpr const char* kHttp3Alpn = "h3";
 // RFC 9000 第 16 节 QUIC 变长整数编解码（供 QUIC v1 与 HTTP/3 / WebTransport 层使用）。
 class QuicVarInt {
  public:
+  static constexpr size_t EncodedSize(uint64_t val) {
+    return val <= 63 ? 1 : val <= 16383 ? 2 : val <= 1073741823ULL ? 4 : 8;
+  }
   static void Append(uint64_t val, std::vector<uint8_t>* dst);
   static bool Read(ArrayView<const uint8_t> data,
                    size_t* offset,
@@ -187,11 +190,16 @@ inline constexpr uint64_t kMoqtReqErrInvalidRange = 0x11;
 inline constexpr uint64_t kMoqtReqErrDuplicateSubscription = 0x19;
 inline constexpr uint64_t kMoqtReqErrPrefixOverlap = 0x30;
 
+// draft-17 表 16 中的流重置错误码。
+inline constexpr uint64_t kMoqtResetCancelled = 0x01;
+inline constexpr uint64_t kMoqtResetDeliveryTimeout = 0x02;
+
 // draft-17 第 2.4.1 节结构化轨道命名空间（0..32 个非空字节字段元组）。
 struct MoqtTrackNamespace {
   std::vector<std::string> fields;
 
   bool empty() const { return fields.empty(); }
+  bool ValidWithTrackName(std::string_view name) const;
   bool operator==(const MoqtTrackNamespace& o) const {
     return fields == o.fields;
   }
@@ -389,6 +397,27 @@ struct MoqtObjectDatagram {
 };
 
 // MoQ 数据轨道固定轨道别名约定（与视频低清层=1、高清层=2 隔离解复用）。
+// 优先用数据报传递语音，超出对端限制时每包独立成流。
+template <class Quic>
+void SendMoqAudioObject(Quic* quic, MoqtObjectDatagram dg) {
+  auto wire = dg.Encode();
+  if (wire.size() <= quic->max_datagram_size() && quic->SendDatagram(wire) == RTC_OK)
+    return;
+  auto sid = quic->OpenUnidirectionalStream(4, (int64_t{1} << 51) + dg.group_id);
+  MoqSubgroupHeader header;
+  header.track_alias = dg.track_alias;
+  header.group_id = dg.group_id;
+  header.end_of_group = true;
+  header.publisher_priority = 4;
+  MoqtSubgroupObject obj;
+  obj.payload = std::move(dg.payload);
+  wire = header.Encode();
+  auto encoded = obj.Encode(std::nullopt, false);
+  wire.insert(wire.end(), encoded.begin(), encoded.end());
+  quic->WriteStream(sid, wire, true);
+}
+
+inline constexpr uint64_t kMoqUpstreamAudioTrackAlias = 4;
 inline constexpr uint64_t kMoqUpstreamDataTrackAlias = 3;
 inline constexpr uint64_t kMoqDownstreamDataTrackAlias = 50;
 
@@ -437,6 +466,7 @@ class MoqBweAdapter {
                 DataRate max_bitrate,
                 DataRate start_bitrate = DataRate::Zero());
 
+  void Reset();
   TargetTransferRate ConvertSnapshot(const QuicCongestionSnapshot& snap) const;
 
  private:
@@ -476,6 +506,8 @@ class MoqRelayBackend final : public ISessionBackend,
   int SendEncodedFrame(EncodedVideoFrame frame) override;
   void SetLayerActive(SpatialLayer layer, bool active) override;
   void ReportDecodeTime(TimeDelta decode_time) override;
+  int SetAudioSubscription(const std::string& peer, rtc_audio_subscription_e mode) override;
+  int SendAudioPacket(AudioPacket packet) override;
   int SubscribeRemoteTrack(const std::string& track_id,
                            SpatialLayer preferred_layer) override;
   int SwitchSubscribedLayer(const std::string& track_id,
@@ -533,6 +565,8 @@ class MoqRelayBackend final : public ISessionBackend,
     kPublishVideoNamespace,
     kPublishDataNamespace,
     kSubscribeData,
+    kPublishAudioNamespace,
+    kSubscribeAudio,
     kSubscribeVideoLow,
     kSubscribeVideoHigh,
     kRequestUpdate,
@@ -613,7 +647,12 @@ class MoqRelayBackend final : public ISessionBackend,
 
   uint64_t AllocateClientRequestId();
   std::string ExtractPeerIdFromIdOrSlash(std::string_view track_or_peer_id) const;
+  void RemoveAudioSubscription(uint64_t stream_id);
+  void ReconcileAudio(const std::string& peer);
+  void DeliverAudio(uint64_t alias, const std::vector<uint8_t>& payload);
   void SendSubscribePairForTrack(SubscribedTrackContext* ctx);
+  void FinishOutboundGroup(size_t layer_idx,
+                           std::optional<uint64_t> reset_code);
   void SendEncodedFrameOnWorker(EncodedVideoFrame f);
   void FlushPendingPreSetupTraffic();
   void HandleControlStreamBytes(std::vector<uint8_t>* buf);
@@ -633,7 +672,7 @@ class MoqRelayBackend final : public ISessionBackend,
   int EnsureDataChannelForLabelOnWorker(const std::string& label,
                                         const DataChannelConfig* explicit_cfg);
   void AnnounceDataChannelNamespaceOnWorker(MoqDataChannelState* dch);
-  void TransmitMoqDataMessageOnWorker(int channel_id,
+  int TransmitMoqDataMessageOnWorker(int channel_id,
                                       ArrayView<const uint8_t> payload,
                                       bool is_binary,
                                       bool is_close);
@@ -674,6 +713,11 @@ class MoqRelayBackend final : public ISessionBackend,
   MoqtRequestIdTracker seen_server_request_ids_;
   bool draining_deferred_inbound_requests_ = false;
   std::map<uint64_t, uint64_t> active_inbound_req_id_to_stream_;
+  std::map<std::string, rtc_audio_subscription_e> audio_modes_;
+  std::set<std::string> audio_publishers_;
+  std::map<std::string, uint64_t> audio_subscriptions_;
+  std::map<uint64_t, std::string> audio_aliases_;
+  uint64_t audio_group_ = 0;
   std::map<uint64_t, uint64_t> active_track_alias_to_stream_;
   std::set<uint64_t> inbound_published_aliases_;
   std::deque<EncodedVideoFrame> pending_pre_setup_frames_;
@@ -691,14 +735,13 @@ class MoqRelayBackend final : public ISessionBackend,
   std::map<uint64_t, std::string> alias_to_track_id_;
   uint64_t next_playout_timer_token_ = 0;
 
-  // MoQ 数据轨道通道状态表与句柄校验集。
+  // 数据通道状态和待发预算只在工作队列访问。
   int next_dc_id_ = 0;
   std::map<int, MoqDataChannelState> data_channels_;
   std::map<std::string, int> label_to_dc_id_;
   std::set<std::pair<std::string, int>> notified_remote_dc_peers_;
   std::multimap<Timestamp, uint64_t> ttl_data_streams_;
-  mutable std::mutex dc_handles_mu_;
-  std::set<int> valid_dc_ids_;
+  size_t pending_data_bytes_ = 0;
 
   // 用于 OnBackendStatsSnapshot 回调的遥测统计计数器。
   Timestamp last_stats_time_ = Timestamp::MinusInfinity();

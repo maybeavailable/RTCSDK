@@ -16,21 +16,50 @@
 #include <openssl/rand.h>
 
 #include "modules/rtp_rtcp/byte_io.h"
+#include "rtc_base/json_utils.h"
 #include "rtc_base/logging.h"
 
 namespace rtc {
 
 namespace {
 constexpr uint32_t kStunFingerprintXor = 0x5354554Eu;
+constexpr TimeDelta kConsentLifetime = TimeDelta::Seconds(30);
 
-void WriteUint64BE(uint8_t* dst, uint64_t val) {
-  WriteBigEndian32(dst, static_cast<uint32_t>(val >> 32));
-  WriteBigEndian32(dst + 4, static_cast<uint32_t>(val & 0xFFFFFFFFULL));
+TimeDelta ConsentInterval() {
+  uint32_t random = 0;
+  RAND_bytes(reinterpret_cast<uint8_t*>(&random), sizeof(random));
+  return TimeDelta::Millis(4000 + random % 2001);
 }
 
-uint64_t ReadUint64BE(const uint8_t* src) {
-  return (static_cast<uint64_t>(ReadBigEndian32(src)) << 32) |
-         static_cast<uint64_t>(ReadBigEndian32(src + 4));
+bool ParseCandidateFields(std::istream& input,
+                          IceCandidate& candidate,
+                          std::string& host,
+                          uint16_t& port) {
+  std::string component, priority, port_str, typ, type;
+  if (!(input >> candidate.foundation >> component >> candidate.protocol >>
+        priority >> host >> port_str >> typ >> type) ||
+      !ParseUint32(component, &candidate.component) || candidate.component != 1 ||
+      !ParseUint32(priority, &candidate.priority) || candidate.priority == 0 ||
+      candidate.priority > 0x7FFFFFFFu || !ParseUint16(port_str, &port) ||
+      port == 0 || typ != "typ") {
+    return false;
+  }
+  std::transform(candidate.protocol.begin(), candidate.protocol.end(),
+                 candidate.protocol.begin(), [](unsigned char ch) {
+                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
+                                                ? (ch - 'A' + 'a')
+                                                : ch);
+                 });
+  if (type == "srflx") {
+    candidate.type = IceCandidateType::kSrflx;
+  } else if (type == "prflx") {
+    candidate.type = IceCandidateType::kPrflx;
+  } else if (type == "relay") {
+    candidate.type = IceCandidateType::kRelay;
+  } else if (type != "host") {
+    return false;
+  }
+  return candidate.protocol == "udp";
 }
 
 void AppendAttr(uint16_t type,
@@ -89,12 +118,12 @@ std::optional<boost::asio::ip::udp::endpoint> ParseXorEndpointAttr(
   const uint8_t family = val[1];
   const uint16_t port =
       ReadBigEndian16(val + 2) ^ static_cast<uint16_t>(kStunMagicCookie >> 16);
-  if (family == 0x01) {
+  if (family == 0x01 && len == 8) {
     const uint32_t ip = ReadBigEndian32(val + 4) ^ kStunMagicCookie;
     return boost::asio::ip::udp::endpoint(boost::asio::ip::address_v4(ip),
                                           port);
   }
-  if (family == 0x02 && len >= 20) {
+  if (family == 0x02 && len == 20) {
     boost::asio::ip::address_v6::bytes_type b;
     uint8_t xor_mask[16];
     WriteBigEndian32(xor_mask, kStunMagicCookie);
@@ -160,12 +189,20 @@ std::string StunMessage::ComputeLongTermKey(std::string_view username,
 
   unsigned char digest[EVP_MAX_MD_SIZE];
   unsigned int digest_len = 0;
-  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-  EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
-  EVP_DigestUpdate(ctx, input.data(), input.size());
-  EVP_DigestFinal_ex(ctx, digest, &digest_len);
-  EVP_MD_CTX_free(ctx);
+  if (EVP_Digest(input.data(), input.size(), digest, &digest_len,
+                 EVP_md5(), nullptr) != 1 || digest_len != 16) {
+    return {};
+  }
   return std::string(reinterpret_cast<const char*>(digest), digest_len);
+}
+
+StunMessage StunMessage::UnknownAttributeError() const {
+  StunMessage error;
+  error.type_ = static_cast<StunMessageType>(static_cast<uint16_t>(type_) | 0x0110);
+  error.tx_id_ = tx_id_;
+  error.set_error_code(420, "Unknown Attribute");
+  error.unknown_attributes_ = unknown_required_attributes_;
+  return error;
 }
 
 std::vector<uint8_t> StunMessage::Serialize(std::string_view integrity_key,
@@ -200,12 +237,12 @@ std::vector<uint8_t> StunMessage::Serialize(std::string_view integrity_key,
   }
   if (ice_controlling_.has_value()) {
     uint8_t b[8];
-    WriteUint64BE(b, *ice_controlling_);
+    WriteBigEndian64(b, *ice_controlling_);
     AppendAttr(stun_attr_type::kIceControlling, b, 8, &out);
   }
   if (ice_controlled_.has_value()) {
     uint8_t b[8];
-    WriteUint64BE(b, *ice_controlled_);
+    WriteBigEndian64(b, *ice_controlled_);
     AppendAttr(stun_attr_type::kIceControlled, b, 8, &out);
   }
   if (channel_number_.has_value()) {
@@ -238,6 +275,14 @@ std::vector<uint8_t> StunMessage::Serialize(std::string_view integrity_key,
     AppendAttr(stun_attr_type::kErrorCode, err_val.data(), err_val.size(),
                &out);
   }
+  if (!unknown_attributes_.empty()) {
+    std::vector<uint8_t> types(2 * unknown_attributes_.size());
+    for (size_t i = 0; i < unknown_attributes_.size(); ++i) {
+      WriteBigEndian16(types.data() + 2 * i, unknown_attributes_[i]);
+    }
+    AppendAttr(stun_attr_type::kUnknownAttributes, types.data(), types.size(),
+               &out);
+  }
   if (xor_mapped_.has_value()) {
     AppendXorEndpointAttr(stun_attr_type::kXorMappedAddress, *xor_mapped_,
                           tx_id_, &out);
@@ -253,15 +298,22 @@ std::vector<uint8_t> StunMessage::Serialize(std::string_view integrity_key,
     AppendAttr(stun_attr_type::kData, data_->data(), data_->size(), &out);
   }
 
+  const size_t trailers = (integrity_key.empty() ? 0 : 24) +
+                          (add_fingerprint ? 8 : 0);
+  if (out.size() - 20 + trailers > 0xFFFFu) {
+    return {};
+  }
   if (!integrity_key.empty()) {
     const uint16_t len_with_mi = static_cast<uint16_t>((out.size() - 20) + 24);
     WriteBigEndian16(out.data() + 2, len_with_mi);
 
     unsigned char hmac_val[20];
     unsigned int hmac_len = 0;
-    HMAC(EVP_sha1(), integrity_key.data(),
-         static_cast<int>(integrity_key.size()), out.data(), out.size(),
-         hmac_val, &hmac_len);
+    if (!HMAC(EVP_sha1(), integrity_key.data(),
+              static_cast<int>(integrity_key.size()), out.data(), out.size(),
+              hmac_val, &hmac_len) || hmac_len != sizeof(hmac_val)) {
+      return {};
+    }
     AppendAttr(stun_attr_type::kMessageIntegrity, hmac_val, 20, &out);
   }
 
@@ -290,7 +342,7 @@ std::optional<StunMessage> StunMessage::Parse(
   const uint8_t* data = packet.data();
   const size_t len = packet.size();
   const uint16_t msg_len = ReadBigEndian16(data + 2);
-  if ((msg_len % 4) != 0 || static_cast<size_t>(20 + msg_len) > len) {
+  if ((msg_len % 4) != 0 || static_cast<size_t>(20 + msg_len) != len) {
     return std::nullopt;
   }
 
@@ -300,15 +352,11 @@ std::optional<StunMessage> StunMessage::Parse(
 
   bool mi_verified = verify_integrity_key.empty();
   bool saw_mi = false;
-  bool saw_fp = false;
+  uint64_t seen_attributes = 0;
   size_t offset = 20;
   const size_t end = 20 + msg_len;
 
   while (offset + 4 <= end) {
-    if (saw_fp) {
-      // RFC 5389 第 15.5 节：FINGERPRINT 之后禁止出现任何属性。
-      return std::nullopt;
-    }
     const uint16_t attr_type = ReadBigEndian16(data + offset);
     const uint16_t attr_len = ReadBigEndian16(data + offset + 2);
     const size_t padded_len = (static_cast<size_t>(attr_len) + 3) & ~size_t{3};
@@ -320,9 +368,28 @@ std::optional<StunMessage> StunMessage::Parse(
       offset += 4 + padded_len;
       continue;
     }
+    // RFC 8489 第 14 节使用首个同名属性。创建权限可携带多个对端地址。
+    if (attr_type < 64 && attr_type != stun_attr_type::kXorPeerAddress) {
+      const uint64_t bit = uint64_t{1} << attr_type;
+      if (seen_attributes & bit) {
+        offset += 4 + padded_len;
+        continue;
+      }
+      seen_attributes |= bit;
+    }
     const uint8_t* val = data + offset + 4;
 
     switch (attr_type) {
+      case stun_attr_type::kMappedAddress:
+        break;
+      case stun_attr_type::kUnknownAttributes:
+        if (attr_len % 2 != 0) {
+          return std::nullopt;
+        }
+        for (size_t i = 0; i < attr_len; i += 2) {
+          msg.unknown_attributes_.push_back(ReadBigEndian16(val + i));
+        }
+        break;
       case stun_attr_type::kUsername:
         msg.username_.emplace(reinterpret_cast<const char*>(val), attr_len);
         break;
@@ -333,52 +400,67 @@ std::optional<StunMessage> StunMessage::Parse(
         msg.nonce_.emplace(reinterpret_cast<const char*>(val), attr_len);
         break;
       case stun_attr_type::kPriority:
-        if (attr_len == 4) {
-          msg.priority_ = ReadBigEndian32(val);
+        if (attr_len != 4) {
+          return std::nullopt;
         }
+        msg.priority_ = ReadBigEndian32(val);
         break;
       case stun_attr_type::kUseCandidate:
+        if (attr_len != 0) {
+          return std::nullopt;
+        }
         msg.use_candidate_ = true;
         break;
       case stun_attr_type::kIceControlling:
-        if (attr_len == 8) {
-          msg.ice_controlling_ = ReadUint64BE(val);
+        if (attr_len != 8) {
+          return std::nullopt;
+        }
+        if (!msg.ice_controlling_) {
+          msg.ice_controlling_ = ReadBigEndian64(val);
         }
         break;
       case stun_attr_type::kIceControlled:
-        if (attr_len == 8) {
-          msg.ice_controlled_ = ReadUint64BE(val);
+        if (attr_len != 8) {
+          return std::nullopt;
+        }
+        if (!msg.ice_controlled_) {
+          msg.ice_controlled_ = ReadBigEndian64(val);
         }
         break;
       case stun_attr_type::kChannelNumber:
-        if (attr_len >= 2) {
-          msg.channel_number_ = ReadBigEndian16(val);
+        if (attr_len != 4) {
+          return std::nullopt;
         }
+        msg.channel_number_ = ReadBigEndian16(val);
         break;
       case stun_attr_type::kLifetime:
-        if (attr_len == 4) {
-          msg.lifetime_ = ReadBigEndian32(val);
+        if (attr_len != 4) {
+          return std::nullopt;
         }
+        msg.lifetime_ = ReadBigEndian32(val);
         break;
       case stun_attr_type::kRequestedTransport:
-        if (attr_len >= 1) {
-          msg.requested_transport_ = val[0];
+        if (attr_len != 4) {
+          return std::nullopt;
         }
+        msg.requested_transport_ = val[0];
         break;
       case stun_attr_type::kData:
         msg.data_.emplace(val, val + attr_len);
         break;
       case stun_attr_type::kSoftware:
-        msg.software_.emplace(reinterpret_cast<const char*>(val), attr_len);
+        if (!msg.software_) {
+          msg.software_.emplace(reinterpret_cast<const char*>(val), attr_len);
+        }
         break;
       case stun_attr_type::kErrorCode:
-        if (attr_len >= 4) {
-          msg.error_code_ = static_cast<int>(val[2] & 0x07) * 100 + val[3];
-          if (attr_len > 4) {
-            msg.error_reason_.assign(reinterpret_cast<const char*>(val + 4),
-                                     attr_len - 4);
-          }
+        if (attr_len < 4 || (val[2] & 7) < 3 || (val[2] & 7) > 6 ||
+            val[3] > 99) {
+          return std::nullopt;
         }
+        msg.error_code_ = static_cast<int>(val[2] & 0x07) * 100 + val[3];
+        msg.error_reason_.assign(reinterpret_cast<const char*>(val + 4),
+                                 attr_len - 4);
         break;
       case stun_attr_type::kXorMappedAddress:
         msg.xor_mapped_ = ParseXorEndpointAttr(val, attr_len, msg.tx_id_);
@@ -403,10 +485,11 @@ std::optional<StunMessage> StunMessage::Parse(
                            static_cast<uint16_t>((offset - 20) + 24));
           unsigned char expected[20];
           unsigned int exp_len = 0;
-          HMAC(EVP_sha1(), verify_integrity_key.data(),
-               static_cast<int>(verify_integrity_key.size()), prefix.data(),
-               prefix.size(), expected, &exp_len);
-          if (CRYPTO_memcmp(expected, val, 20) != 0) {
+          if (!HMAC(EVP_sha1(), verify_integrity_key.data(),
+                    static_cast<int>(verify_integrity_key.size()), prefix.data(),
+                    prefix.size(), expected, &exp_len) ||
+              exp_len != sizeof(expected) ||
+              CRYPTO_memcmp(expected, val, sizeof(expected)) != 0) {
             RTC_LOG(kVerbose) << "STUN MESSAGE-INTEGRITY verification failed";
             return std::nullopt;
           }
@@ -414,16 +497,13 @@ std::optional<StunMessage> StunMessage::Parse(
         }
         break;
       case stun_attr_type::kFingerprint:
-        if (attr_len != 4) {
+        if (attr_len != 4 || offset + 8 != end) {
           return std::nullopt;
         }
-        saw_fp = true;
+        msg.has_fingerprint_ = true;
         {
-          std::vector<uint8_t> prefix(data, data + offset);
-          WriteBigEndian16(prefix.data() + 2,
-                           static_cast<uint16_t>((offset - 20) + 8));
           boost::crc_32_type crc;
-          crc.process_bytes(prefix.data(), prefix.size());
+          crc.process_bytes(data, offset);
           const uint32_t expected_fp = crc.checksum() ^ kStunFingerprintXor;
           if (ReadBigEndian32(val) != expected_fp) {
             RTC_LOG(kWarning) << "STUN FINGERPRINT CRC32 mismatch";
@@ -432,6 +512,13 @@ std::optional<StunMessage> StunMessage::Parse(
         }
         break;
       default:
+        if (attr_type < 0x8000u) {
+          // 请求经认证后返回 420，响应与指示中无法理解的必选属性使报文无效。
+          if ((static_cast<uint16_t>(msg.type_) & 0x0110u) != 0) {
+            return std::nullopt;
+          }
+          msg.unknown_required_attributes_.push_back(attr_type);
+        }
         break;
     }
     offset += 4 + padded_len;
@@ -448,6 +535,10 @@ std::optional<StunMessage> StunMessage::Parse(
 std::vector<uint8_t> TurnChannelDataCodec::Wrap(
     uint16_t channel_number,
     ArrayView<const uint8_t> payload) {
+  if (channel_number < 0x4000u || channel_number > 0x4FFFu ||
+      payload.size() > 0xFFFFu) {
+    return {};
+  }
   const size_t padded = (payload.size() + 3) & ~size_t{3};
   std::vector<uint8_t> out(4 + padded, 0);
   WriteBigEndian16(out.data(), channel_number);
@@ -581,21 +672,8 @@ std::optional<IceCandidate> IceCandidate::FromSdpAttribute(
   std::istringstream iss{std::string(line)};
   IceCandidate c;
   std::string ip_str;
-  std::string typ_kw;
-  std::string typ_val;
   uint16_t port = 0;
-  if (!(iss >> c.foundation >> c.component >> c.protocol >> c.priority >>
-        ip_str >> port >> typ_kw >> typ_val) ||
-      c.component != 1 || port == 0 || typ_kw != "typ") {
-    return std::nullopt;
-  }
-  std::transform(c.protocol.begin(), c.protocol.end(), c.protocol.begin(),
-                 [](unsigned char ch) {
-                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
-                                                ? (ch - 'A' + 'a')
-                                                : ch);
-                 });
-  if (c.protocol != "udp") {
+  if (!ParseCandidateFields(iss, c, ip_str, port)) {
     return std::nullopt;
   }
   boost::system::error_code ec;
@@ -609,17 +687,6 @@ std::optional<IceCandidate> IceCandidate::FromSdpAttribute(
           ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
           : boost::asio::ip::address(boost::asio::ip::address_v4::any()),
       0);
-  if (typ_val == "srflx") {
-    c.type = IceCandidateType::kSrflx;
-  } else if (typ_val == "prflx") {
-    c.type = IceCandidateType::kPrflx;
-  } else if (typ_val == "relay") {
-    c.type = IceCandidateType::kRelay;
-  } else if (typ_val == "host") {
-    c.type = IceCandidateType::kHost;
-  } else {
-    return std::nullopt;
-  }
 
   std::string ext_key;
   std::string ext_val;
@@ -632,19 +699,10 @@ std::optional<IceCandidate> IceCandidate::FromSdpAttribute(
       raddr_str = ext_val;
       has_raddr = true;
     } else if (ext_key == "rport") {
-      uint32_t rp = 0;
-      bool digits_ok = !ext_val.empty() && ext_val.size() <= 5;
-      for (char ch : ext_val) {
-        if (ch < '0' || ch > '9') {
-          digits_ok = false;
-          break;
-        }
-        rp = rp * 10 + static_cast<uint32_t>(ch - '0');
+      if (!ParseUint16(ext_val, &rport_val)) {
+        return std::nullopt;
       }
-      if (digits_ok && rp <= 65535) {
-        rport_val = static_cast<uint16_t>(rp);
-        has_rport = true;
-      }
+      has_rport = true;
     }
   }
   if (has_raddr) {
@@ -873,33 +931,34 @@ boost::asio::ip::udp::endpoint IceTransportChannel::DefaultLocalBaseEndpoint(
 bool IceTransportChannel::IsAuthorizedRemoteDataSource(
     const boost::asio::ip::udp::endpoint& from,
     bool via_turn_relay) const {
-  if (selected_pair_idx_.has_value() && *selected_pair_idx_ < pairs_.size()) {
-    const auto& sel = pairs_[*selected_pair_idx_];
-    if (sel.remote.address == from && sel.via_turn_relay == via_turn_relay) {
-      return true;
-    }
+  if (!HasConsent(clock_->CurrentTime())) {
+    return false;
   }
-  for (const auto& p : pairs_) {
-    if (p.remote.address == from && p.via_turn_relay == via_turn_relay &&
-        (p.nominated || p.state == PairState::kSucceeded)) {
-      return true;
-    }
+  const auto& pair = pairs_[*selected_pair_idx_];
+  return pair.remote.address == from && pair.via_turn_relay == via_turn_relay;
+}
+
+void IceTransportChannel::ChangeRole(bool controlling) {
+  if (controlling_role_ == controlling || selected_pair_idx_) {
+    return;
   }
-  for (const auto& rc : remote_candidates_) {
-    if (rc.address == from) {
-      return true;
-    }
+  controlling_role_ = controlling;
+  RAND_bytes(reinterpret_cast<uint8_t*>(&tie_breaker_), sizeof(tie_breaker_));
+  pending_pings_.clear();
+  for (auto& pair : pairs_) {
+    pair.nomination_pending = false;
+    pair.check_id.reset();
+    pair.state = PairState::kWaiting;
+    pair.unacked_pings = 0;
+    pair.last_ping_sent = Timestamp::MinusInfinity();
   }
-  return false;
+  RebuildCandidatePairs();
 }
 
 void IceTransportChannel::SetIceControlling(bool controlling) {
   network_queue_->PostTask(SafeTask(safety_.flag(), [this, controlling]() {
     RTC_DCHECK_RUN_ON(&net_checker_);
-    if (controlling_role_ != controlling) {
-      controlling_role_ = controlling;
-      RebuildCandidatePairs();
-    }
+    ChangeRole(controlling || remote_params_.ice_lite);
   }));
 }
 
@@ -914,7 +973,9 @@ void IceTransportChannel::SetRemoteIceParameters(const IceParameters& params) {
   network_queue_->PostTask(SafeTask(safety_.flag(), [this, params]() {
     RTC_DCHECK_RUN_ON(&net_checker_);
     remote_params_ = params;
-    RebuildCandidatePairs();
+    if (params.ice_lite) {
+      ChangeRole(true);
+    }
   }));
 }
 
@@ -1002,7 +1063,8 @@ bool IceTransportChannel::StartGatheringAndBind(uint16_t preferred_local_port) {
     if (getifaddrs(&ifaddr) == 0 && ifaddr != nullptr) {
       uint16_t pref = 65535;
       for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == nullptr || (ifa->ifa_flags & IFF_UP) == 0) {
+        if (ifa->ifa_addr == nullptr || (ifa->ifa_flags & IFF_UP) == 0 ||
+            (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
           continue;
         }
         if (ifa->ifa_addr->sa_family == AF_INET && v4_ok) {
@@ -1047,27 +1109,6 @@ bool IceTransportChannel::StartGatheringAndBind(uint16_t preferred_local_port) {
       }
       freeifaddrs(ifaddr);
     }
-    if (local_candidates_.empty()) {
-      IceCandidate lo;
-      lo.type = IceCandidateType::kHost;
-      lo.priority = IceCandidate::ComputePriority(IceCandidateType::kHost);
-      if (v4_ok) {
-        const auto lo_ip = boost::asio::ip::make_address_v4("127.0.0.1");
-        lo.address = boost::asio::ip::udp::endpoint(lo_ip, local_port_v4);
-        lo.foundation =
-            IceCandidate::ComputeFoundation(IceCandidateType::kHost, lo_ip);
-      } else {
-        const auto lo_ip6 = boost::asio::ip::address_v6::loopback();
-        lo.address = boost::asio::ip::udp::endpoint(lo_ip6, bound_port_v6_);
-        lo.foundation =
-            IceCandidate::ComputeFoundation(IceCandidateType::kHost, lo_ip6);
-      }
-      local_candidates_.push_back(lo);
-      if (auto* obs = observer_.load(std::memory_order_acquire)) {
-        obs->OnLocalCandidateGathered(lo);
-      }
-    }
-
     RTC_LOG(kInfo) << "ICE socket bound on UDP port=" << local_port_v4
                    << " (v6_port=" << bound_port_v6_
                    << ") gathered_host_candidates=" << local_candidates_.size();
@@ -1123,6 +1164,9 @@ bool IceTransportChannel::StartGatheringAndBind(uint16_t preferred_local_port) {
 
 int IceTransportChannel::SendRawUdp(const boost::asio::ip::udp::endpoint& dst,
                                     ArrayView<const uint8_t> bytes) {
+  if (bytes.empty()) {
+    return -1;
+  }
   boost::system::error_code ec;
   if (dst.address().is_v6()) {
     if (!socket_v6_ || !socket_v6_->is_open()) {
@@ -1259,10 +1303,9 @@ void IceTransportChannel::SendStunProbeToServer(size_t server_index,
   const size_t max_eps = std::min<size_t>(entry.resolved_endpoints.size(), 2);
   for (size_t k = 0; k < max_eps; ++k) {
     StunMessage req(StunMessageType::kBindingRequest);
-    if (entry.pending_stun_tx_ids.size() >= 16) {
-      entry.pending_stun_tx_ids.erase(entry.pending_stun_tx_ids.begin());
-    }
-    entry.pending_stun_tx_ids.insert(req.transaction_id());
+    const auto tx = entry.pending_stun_tx_ids.emplace(
+        entry.resolved_endpoints[k], req.transaction_id());
+    req.set_transaction_id(tx.first->second);
     auto bytes = req.Serialize("", true);
     SendRawUdp(entry.resolved_endpoints[k], bytes);
   }
@@ -1352,6 +1395,16 @@ void IceTransportChannel::StartTurnAllocation(const TurnServerSpec& turn) {
   SendRawUdp(turn.server_endpoint, bytes);
 }
 
+bool IceTransportChannel::HasTurnPermission(const boost::asio::ip::address& peer,
+                                            Timestamp now) const {
+  if (!turn_state_ || !turn_state_->allocated) {
+    return false;
+  }
+  const auto& permissions = turn_state_->permission_refreshed_at;
+  const auto it = permissions.find(peer);
+  return it != permissions.end() && now - it->second < TimeDelta::Seconds(300);
+}
+
 void IceTransportChannel::EnsureTurnPeerBound(
     const boost::asio::ip::udp::endpoint& peer_ep) {
   RTC_DCHECK_RUN_ON(&net_checker_);
@@ -1379,19 +1432,19 @@ void IceTransportChannel::EnsureTurnPeerBound(
   const Timestamp now = clock_->CurrentTime();
   constexpr TimeDelta kPermissionRefreshInterval = TimeDelta::Seconds(240);
   constexpr TimeDelta kChannelBindRefreshInterval = TimeDelta::Seconds(480);
-  constexpr TimeDelta kInFlightBindCooldown = TimeDelta::Millis(250);
+  constexpr TimeDelta kInFlightBindCooldown = TimeDelta::Millis(500);
 
-  const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep);
+  const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep.address());
   const bool perm_fresh =
       (perm_it != turn_state_->permission_refreshed_at.end() &&
        perm_it->second.IsFinite() &&
        (now - perm_it->second) < kPermissionRefreshInterval);
   if (!perm_fresh) {
-    const auto last_perm = turn_state_->last_perm_req_sent.find(peer_ep);
+    const auto last_perm = turn_state_->last_perm_req_sent.find(peer_ep.address());
     if (last_perm == turn_state_->last_perm_req_sent.end() ||
         !last_perm->second.IsFinite() ||
         (now - last_perm->second) >= kInFlightBindCooldown) {
-      turn_state_->last_perm_req_sent[peer_ep] = now;
+      turn_state_->last_perm_req_sent[peer_ep.address()] = now;
       StunMessage perm(StunMessageType::kCreatePermissionRequest);
       perm.set_username(turn_state_->spec.username);
       perm.set_realm(turn_state_->realm);
@@ -1444,9 +1497,14 @@ int IceTransportChannel::SendViaTurnRelay(
     return -1;
   }
   EnsureTurnPeerBound(peer_ep);
+  const Timestamp now = clock_->CurrentTime();
+  if (!HasTurnPermission(peer_ep.address(), now)) {
+    return -1;
+  }
   const auto ch_it = turn_state_->peer_to_channel.find(peer_ep);
   if (ch_it != turn_state_->peer_to_channel.end() &&
-      turn_state_->confirmed_channels.count(ch_it->second) > 0) {
+      turn_state_->confirmed_channels.count(ch_it->second) > 0 &&
+      now - turn_state_->channel_bound_at.at(ch_it->second) < TimeDelta::Seconds(600)) {
     const auto ch_wire = TurnChannelDataCodec::Wrap(ch_it->second, payload);
     return SendRawUdp(turn_state_->spec.server_endpoint, ch_wire) >= 0
                ? static_cast<int>(payload.size())
@@ -1464,17 +1522,19 @@ int IceTransportChannel::SendViaTurnRelay(
 void IceTransportChannel::AddRemoteCandidate(const IceCandidate& remote) {
   network_queue_->PostTask(SafeTask(safety_.flag(), [this, remote]() {
     RTC_DCHECK_RUN_ON(&net_checker_);
-    if (remote.address.port() == 0 || remote_candidates_.size() >= 64) {
+    if (consent_expired_ || remote.address.port() == 0 ||
+        remote_candidates_.size() >= 64) {
       return;
     }
     const bool dup = std::any_of(
         remote_candidates_.begin(), remote_candidates_.end(),
         [&remote](const IceCandidate& c) {
-          return c.address == remote.address && c.type == remote.type;
+          return c.address == remote.address;
         });
     if (dup) {
       return;
     }
+    const bool first_pair = pairs_.empty();
     remote_candidates_.push_back(remote);
     if (turn_state_.has_value() && turn_state_->allocated) {
       EnsureTurnPeerBound(remote.address);
@@ -1485,7 +1545,8 @@ void IceTransportChannel::AddRemoteCandidate(const IceCandidate& remote) {
         cur_st == IceTransportState::kFailed) {
       SetState(IceTransportState::kChecking);
     }
-    if (!pairs_.empty() && !selected_pair_idx_.has_value()) {
+    // RFC 8445 第 6.1.4.2 节：仅首对可立即检查，批量新增的候选由 Ta 定时器调度。
+    if (first_pair && !pairs_.empty() && !selected_pair_idx_) {
       SendConnectivityCheck(0);
     }
   }));
@@ -1510,22 +1571,8 @@ void IceTransportChannel::AddRemoteCandidateOrHostname(
   std::istringstream iss{std::string(line)};
   IceCandidate tmpl;
   std::string host_str;
-  std::string typ_kw;
-  std::string typ_val;
   uint16_t port = 0;
-  if (!(iss >> tmpl.foundation >> tmpl.component >> tmpl.protocol >>
-        tmpl.priority >> host_str >> port >> typ_kw >> typ_val) ||
-      tmpl.component != 1 || port == 0 || typ_kw != "typ" ||
-      host_str.size() <= 6) {
-    return;
-  }
-  std::transform(tmpl.protocol.begin(), tmpl.protocol.end(),
-                 tmpl.protocol.begin(), [](unsigned char ch) {
-                   return static_cast<char>((ch >= 'A' && ch <= 'Z')
-                                                ? (ch - 'A' + 'a')
-                                                : ch);
-                 });
-  if (tmpl.protocol != "udp") {
+  if (!ParseCandidateFields(iss, tmpl, host_str, port)) {
     return;
   }
   std::string host_lower = host_str;
@@ -1539,15 +1586,6 @@ void IceTransportChannel::AddRemoteCandidateOrHostname(
       host_lower.substr(host_lower.size() - 6) != ".local") {
     return;
   }
-  if (typ_val == "srflx") {
-    tmpl.type = IceCandidateType::kSrflx;
-  } else if (typ_val == "prflx") {
-    tmpl.type = IceCandidateType::kPrflx;
-  } else if (typ_val == "relay") {
-    tmpl.type = IceCandidateType::kRelay;
-  } else {
-    tmpl.type = IceCandidateType::kHost;
-  }
 
   network_queue_->PostTask(
       SafeTask(safety_.flag(), [this, tmpl, host_str, port]() {
@@ -1558,11 +1596,11 @@ void IceTransportChannel::AddRemoteCandidateOrHostname(
         resolver_->async_resolve(
             host_str, std::to_string(port),
             SafeTask(safety_.flag(),
-                     [this, tmpl, port](
+                     [this, tmpl, port, ufrag = local_params_.ufrag](
                          const boost::system::error_code& ec,
                          boost::asio::ip::udp::resolver::results_type res) {
                        RTC_DCHECK_RUN_ON(&net_checker_);
-                       if (ec) {
+                       if (ec || ufrag != local_params_.ufrag) {
                          return;
                        }
                        const bool v4_ok = socket_ && socket_->is_open();
@@ -1586,6 +1624,8 @@ void IceTransportChannel::RestartIce(const IceParameters& new_local_params) {
     RTC_DCHECK_RUN_ON(&net_checker_);
     RTC_LOG(kInfo) << "Performing ICE Restart (new ufrag="
                    << new_local_params.ufrag << ")";
+    consent_expired_ = false;
+    RAND_bytes(reinterpret_cast<uint8_t*>(&tie_breaker_), sizeof(tie_breaker_));
     local_params_ = new_local_params;
     remote_params_ = IceParameters{};
     remote_candidates_.clear();
@@ -1639,7 +1679,7 @@ void IceTransportChannel::RebuildCandidatePairs() {
         PairEndpointKey{sel.local.address, sel.remote.address, sel.via_turn_relay};
   }
 
-  std::vector<std::tuple<StunTransactionId, PairEndpointKey, Timestamp>>
+  std::vector<std::tuple<StunTransactionId, PairEndpointKey, PendingPing>>
       saved_pings;
   saved_pings.reserve(pending_pings_.size());
   for (const auto& [tx_id, ping] : pending_pings_) {
@@ -1648,7 +1688,7 @@ void IceTransportChannel::RebuildCandidatePairs() {
       saved_pings.emplace_back(
           tx_id,
           PairEndpointKey{p.local.address, p.remote.address, p.via_turn_relay},
-          ping.sent_time);
+          ping);
     }
   }
 
@@ -1674,12 +1714,7 @@ void IceTransportChannel::RebuildCandidatePairs() {
       if (lc.address.address().is_v4() != rc.address.address().is_v4()) {
         continue;
       }
-      if (lc.type != IceCandidateType::kRelay &&
-          rc.type != IceCandidateType::kRelay &&
-          lc.address.address().is_loopback() !=
-              rc.address.address().is_loopback()) {
-        continue;
-      }
+      // 本端通配套接字也能访问显式指定的本机代理，无需发布回环主机候选。
       CandidatePair pair;
       pair.local = lc;
       pair.remote = rc;
@@ -1691,6 +1726,9 @@ void IceTransportChannel::RebuildCandidatePairs() {
               PairEndpointKey{lc.address, rc.address, pair.via_turn_relay})) {
         pair.state = prev->state;
         pair.nominated = prev->nominated;
+        pair.nomination_pending = prev->nomination_pending;
+        pair.check_id = prev->check_id;
+        pair.permission_wait_start = prev->permission_wait_start;
         pair.last_ping_sent = prev->last_ping_sent;
         pair.last_response_received = prev->last_response_received;
         pair.unacked_pings = prev->unacked_pings;
@@ -1721,46 +1759,22 @@ void IceTransportChannel::RebuildCandidatePairs() {
     }
   }
 
-  std::sort(pairs_.begin(), pairs_.end(),
-            [](const CandidatePair& a, const CandidatePair& b) {
-              return a.priority > b.priority;
-            });
+  std::stable_sort(
+      pairs_.begin(), pairs_.end(),
+      [](const CandidatePair& a, const CandidatePair& b) { return a.priority > b.priority; });
   if (pairs_.size() > 256) {
-    auto is_protected_pair = [&](const CandidatePair& p) {
-      if (prev_selected_key.has_value() &&
-          p.local.address == prev_selected_key->local_ep &&
-          p.remote.address == prev_selected_key->remote_ep &&
-          p.via_turn_relay == prev_selected_key->via_relay) {
-        return true;
-      }
-      return p.nominated || p.via_turn_relay ||
-             p.local.type == IceCandidateType::kRelay ||
-             p.remote.type == IceCandidateType::kRelay;
-    };
-    std::vector<CandidatePair> tail_protected;
-    for (size_t i = 256; i < pairs_.size() && tail_protected.size() < 64; ++i) {
-      if (is_protected_pair(pairs_[i])) {
-        tail_protected.push_back(pairs_[i]);
-      }
-    }
-    if (tail_protected.empty()) {
-      pairs_.resize(256);
-    } else {
-      const size_t head_budget = 256 - tail_protected.size();
-      std::vector<CandidatePair> trimmed;
-      trimmed.reserve(256);
-      for (size_t i = 0; i < 256 && trimmed.size() < head_budget; ++i) {
-        trimmed.push_back(pairs_[i]);
-      }
-      for (auto& tp : tail_protected) {
-        trimmed.push_back(std::move(tp));
-      }
-      std::sort(trimmed.begin(), trimmed.end(),
-                [](const CandidatePair& a, const CandidatePair& b) {
-                  return a.priority > b.priority;
-                });
-      pairs_ = std::move(trimmed);
-    }
+    // 优先保留已选路径和正在提名的路径，避免后到的候选挤掉有效连接。
+    const auto first_other = std::stable_partition(
+        pairs_.begin(), pairs_.end(), [](const CandidatePair& p) {
+          return p.nominated || p.nomination_pending;
+        });
+    std::stable_partition(first_other, pairs_.end(), [](const CandidatePair& p) {
+      return p.via_turn_relay || p.remote.type == IceCandidateType::kRelay;
+    });
+    pairs_.resize(256);
+    std::stable_sort(
+        pairs_.begin(), pairs_.end(),
+        [](const CandidatePair& a, const CandidatePair& b) { return a.priority > b.priority; });
   }
 
   if (prev_selected_key.has_value()) {
@@ -1774,59 +1788,95 @@ void IceTransportChannel::RebuildCandidatePairs() {
     }
   }
 
-  for (const auto& [tx_id, key, sent_ts] : saved_pings) {
+  for (auto& [tx_id, key, ping] : saved_pings) {
     for (size_t i = 0; i < pairs_.size(); ++i) {
       if (pairs_[i].local.address == key.local_ep &&
           pairs_[i].remote.address == key.remote_ep &&
           pairs_[i].via_turn_relay == key.via_relay) {
-        pending_pings_[tx_id] = PendingPing{i, sent_ts};
+        ping.pair_index = i;
+        pending_pings_[tx_id] = ping;
         break;
       }
     }
   }
 }
 
+bool IceTransportChannel::HasConsent(Timestamp now) const {
+  return selected_pair_idx_ &&
+         now - pairs_[*selected_pair_idx_].last_response_received < kConsentLifetime;
+}
+
+void IceTransportChannel::RevokeConsent() {
+  // RFC 7675 第 5 节规定同一组凭证不得在过期后重新取得发送许可。
+  consent_expired_ = true;
+  if (selected_pair_idx_) {
+    pairs_[*selected_pair_idx_].nominated = false;
+    selected_pair_idx_.reset();
+  }
+  pending_pings_.clear();
+  SetState(IceTransportState::kDisconnected);
+}
+
+void IceTransportChannel::SelectPair(size_t index) {
+  auto& pair = pairs_[index];
+  pair.nominated = true;
+  pair.nomination_pending = false;
+  selected_pair_idx_ = index;
+  pending_pings_.clear();
+  next_consent_check_ = clock_->CurrentTime() + ConsentInterval();
+  RTC_LOG(kInfo) << "ICE pair nominated: " << pair.local.address
+                 << " <-> " << pair.remote.address;
+  SetState(IceTransportState::kConnected);
+}
+
 void IceTransportChannel::SendConnectivityCheck(size_t pair_index) {
   RTC_DCHECK_RUN_ON(&net_checker_);
-  const bool has_sock = (socket_ && socket_->is_open()) ||
-                        (socket_v6_ && socket_v6_->is_open());
-  if (!has_sock || pair_index >= pairs_.size() || remote_params_.pwd.empty()) {
+  if (pair_index >= pairs_.size() || remote_params_.pwd.empty() ||
+      remote_params_.ufrag.empty() || local_params_.ufrag.empty() ||
+      consent_expired_) {
     return;
   }
-
   CandidatePair& pair = pairs_[pair_index];
+  const Timestamp now = clock_->CurrentTime();
+  // 创建权限和绑定通道均可安装权限，任一成功后再启动检查事务。
+  if (pair.via_turn_relay && !HasTurnPermission(pair.remote.address.address(), now)) {
+    EnsureTurnPeerBound(pair.remote.address);
+    if (!pair.permission_wait_start.IsFinite()) {
+      pair.permission_wait_start = now;
+    } else if (now - pair.permission_wait_start >= TimeDelta::Millis(39500)) {
+      pair.state = PairState::kFailed;
+    }
+    return;
+  }
+  pair.permission_wait_start = Timestamp::MinusInfinity();
   StunMessage req(StunMessageType::kBindingRequest);
   req.set_username(remote_params_.ufrag + ":" + local_params_.ufrag);
-  req.set_priority(IceCandidate::ComputePriority(IceCandidateType::kPrflx));
-  if (controlling_role_) {
-    req.set_ice_controlling(tie_breaker_);
-    if (remote_params_.ice_lite || pair.state == PairState::kSucceeded) {
-      req.set_use_candidate(true);
-    }
+  if (selected_pair_idx_) {
+    // 许可探测只发送一次，每次使用新事务，允许稍早的响应先到达。
+    next_consent_check_ = now + ConsentInterval();
   } else {
-    req.set_ice_controlled(tie_breaker_);
-  }
-
-  const Timestamp now = clock_->CurrentTime();
-  // 定期清理超时未应答（如不可达内网候选或弱网丢包）的 STUN Binding 事务记录，防止 pending_pings_ 持续增长泄漏。
-  for (auto it = pending_pings_.begin(); it != pending_pings_.end();) {
-    if ((now - it->second.sent_time) > TimeDelta::Seconds(5)) {
-      it = pending_pings_.erase(it);
+    req.set_priority(IceCandidate::ComputePriority(
+        IceCandidateType::kPrflx, (pair.local.priority >> 8) & 0xffff));
+    if (controlling_role_) {
+      req.set_ice_controlling(tie_breaker_);
+      req.set_use_candidate(pair.nomination_pending);
     } else {
-      ++it;
+      req.set_ice_controlled(tie_breaker_);
+    }
+    if (pair.check_id) {
+      req.set_transaction_id(*pair.check_id);
+    } else {
+      pair.check_id = req.transaction_id();
+    }
+    pair.last_ping_sent = now;
+    ++pair.unacked_pings;
+    if (pair.state != PairState::kSucceeded) {
+      pair.state = PairState::kInProgress;
     }
   }
-  while (pending_pings_.size() >= 256) {
-    pending_pings_.erase(pending_pings_.begin());
-  }
-  pending_pings_[req.transaction_id()] = PendingPing{pair_index, now};
-  pair.last_ping_sent = now;
-  ++pair.unacked_pings;
-  if (pair.state == PairState::kWaiting) {
-    pair.state = PairState::kInProgress;
-  }
-
-  auto wire = req.Serialize(remote_params_.pwd, true);
+  pending_pings_[req.transaction_id()] =
+      PendingPing{pair_index, now, req.use_candidate()};
+  const auto wire = req.Serialize(remote_params_.pwd, true);
   if (pair.via_turn_relay) {
     SendViaTurnRelay(pair.remote.address, wire);
   } else {
@@ -1841,7 +1891,7 @@ void IceTransportChannel::OnPeriodicCheckTick() {
   // TURN 分配未完成时的 RTO 指数退避重传与多服务器超时切换，防止不可达 TURN 永久卡住收集结算。
   if (turn_state_.has_value() && !turn_state_->allocated) {
     const int shift = std::clamp(turn_state_->alloc_tx_count - 1, 0, 3);
-    const TimeDelta rto = TimeDelta::Millis(250LL << shift);
+    const TimeDelta rto = TimeDelta::Millis(500LL << shift);
     if (turn_state_->alloc_tx_count < 4) {
       if (turn_state_->last_alloc_tx.IsMinusInfinity() ||
           (now - turn_state_->last_alloc_tx) >= rto) {
@@ -1883,8 +1933,7 @@ void IceTransportChannel::OnPeriodicCheckTick() {
     if (turn_state_->lifetime_sec > 0 &&
         (turn_state_->last_refresh_sent.IsMinusInfinity() ||
          (now - turn_state_->last_refresh_sent) >=
-             TimeDelta::Seconds(
-                 std::max<int64_t>(30, turn_state_->lifetime_sec / 2)))) {
+             TimeDelta::Millis(500LL * turn_state_->lifetime_sec))) {
       turn_state_->last_refresh_sent = now;
       StunMessage refresh(StunMessageType::kRefreshRequest);
       refresh.set_username(turn_state_->spec.username);
@@ -1904,7 +1953,7 @@ void IceTransportChannel::OnPeriodicCheckTick() {
     constexpr TimeDelta kChannelBindRefreshInterval = TimeDelta::Seconds(480);
     std::vector<boost::asio::ip::udp::endpoint> peers_to_refresh;
     for (const auto& [peer_ep, ch] : turn_state_->peer_to_channel) {
-      const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep);
+      const auto perm_it = turn_state_->permission_refreshed_at.find(peer_ep.address());
       const bool need_perm =
           (perm_it == turn_state_->permission_refreshed_at.end() ||
            !perm_it->second.IsFinite() ||
@@ -1930,7 +1979,7 @@ void IceTransportChannel::OnPeriodicCheckTick() {
     if (!entry.spec.is_turn && !entry.srflx_gathered && !entry.stun_exhausted &&
         !entry.resolved_endpoints.empty()) {
       const int shift = std::clamp(entry.stun_tx_count - 1, 0, 3);
-      const TimeDelta rto = TimeDelta::Millis(250LL << shift);
+      const TimeDelta rto = TimeDelta::Millis(500LL << shift);
       if (entry.stun_tx_count < 4) {
         if (entry.last_stun_tx.IsMinusInfinity() ||
             (now - entry.last_stun_tx) >= rto) {
@@ -1944,28 +1993,23 @@ void IceTransportChannel::OnPeriodicCheckTick() {
     }
   }
 
-  if (selected_pair_idx_.has_value() && *selected_pair_idx_ < pairs_.size()) {
-    auto& sel = pairs_[*selected_pair_idx_];
-    if (sel.last_ping_sent.IsMinusInfinity() ||
-        (now - sel.last_ping_sent) >= TimeDelta::Millis(500)) {
+  if (selected_pair_idx_) {
+    if (!HasConsent(now)) {
+      RevokeConsent();
+    } else if (now >= next_consent_check_) {
+      for (auto it = pending_pings_.begin(); it != pending_pings_.end();) {
+        if (now - it->second.sent_time >= kConsentLifetime) {
+          it = pending_pings_.erase(it);
+        } else {
+          ++it;
+        }
+      }
       SendConnectivityCheck(*selected_pair_idx_);
     }
-    if (sel.last_response_received.IsFinite() &&
-        (now - sel.last_response_received) > TimeDelta::Seconds(5)) {
-      RTC_LOG(kWarning) << "ICE nominated pair timed out after 5s silence";
-      sel.nominated = false;
-      sel.state = PairState::kInProgress;
-      SetState(IceTransportState::kDisconnected);
-      selected_pair_idx_.reset();
-    }
-  } else if (!pairs_.empty() && !remote_params_.pwd.empty()) {
-    const IceTransportState cur_st = state_.load(std::memory_order_relaxed);
-    if (cur_st == IceTransportState::kNew) {
+  } else if (!consent_expired_ && !pairs_.empty() && !remote_params_.pwd.empty()) {
+    if (state() == IceTransportState::kNew) {
       SetState(IceTransportState::kChecking);
     }
-
-    constexpr int kMaxUnackedChecksPerPair = 16;
-    bool sent_check = false;
     bool any_non_failed = false;
     const size_t n = pairs_.size();
     for (size_t step = 0; step < n; ++step) {
@@ -1974,20 +2018,31 @@ void IceTransportChannel::OnPeriodicCheckTick() {
       if (p.state == PairState::kFailed) {
         continue;
       }
-      if (p.unacked_pings >= kMaxUnackedChecksPerPair &&
-          p.last_ping_sent.IsFinite() &&
-          (now - p.last_ping_sent) >= TimeDelta::Millis(500)) {
+      if (p.state == PairState::kSucceeded && !p.nomination_pending) {
+        any_non_failed = true;
+        continue;
+      }
+      // RFC 8489 第 6.2.1 节使用同一事务重传，七次发送后等待 16 倍初始 RTO。
+      const int shift = std::clamp(p.unacked_pings - 1, 0, 5);
+      const auto rto = TimeDelta::Millis(500LL << (p.unacked_pings >= 7 ? 4 : shift));
+      if (p.last_ping_sent.IsFinite() && now - p.last_ping_sent < rto) {
+        any_non_failed = true;
+        continue;
+      }
+      if (p.unacked_pings >= 7) {
+        pending_pings_.erase(*p.check_id);
+        p.check_id.reset();
         p.state = PairState::kFailed;
+        if (p.nomination_pending) {
+          SetState(IceTransportState::kFailed);
+          break;
+        }
         continue;
       }
       any_non_failed = true;
-      if (!sent_check && p.unacked_pings < kMaxUnackedChecksPerPair &&
-          (p.last_ping_sent.IsMinusInfinity() ||
-           (now - p.last_ping_sent) >= TimeDelta::Millis(200))) {
-        SendConnectivityCheck(idx);
-        next_check_pair_cursor_ = (idx + 1) % n;
-        sent_check = true;
-      }
+      SendConnectivityCheck(idx);
+      next_check_pair_cursor_ = (idx + 1) % n;
+      break;
     }
 
     bool servers_settled = false;
@@ -2118,19 +2173,9 @@ void IceTransportChannel::HandleIncomingStun(
     if (turn_msg->type() == StunMessageType::kDataIndication) {
       if (turn_state_->allocated && turn_msg->xor_peer_address().has_value() &&
           turn_msg->data().has_value()) {
-        const auto& peer_ep = *turn_msg->xor_peer_address();
+        const auto peer_ep = *turn_msg->xor_peer_address();
         // RFC 8656 第 9 节：TURN 权限按对端 IP 地址授权（不绑定端口），兼容对称型 NAT 对端反射端口变化后的 DataIndication。
-        bool ip_permitted = (turn_state_->peer_to_channel.count(peer_ep) > 0);
-        if (!ip_permitted) {
-          for (const auto& [perm_ep, ts] : turn_state_->permission_refreshed_at) {
-            (void)ts;
-            if (perm_ep.address() == peer_ep.address()) {
-              ip_permitted = true;
-              break;
-            }
-          }
-        }
-        if (ip_permitted) {
+        if (HasTurnPermission(peer_ep.address(), now)) {
           HandleUdpDatagram(*turn_msg->data(), peer_ep,
                             /*via_turn_relay=*/true);
         }
@@ -2192,6 +2237,11 @@ void IceTransportChannel::HandleIncomingStun(
         turn_state_->integrity_key = StunMessage::ComputeLongTermKey(
             turn_state_->spec.username, turn_state_->realm,
             turn_state_->spec.password);
+        if (turn_state_->integrity_key.empty()) {
+          turn_state_->pending_alloc_tx_ids.clear();
+          turn_state_->alloc_tx_count = 4;
+          return;
+        }
         turn_state_->pending_alloc_tx_ids.clear();
 
         StunMessage auth_alloc(StunMessageType::kAllocateRequest);
@@ -2208,11 +2258,6 @@ void IceTransportChannel::HandleIncomingStun(
       } else if (err_code == 438) {
         // 已分配状态下遇到 438 Stale Nonce，立即使用新 Nonce 重发保活刷新与通道权限绑定。
         turn_state_->nonce = *turn_msg->nonce();
-        if (!turn_state_->realm.empty()) {
-          turn_state_->integrity_key = StunMessage::ComputeLongTermKey(
-              turn_state_->spec.username, turn_state_->realm,
-              turn_state_->spec.password);
-        }
         if (turn_msg->type() == StunMessageType::kRefreshErrorResponse) {
           turn_state_->pending_refresh_tx_ids.erase(turn_msg->transaction_id());
           turn_state_->last_refresh_sent = now;
@@ -2346,10 +2391,8 @@ void IceTransportChannel::HandleIncomingStun(
         turn_state_->confirmed_channels.insert(ch);
         turn_state_->channel_bound_at[ch] = now;
         const auto pit = turn_state_->channel_to_peer.find(ch);
-        if (pit != turn_state_->channel_to_peer.end() &&
-            turn_state_->permission_refreshed_at.find(pit->second) ==
-                turn_state_->permission_refreshed_at.end()) {
-          turn_state_->permission_refreshed_at[pit->second] = now;
+        if (pit != turn_state_->channel_to_peer.end()) {
+          turn_state_->permission_refreshed_at[pit->second.address()] = now;
         }
         turn_state_->pending_channel_binds.erase(bit);
       }
@@ -2362,7 +2405,7 @@ void IceTransportChannel::HandleIncomingStun(
           turn_state_->pending_permissions.find(turn_msg->transaction_id());
       if (pit != turn_state_->pending_permissions.end()) {
         for (const auto& ep : pit->second) {
-          turn_state_->permission_refreshed_at[ep] = now;
+          turn_state_->permission_refreshed_at[ep.address()] = now;
         }
         turn_state_->pending_permissions.erase(pit);
       }
@@ -2383,67 +2426,60 @@ void IceTransportChannel::HandleIncomingStun(
 
   const uint16_t raw_type = ReadBigEndian16(datagram.data());
   if (raw_type == static_cast<uint16_t>(StunMessageType::kBindingRequest)) {
-    if (local_params_.pwd.empty()) {
+    if (local_params_.pwd.empty() || local_params_.ufrag.empty()) {
       return;
     }
     auto req = StunMessage::Parse(datagram, local_params_.pwd);
-    if (!req.has_value() || !req->has_message_integrity()) {
+    const std::string prefix = local_params_.ufrag + ":";
+    if (!req || !req->has_fingerprint() || !req->username() ||
+        req->username()->rfind(prefix, 0) != 0 ||
+        req->username()->size() <= prefix.size() ||
+        (!remote_params_.ufrag.empty() &&
+         *req->username() != prefix + remote_params_.ufrag)) {
       return;
     }
-    if (!local_params_.ufrag.empty()) {
-      const std::string expected_prefix = local_params_.ufrag + ":";
-      if (!req->username().has_value() ||
-          req->username()->rfind(expected_prefix, 0) != 0 ||
-          req->username()->size() <= expected_prefix.size()) {
-        return;
+    auto reply = [&](StunMessage response) {
+      response.set_transaction_id(req->transaction_id());
+      const auto wire = response.Serialize(local_params_.pwd, true);
+      if (via_turn_relay) {
+        SendViaTurnRelay(from, wire);
+      } else {
+        SendRawUdp(from, wire);
       }
+    };
+    if (!req->unknown_required_attributes().empty()) {
+      reply(req->UnknownAttributeError());
+      return;
     }
-
-    // RFC 8445 §7.3.1.1：检测并解决双端角色冲突（发送 487 Role Conflict 或按 tie_breaker_ 翻转角色）。
-    if (controlling_role_ && req->ice_controlling().has_value()) {
-      if (tie_breaker_ >= *req->ice_controlling()) {
-        StunMessage err_resp(StunMessageType::kBindingErrorResponse);
-        err_resp.set_transaction_id(req->transaction_id());
-        err_resp.set_error_code(487, "Role Conflict");
-        auto err_wire = err_resp.Serialize(local_params_.pwd, true);
-        if (via_turn_relay) {
-          SendViaTurnRelay(from, err_wire);
-        } else {
-          SendRawUdp(from, err_wire);
-        }
-        return;
-      }
-      controlling_role_ = false;
-      RTC_LOG(kWarning) << "ICE role conflict resolved via tie-breaker: "
-                           "switched CONTROLLING -> CONTROLLED";
-      RebuildCandidatePairs();
-    } else if (!controlling_role_ && req->ice_controlled().has_value()) {
-      if (tie_breaker_ < *req->ice_controlled()) {
-        StunMessage err_resp(StunMessageType::kBindingErrorResponse);
-        err_resp.set_transaction_id(req->transaction_id());
-        err_resp.set_error_code(487, "Role Conflict");
-        auto err_wire = err_resp.Serialize(local_params_.pwd, true);
-        if (via_turn_relay) {
-          SendViaTurnRelay(from, err_wire);
-        } else {
-          SendRawUdp(from, err_wire);
-        }
-        return;
-      }
-      controlling_role_ = true;
-      RTC_LOG(kWarning) << "ICE role conflict resolved via tie-breaker: "
-                           "switched CONTROLLED -> CONTROLLING";
-      RebuildCandidatePairs();
+    const bool consent = !req->priority() && !req->ice_controlling() &&
+                         !req->ice_controlled() && !req->use_candidate();
+    if (!consent && (!req->priority() || *req->priority() == 0 ||
+                     *req->priority() > 0x7fffffffu ||
+                     req->ice_controlled().has_value() ==
+                         req->ice_controlling().has_value() ||
+                     (req->use_candidate() && !req->ice_controlling()))) {
+      StunMessage error(StunMessageType::kBindingErrorResponse);
+      error.set_error_code(400, "Bad Request");
+      reply(error);
+      return;
     }
-
+    if ((controlling_role_ && req->ice_controlling()) ||
+        (!controlling_role_ && req->ice_controlled())) {
+      if (selected_pair_idx_ || remote_params_.ice_lite ||
+          (controlling_role_ && tie_breaker_ >= *req->ice_controlling()) ||
+          (!controlling_role_ && tie_breaker_ < *req->ice_controlled())) {
+        StunMessage error(StunMessageType::kBindingErrorResponse);
+        error.set_error_code(487, "Role Conflict");
+        reply(error);
+        return;
+      }
+      ChangeRole(!controlling_role_);
+    }
     StunMessage resp(StunMessageType::kBindingResponse);
-    resp.set_transaction_id(req->transaction_id());
     resp.set_xor_mapped_address(from);
-    auto wire = resp.Serialize(local_params_.pwd, true);
-    if (via_turn_relay) {
-      SendViaTurnRelay(from, wire);
-    } else {
-      SendRawUdp(from, wire);
+    reply(resp);
+    if (consent || selected_pair_idx_ || consent_expired_) {
+      return;
     }
 
     size_t matched_idx = pairs_.size();
@@ -2468,28 +2504,18 @@ void IceTransportChannel::HandleIncomingStun(
           0);
       prflx.foundation = IceCandidate::ComputeFoundation(
           IceCandidateType::kPrflx, from.address());
-      IceCandidate chosen_local = local_candidates_.front();
-      for (const auto& lc : local_candidates_) {
-        if (lc.address.address().is_v4() == from.address().is_v4() &&
-            lc.type == IceCandidateType::kHost) {
-          chosen_local = lc;
-          break;
-        }
+      const auto local = std::find_if(
+          local_candidates_.begin(), local_candidates_.end(),
+          [&](const IceCandidate& lc) {
+            return lc.address.address().is_v4() == from.address().is_v4() &&
+                   lc.type == (via_turn_relay ? IceCandidateType::kRelay
+                                              : IceCandidateType::kHost);
+          });
+      if (local == local_candidates_.end()) {
+        return;
       }
       CandidatePair p;
-      if (via_turn_relay && turn_state_.has_value()) {
-        IceCandidate rc_local;
-        rc_local.type = IceCandidateType::kRelay;
-        rc_local.priority =
-            IceCandidate::ComputePriority(IceCandidateType::kRelay);
-        rc_local.address = turn_state_->relayed_ep;
-        rc_local.foundation = IceCandidate::ComputeFoundation(
-            IceCandidateType::kRelay, turn_state_->relayed_ep.address(),
-            turn_state_->spec.server_endpoint);
-        p.local = rc_local;
-      } else {
-        p.local = chosen_local;
-      }
+      p.local = *local;
       p.remote = prflx;
       const uint32_t ctrl_p =
           controlling_role_ ? p.local.priority : p.remote.priority;
@@ -2497,56 +2523,40 @@ void IceTransportChannel::HandleIncomingStun(
           controlling_role_ ? p.remote.priority : p.local.priority;
       p.priority = ComputeCandidatePairPriority(ctrl_p, ctle_p);
       p.via_turn_relay = via_turn_relay;
-      p.state = PairState::kSucceeded;
-      p.last_response_received = now;
       pairs_.push_back(p);
       matched_idx = pairs_.size() - 1;
     }
     if (matched_idx < pairs_.size()) {
-      pairs_[matched_idx].state = PairState::kSucceeded;
-      pairs_[matched_idx].last_response_received = now;
-      const bool honor_use_candidate = !controlling_role_ && req->use_candidate();
-      if (honor_use_candidate) {
-        pairs_[matched_idx].nominated = true;
-        selected_pair_idx_ = matched_idx;
-        SetState(IceTransportState::kConnected);
-      } else if (!selected_pair_idx_.has_value()) {
-        selected_pair_idx_ = matched_idx;
-        SetState(IceTransportState::kConnected);
-        if (controlling_role_) {
-          SendConnectivityCheck(matched_idx);
+      auto& pair = pairs_[matched_idx];
+      if (!controlling_role_ && req->use_candidate()) {
+        pair.nomination_pending = true;
+        if (pair.state == PairState::kSucceeded &&
+            now - pair.last_response_received < kConsentLifetime) {
+          SelectPair(matched_idx);
+          return;
         }
+      }
+      // 入站检查只触发反向检查，不授予本端发送许可。
+      if (pair.state == PairState::kWaiting || pair.state == PairState::kFailed ||
+          (pair.state == PairState::kSucceeded &&
+           now - pair.last_response_received >= kConsentLifetime)) {
+        pair.unacked_pings = 0;
+        pair.state = PairState::kWaiting;
+        SendConnectivityCheck(matched_idx);
       }
     }
     return;
   }
 
-  if (raw_type ==
-      static_cast<uint16_t>(StunMessageType::kBindingErrorResponse)) {
-    if (remote_params_.pwd.empty()) {
-      return;
-    }
-    auto err_resp = StunMessage::Parse(datagram, remote_params_.pwd);
-    if (err_resp.has_value() && err_resp->error_code().value_or(0) == 487 &&
-        pending_pings_.erase(err_resp->transaction_id()) > 0) {
-      controlling_role_ = !controlling_role_;
-      RTC_LOG(kWarning) << "ICE 487 Role Conflict resolved: switched to "
-                        << (controlling_role_ ? "CONTROLLING" : "CONTROLLED");
-      RebuildCandidatePairs();
-    }
-    return;
-  }
-
-  if (raw_type == static_cast<uint16_t>(StunMessageType::kBindingResponse)) {
+  if (!via_turn_relay &&
+      raw_type == static_cast<uint16_t>(StunMessageType::kBindingResponse)) {
     for (auto& entry : resolved_servers_) {
-      if (!entry.spec.is_turn && !entry.spec.use_tls &&
-          std::find(entry.resolved_endpoints.begin(),
-                    entry.resolved_endpoints.end(),
-                    from) != entry.resolved_endpoints.end()) {
+      const auto tx = entry.pending_stun_tx_ids.find(from);
+      if (tx != entry.pending_stun_tx_ids.end()) {
         auto srflx_resp = StunMessage::Parse(datagram, "");
-        if (srflx_resp.has_value() &&
-            entry.pending_stun_tx_ids.erase(srflx_resp->transaction_id()) > 0 &&
-            srflx_resp->xor_mapped_address().has_value()) {
+        if (srflx_resp && tx->second == srflx_resp->transaction_id() &&
+            srflx_resp->xor_mapped_address()) {
+          entry.pending_stun_tx_ids.clear();
           entry.srflx_gathered = true;
           const auto mapped_ep = *srflx_resp->xor_mapped_address();
           const bool already_present = std::any_of(
@@ -2576,63 +2586,79 @@ void IceTransportChannel::HandleIncomingStun(
             RebuildCandidatePairs();
           }
           NotifyServerGatheringProgress();
-        }
-        return;
-      }
-    }
-
-    if (remote_params_.pwd.empty()) {
-      return;
-    }
-    auto resp = StunMessage::Parse(datagram, remote_params_.pwd);
-    if (!resp.has_value() || !resp->has_message_integrity()) {
-      return;
-    }
-
-    const auto it = pending_pings_.find(resp->transaction_id());
-    if (it == pending_pings_.end()) {
-      return;
-    }
-    const size_t idx = it->second.pair_index;
-    // RFC 8445 第 7.2.5.2.1 节：校验 BindingResponse 的五元组源地址必须与对应探测请求的目标对端地址及中继标记一致。
-    if (idx >= pairs_.size() || pairs_[idx].via_turn_relay != via_turn_relay ||
-        pairs_[idx].remote.address != from) {
-      return;
-    }
-    const TimeDelta sample_rtt =
-        std::max(TimeDelta::Millis(1), now - it->second.sent_time);
-    pending_pings_.erase(it);
-
-    const int64_t prev_rtt_us = smoothed_rtt_us_.load(std::memory_order_relaxed);
-    const int64_t next_rtt_us =
-        static_cast<int64_t>(0.8 * prev_rtt_us + 0.2 * sample_rtt.us());
-    smoothed_rtt_us_.store(next_rtt_us, std::memory_order_release);
-
-    if (idx < pairs_.size()) {
-      auto& pair = pairs_[idx];
-      pair.state = PairState::kSucceeded;
-      pair.unacked_pings = 0;
-      pair.last_response_received = now;
-      if (!selected_pair_idx_.has_value() ||
-          !pairs_[*selected_pair_idx_].nominated ||
-          pair.priority > pairs_[*selected_pair_idx_].priority) {
-        if (controlling_role_) {
-          pair.nominated = true;
-        }
-        selected_pair_idx_ = idx;
-        RTC_LOG(kInfo) << "ICE candidate pair nominated: "
-                       << pair.local.address.address().to_string() << ":"
-                       << pair.local.address.port() << " <-> "
-                       << pair.remote.address.address().to_string() << ":"
-                       << pair.remote.address.port()
-                       << " (rtt_ms=" << (next_rtt_us / 1000) << ")";
-        SetState(IceTransportState::kConnected);
-        if (controlling_role_) {
-          // 立即发送携带 USE-CANDIDATE 的提名检查报文，实现毫秒级 P2P 路径锁定。
-          SendConnectivityCheck(idx);
+          return;
         }
       }
     }
+  }
+  const bool error =
+      raw_type == static_cast<uint16_t>(StunMessageType::kBindingErrorResponse);
+  if (remote_params_.pwd.empty() || consent_expired_ ||
+      (!error && raw_type != static_cast<uint16_t>(StunMessageType::kBindingResponse))) {
+    return;
+  }
+  if (selected_pair_idx_ && !HasConsent(now)) {
+    RevokeConsent();
+    return;
+  }
+  auto resp = StunMessage::Parse(datagram, remote_params_.pwd);
+  if (!resp || !resp->has_fingerprint() ||
+      (error ? !resp->error_code() : !resp->xor_mapped_address())) {
+    return;
+  }
+  const auto it = pending_pings_.find(resp->transaction_id());
+  if (it == pending_pings_.end()) {
+    return;
+  }
+  const PendingPing ping = it->second;
+  const size_t idx = ping.pair_index;
+  auto& pair = pairs_[idx];
+  if (pair.via_turn_relay != via_turn_relay || pair.remote.address != from) {
+    return;
+  }
+  pending_pings_.erase(it);
+  pair.check_id.reset();
+  if (error) {
+    if (*resp->error_code() == 403 && selected_pair_idx_) {
+      RevokeConsent();
+    } else if (*resp->error_code() == 487 && !selected_pair_idx_ &&
+               !remote_params_.ice_lite) {
+      ChangeRole(!controlling_role_);
+      for (size_t i = 0; i < pairs_.size(); ++i) {
+        if (pairs_[i].remote.address == from &&
+            pairs_[i].via_turn_relay == via_turn_relay) {
+          SendConnectivityCheck(i);
+          break;
+        }
+      }
+    } else if (!selected_pair_idx_) {
+      pair.state = PairState::kFailed;
+      if (pair.nomination_pending) {
+        SetState(IceTransportState::kFailed);
+      }
+    }
+    return;
+  }
+
+  if (pair.unacked_pings <= 1) {
+    const auto rtt = std::max(TimeDelta::Millis(1), now - ping.sent_time);
+    const int64_t prev = smoothed_rtt_us_.load(std::memory_order_relaxed);
+    smoothed_rtt_us_.store((4 * prev + rtt.us()) / 5, std::memory_order_release);
+  }
+  pair.state = PairState::kSucceeded;
+  pair.unacked_pings = 0;
+  pair.last_response_received = now;
+  if (selected_pair_idx_) {
+    return;
+  }
+  if (ping.nominating || (!controlling_role_ && pair.nomination_pending)) {
+    SelectPair(idx);
+  } else if (controlling_role_ &&
+             std::none_of(pairs_.begin(), pairs_.end(), [](const auto& p) {
+               return p.nomination_pending;
+             })) {
+    pair.nomination_pending = true;
+    SendConnectivityCheck(idx);
   }
 }
 
@@ -2652,7 +2678,10 @@ std::vector<IceCandidate> IceTransportChannel::LocalCandidatesSnapshot() const {
 
 int IceTransportChannel::SendPacket(ArrayView<const uint8_t> packet) {
   RTC_DCHECK_RUN_ON(&net_checker_);
-  if (!selected_pair_idx_.has_value()) {
+  if (!HasConsent(clock_->CurrentTime())) {
+    if (selected_pair_idx_) {
+      RevokeConsent();
+    }
     return -1;
   }
   const CandidatePair& sel = pairs_[*selected_pair_idx_];

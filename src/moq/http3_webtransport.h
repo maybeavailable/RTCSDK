@@ -5,6 +5,7 @@
 // 扩展 CONNECT（RFC 9220）、HTTP 数据报与 Capsule 协议（RFC 9297）以及
 // WebTransport over HTTP/3（draft-ietf-webtrans-http3-14）完整协议栈实现。
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -62,6 +63,7 @@ inline constexpr uint64_t kH3SettingsWtInitialMaxStreamsUni = 0x2B64ULL;
 inline constexpr uint64_t kH3SettingsWtInitialMaxStreamsBidi = 0x2B65ULL;
 
 // HTTP/3 与 WebTransport 错误码常量（RFC 9114 第 8.1 节与 WebTransport draft-14 第 9.5 节）。
+inline constexpr uint64_t kH3DatagramError = 0x33;
 inline constexpr uint64_t kH3NoError = 0x0100;
 inline constexpr uint64_t kH3GeneralProtocolError = 0x0101;
 inline constexpr uint64_t kH3StreamCreationError = 0x0103;
@@ -75,6 +77,7 @@ inline constexpr uint64_t kH3MissingSettings = 0x010A;
 inline constexpr uint64_t kH3RequestRejected = 0x010B;
 inline constexpr uint64_t kH3RequestCancelled = 0x010C;
 inline constexpr uint64_t kH3MessageError = 0x010E;
+inline constexpr uint64_t kQpackDecompressionFailed = 0x0200;
 inline constexpr uint64_t kWtFlowControlError = 0x045D4487ULL;
 inline constexpr uint64_t kWtSessionGone = 0x170D7B68ULL;
 inline constexpr uint64_t kWtBufferedStreamRejected = 0x3994BD84ULL;
@@ -144,6 +147,16 @@ struct Http3Frame {
                      std::vector<uint8_t>* out);
   static std::optional<Http3Frame> Decode(ArrayView<const uint8_t> data,
                                           size_t* consumed);
+};
+
+// 每个方向各自记录控制流、两条 QPACK 关键流及最近的 GOAWAY。
+struct Http3PeerControl {
+  uint64_t CheckStream(uint64_t type, uint64_t stream_id, bool fin);
+  bool IsCritical(uint64_t stream_id) const;
+  uint64_t OnGoaway(ArrayView<const uint8_t> payload, bool from_server);
+
+  std::array<std::optional<uint64_t>, kH3StreamTypeQpackDecoder + 1> critical_streams{};
+  std::optional<uint64_t> goaway_id;
 };
 
 struct Http3Settings {
@@ -278,6 +291,9 @@ class WebTransportClientEngine final
     std::vector<uint8_t> rx_buf;
     Http3Response resp;
     bool headers_parsed = false;
+    bool trailers_received = false;
+    bool head_request = false;
+    std::optional<uint64_t> content_length;
   };
 
   struct InboundUniStreamState {
@@ -338,7 +354,7 @@ class WebTransportClientEngine final
 
   bool local_ctrl_stream_opened_ = false;
   uint64_t local_ctrl_stream_id_ = 0;
-  std::optional<uint64_t> peer_ctrl_stream_id_;
+  Http3PeerControl peer_control_;
   uint64_t connect_stream_id_ = 0;
   std::vector<uint8_t> connect_rx_buf_;
   std::vector<uint8_t> capsule_rx_buf_;
@@ -382,6 +398,8 @@ class WebTransportClientEngine final
 class Http3ServerConnection final
     : public std::enable_shared_from_this<Http3ServerConnection> {
  public:
+  // WebTransport 草案第 3 节要求显式验证浏览器来源；未配置时拒绝带 Origin 的请求。
+  using OriginValidator = std::function<bool(std::string_view)>;
   using Http3RequestHandler =
       std::function<Http3Response(const Http3Request& request)>;
 
@@ -390,7 +408,8 @@ class Http3ServerConnection final
                         std::vector<std::string> supported_wt_protocols,
                         Http3RequestHandler http_handler,
                         uint64_t virtual_session_id_base = 0,
-                        TaskQueueBoost* network_queue = nullptr);
+                        TaskQueueBoost* network_queue = nullptr,
+                        OriginValidator origin_validator = {});
   ~Http3ServerConnection();
 
   void Start();
@@ -417,6 +436,9 @@ class Http3ServerConnection final
     uint64_t wt_connect_stream_id = 0;
     bool opened_notified = false;
     bool headers_received = false;
+    bool trailers_received = false;
+    std::optional<uint64_t> content_length;
+    bool waiting_for_settings = false;
     bool fin_received = false;
     bool rejected = false;
     std::chrono::steady_clock::time_point created_at =
@@ -457,6 +479,7 @@ class Http3ServerConnection final
   IQuicServerVisitor* const wt_visitor_;
   std::vector<std::string> supported_wt_protocols_;
   Http3RequestHandler http_handler_;
+  OriginValidator origin_validator_;
   uint64_t next_virtual_session_id_ = 0;
   TaskQueueBoost* const network_queue_ = nullptr;
 
@@ -465,7 +488,7 @@ class Http3ServerConnection final
   Http3Settings peer_settings_;
   bool local_ctrl_stream_opened_ = false;
   uint64_t local_ctrl_stream_id_ = 0;
-  std::optional<uint64_t> peer_ctrl_stream_id_;
+  Http3PeerControl peer_control_;
 
   // connect_stream_id -> 虚拟 WebTransport 服务端会话句柄
   std::map<uint64_t, std::shared_ptr<WtSessionHandle>> wt_sessions_;
@@ -487,7 +510,8 @@ class AsioHttp3WebTransportServer final : public IQuicServerVisitor {
       IQuicServerVisitor* wt_visitor,
       std::string bind_ip = "0.0.0.0",
       std::vector<std::string> supported_wt_protocols = {"moqt-17"},
-      Http3ServerConnection::Http3RequestHandler http_handler = {});
+      Http3ServerConnection::Http3RequestHandler http_handler = {},
+      Http3ServerConnection::OriginValidator origin_validator = {});
   ~AsioHttp3WebTransportServer() override;
 
   bool Start(uint16_t udp_port = 0);
@@ -525,6 +549,7 @@ class AsioHttp3WebTransportServer final : public IQuicServerVisitor {
   IQuicServerVisitor* const wt_visitor_;
   std::vector<std::string> supported_wt_protocols_;
   Http3ServerConnection::Http3RequestHandler http_handler_;
+  Http3ServerConnection::OriginValidator origin_validator_;
   AsioQuicServer quic_server_;
   uint64_t next_virtual_id_base_ = 1'000'000;
   std::map<uint64_t, std::shared_ptr<Http3ServerConnection>> h3_conns_;

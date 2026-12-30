@@ -1441,6 +1441,52 @@ TEST(SctpDataChannelTest, DcepFragmentationLossRecoveryAndPrSctpForwardTsn) {
     }
   }
   EXPECT_TRUE(saw_remote_close);
+
+  // RFC 8832 第 6 节：收到确认前后分别核对 DATA 的有序标志和流序号。
+  DataChannelConfig unordered;
+  unordered.label = "telemetry";
+  unordered.ordered = false;
+  const int dc = sctp_a.CreateDataChannel(unordered);
+  ASSERT_GE(dc, 0);
+  const uint8_t byte[] = {42};
+  ASSERT_EQ(sctp_a.SendData(dc, byte, true), RTC_OK);
+  ASSERT_EQ(ha.wire_queue.size(), 2u);
+  const auto& first = ha.wire_queue.back();
+  ASSERT_GE(first.size(), 29u);
+  EXPECT_EQ(first[13] & 4u, 0u);
+  EXPECT_EQ(ReadBigEndian16(first.data() + 22), 1);
+  // 模拟业务数据先于 OPEN 到达，排序完成后应仅投递一次。
+  std::swap(ha.wire_queue[0], ha.wire_queue[1]);
+  const size_t received = hb.messages.size();
+  pump_wire();
+  ASSERT_EQ(hb.messages.size(), received + 1);
+  ASSERT_EQ(sctp_a.SendData(dc, byte, true), RTC_OK);
+  ASSERT_FALSE(ha.wire_queue.empty());
+  EXPECT_EQ(ha.wire_queue.back()[13] & 4u, 4u);
+  pump_wire();
+
+  // 从客户端收到奇数流的 OPEN 时，服务端只能返回重置，不得确认开流。
+  const size_t old_states = hb.states.size();
+  ASSERT_GE(sctp_a.CreateDataChannel(unordered), 0);
+  ASSERT_FALSE(ha.wire_queue.empty());
+  auto open = std::move(ha.wire_queue.back());
+  ha.wire_queue.pop_back();
+  ASSERT_GE(open.size(), 40u);
+  WriteBigEndian16(open.data() + 20, 13);
+  const uint32_t crc = ComputeSctpPacketCrc32c(open);
+  for (size_t i = 0; i < 4; ++i) {
+    open[8 + i] = static_cast<uint8_t>(crc >> (8 * i));
+  }
+  sctp_b.OnInboundSctpPacket(open, sim_clock.CurrentTime());
+  EXPECT_EQ(hb.states.size(), old_states);
+  EXPECT_TRUE(std::any_of(hb.wire_queue.begin(), hb.wire_queue.end(),
+                           [](const auto& wire) {
+                             return wire.size() > 12 && wire[12] == 130;
+                           }));
+  const uint8_t invalid_text[] = {0xc0, 0x80};
+  EXPECT_EQ(sctp_a.SendData(dc, invalid_text, false), RTC_ERR_INVALID_ARG);
+  unordered.label.assign(1, static_cast<char>(0xff));
+  EXPECT_EQ(sctp_a.CreateDataChannel(unordered), RTC_ERR_INVALID_ARG);
 }
 
 // 20. 验证 IETF MoQ 数据对象封包器在逐字节流式分块到达与零字节负载下的解包准确性
@@ -2625,6 +2671,7 @@ TEST(DefectRegressionTest, FullCodebaseAuditFixesRegressions) {
         "a=candidate:1 1 udp 2122260223 192.0.2.55 50123 typ host\r\n"
         "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
         "a=mid:cam0\r\n"
+        "a=rtcp-mux\r\n"
         "a=rtpmap:96 H264/90000\r\n"
         "a=sendrecv\r\n"
         "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"

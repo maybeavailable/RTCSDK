@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "demo_audio.h"
 #include "rtc_base/logging.h"
 #include "rtc_video_engine.hpp"
 #include "server/embedded_moq_relay.h"
@@ -104,6 +105,12 @@ class CameraPublisherObserver final : public rtc::IRtcEventObserver {
 
 class MultiPullConsoleObserver final : public rtc::IRtcEventObserver {
  public:
+  void OnAudioPlayout(const rtc_audio_frame_t& mix,
+                      const std::vector<rtc_audio_frame_t>& tracks) override {
+    if (tracks.size() == 2 && mix.voice_active && !played_.exchange(true))
+      RTC_LOG(kInfo) << "收到两路音频的十毫秒混音，样本数 " << mix.samples.size();
+  }
+  std::atomic<bool> played_{false};
   struct PullTrackStats {
     uint32_t frames = 0;
     size_t bytes = 0;
@@ -387,6 +394,11 @@ int main(int argc, char** argv) {
 
   rtc::EngineConfig pull_cfg;
   pull_cfg.transport_mode = RTC_TRANSPORT_MODE_MOQ;
+#if RTC_ENABLE_AUDIO
+  pull_cfg.audio.direction = RTC_AUDIO_RECV_ONLY;
+  pull_cfg.audio.playout = RTC_AUDIO_CALLBACK;
+  pull_cfg.audio.include_track_pcm = true;
+#endif
   pull_cfg.signaling_or_moq_url = relay_url;
   pull_cfg.zero_playout_delay = true;
 
@@ -399,6 +411,9 @@ int main(int argc, char** argv) {
 
   rtc::EngineConfig cam1_cfg = pull_cfg;
   cam1_cfg.publish_codec = RTC_CODEC_H265;
+#if RTC_ENABLE_AUDIO
+  cam1_cfg.audio.direction = RTC_AUDIO_SEND_ONLY;
+#endif
   cam1_cfg.enable_simulcast = true;
   cam1_cfg.moq_delivery_timeout_ms = 400;
   cam1_cfg.quic_cc_algo = RTC_QUIC_CC_BBR2;
@@ -425,6 +440,7 @@ int main(int argc, char** argv) {
   console_engine->SubscribeTrack("cam_rear_h264", RTC_STREAM_LAYER_LOW);
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
+  DemoAudio front_audio, rear_audio;
   uint64_t ts_us = 1'000'000;
   rtc::DataChannelConfig moq_dc_cfg;
   moq_dc_cfg.label = "ai_bbox_meta";
@@ -467,6 +483,8 @@ int main(int argc, char** argv) {
       eng->PushVideoFrame(high_f);
     };
 
+    front_audio.PushUntil(cam1_engine.get(), ts_us);
+    rear_audio.PushUntil(cam2_engine.get(), ts_us);
     push_dual_layer(cam1_engine.get(), &cam1_obs, RTC_CODEC_H265);
     push_dual_layer(cam2_engine.get(), &cam2_obs, RTC_CODEC_H264);
 

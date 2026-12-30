@@ -117,7 +117,8 @@ struct QuicTransportParameters {
 
   std::vector<uint8_t> Encode() const;
   static std::optional<QuicTransportParameters> Decode(
-      ArrayView<const uint8_t> data);
+      ArrayView<const uint8_t> data, bool from_client = false);
+  size_t MaxDatagramPayload(size_t dcid_length) const;
 };
 
 // 遵循 RFC 9001 与 RFC 9000 附录 A 的加密及数据包保护原语。
@@ -207,6 +208,24 @@ class QuicCryptoUtils {
       size_t short_dcid_len = kQuicCidLength);
 };
 
+// 按跨包号空间的发送顺序跟踪连续丢包，跨多次丢包检测保留起点。
+class QuicLossPeriod {
+ public:
+  bool OnPacketLost(QuicEncryptionLevel level, uint64_t pn, uint64_t sequence,
+                    Timestamp sent_time, bool ack_eliciting, TimeDelta duration);
+  void OnAckRange(QuicEncryptionLevel level, uint64_t first, uint64_t last);
+
+ private:
+  struct LostRange {
+    uint64_t first = 0;
+    uint64_t end = 0;
+  };
+  std::array<LostRange, 3> lost_;
+  uint64_t next_sequence_ = 0;
+  Timestamp start_ = Timestamp::MinusInfinity();
+  bool declared_ = false;
+};
+
 // 选择性确认（SACK）区间跟踪器及遵循 RFC 9000 第 19.3 节的 ACK 编解码器。
 class QuicAckRangeSet {
  public:
@@ -258,7 +277,7 @@ class QuicStreamReceiveBuffer {
                                  uint64_t* out_newly_received_bytes,
                                  uint64_t* out_quic_error_code);
 
-  void InsertChunk(uint64_t offset, ArrayView<const uint8_t> data, bool fin);
+  bool InsertChunk(uint64_t offset, ArrayView<const uint8_t> data, bool fin);
   bool ExtractContiguous(std::vector<uint8_t>* out_data, bool* out_fin);
   bool ExtractContiguousUpTo(uint64_t max_offset,
                              std::vector<uint8_t>* out_data,
@@ -445,6 +464,7 @@ class AsioQuicServer {
   uint16_t local_port() const { return local_port_; }
   std::array<uint8_t, 32> certificate_sha256() const;
   std::string certificate_sha256_hex() const;
+  std::vector<uint8_t> certificate_der() const;
   void SetSimulatedDropRates(double rx_drop_prob, double tx_drop_prob);
   void SetCongestionControllerFactory(
       std::shared_ptr<IQuicCongestionControllerFactory> factory);

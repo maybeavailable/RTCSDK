@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
   uint16_t moq_udp_port = 4433;
   std::string port_file;
   std::string auth_token;
+  std::string allowed_origin;
   rtc_quic_cc_algo_e cc_algo = RTC_QUIC_CC_BBR;
   int pos_idx = 0;
   for (int i = 1; i < argc; ++i) {
@@ -30,6 +31,8 @@ int main(int argc, char** argv) {
       port_file = argv[++i];
     } else if (arg == "--auth-token" && i + 1 < argc) {
       auth_token = argv[++i];
+    } else if (arg == "--allow-origin" && i + 1 < argc) {
+      allowed_origin = argv[++i];
     } else if (arg == "--cc" && i + 1 < argc) {
       const std::string_view cc_str(argv[++i]);
       if (cc_str == "bbr2" || cc_str == "BBR2") {
@@ -60,7 +63,10 @@ int main(int argc, char** argv) {
 
   rtc::LogMessage::SetMinLogSeverity(rtc::LoggingSeverity::kInfo);
 
-  rtc::EmbeddedMoqRelayServer moq_relay(bind_ip);
+  rtc::EmbeddedMoqRelayServer moq_relay(
+      bind_ip, [allowed_origin](std::string_view origin) {
+        return origin == allowed_origin;
+      });
   moq_relay.SetQuicCongestionControl(cc_algo);
   if (!auth_token.empty()) {
     moq_relay.SetRequiredAuthToken(auth_token);

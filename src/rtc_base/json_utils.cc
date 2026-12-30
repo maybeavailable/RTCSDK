@@ -68,9 +68,12 @@ void AppendUtf8Codepoint(uint32_t cp, std::string* out) {
   }
 }
 
+bool IsJsonWhitespace(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
 void SkipWhitespace(std::string_view text, size_t* pos) {
-  while (*pos < text.size() &&
-         std::isspace(static_cast<unsigned char>(text[*pos]))) {
+  while (*pos < text.size() && IsJsonWhitespace(text[*pos])) {
     ++(*pos);
   }
 }
@@ -383,7 +386,8 @@ std::optional<JsonObject> JsonObject::Parse(std::string_view json_text) {
     }
     SkipWhitespace(json_text, &pos);
     std::string key;
-    if (!ParseJsonStringLiteral(json_text, &pos, &key)) {
+    if (!ParseJsonStringLiteral(json_text, &pos, &key) ||
+        obj.fields_.count(key) != 0) {
       return std::nullopt;
     }
 
@@ -407,7 +411,7 @@ std::optional<JsonObject> JsonObject::Parse(std::string_view json_text) {
       const size_t start = pos;
       while (pos < json_text.size() && json_text[pos] != ',' &&
              json_text[pos] != '}' &&
-             !std::isspace(static_cast<unsigned char>(json_text[pos]))) {
+             !IsJsonWhitespace(json_text[pos])) {
         ++pos;
       }
       const std::string_view raw_tok = json_text.substr(start, pos - start);

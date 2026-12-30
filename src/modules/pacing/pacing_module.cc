@@ -101,7 +101,9 @@ void BitrateProber::OnIncomingPacket(DataSize packet_size) {
 
 void BitrateProber::CreateProbeCluster(
     const ProbeClusterConfig& cluster_config) {
-  if (probing_state_ == ProbingState::kDisabled) {
+  if (probing_state_ == ProbingState::kDisabled ||
+      cluster_config.target_data_rate <= DataRate::Zero() ||
+      !cluster_config.target_data_rate.IsFinite()) {
     return;
   }
   while (clusters_.size() >= 5) {
@@ -121,11 +123,6 @@ void BitrateProber::CreateProbeCluster(
   RTC_LOG(kVerbose) << "Created bandwidth probe cluster id=" << cluster_config.id
                     << " target_kbps="
                     << cluster_config.target_data_rate.kbps();
-
-  if (probing_state_ == ProbingState::kInactive) {
-    probing_state_ = ProbingState::kActive;
-    next_probe_time_ = cluster_config.at_time;
-  }
 }
 
 Timestamp BitrateProber::NextProbeTime(Timestamp now) const {
@@ -157,6 +154,15 @@ std::optional<PacedPacketInfo> BitrateProber::CurrentCluster(Timestamp now) {
   ProbeCluster& cur = clusters_.front();
   if (cur.started_at.IsMinusInfinity()) {
     cur.started_at = now;
+  } else if (now - next_probe_time_ > TimeDelta::Millis(5)) {
+    // 粗粒度定时器可能让整个短簇在同一次唤醒中发完。延长采样以覆盖多个发送时刻。
+    const TimeDelta duration = std::clamp((now - next_probe_time_) * 4,
+                                         TimeDelta::Millis(30),
+                                         TimeDelta::Millis(60));
+    const auto bytes = (cur.pace_info.send_bitrate * duration).bytes();
+    cur.pace_info.probe_cluster_min_bytes =
+        std::max(cur.pace_info.probe_cluster_min_bytes,
+                 static_cast<int>(std::min<int64_t>(bytes, 64 * 1024)));
   }
   return cur.pace_info;
 }
@@ -258,6 +264,13 @@ void RoundRobinPacketQueue::Push(RtpPacketMediaType type,
         StreamPrioKey{stream.packet_queue.top().type, stream.size, ssrc});
     stream.in_prio_queue = true;
   }
+}
+
+bool RoundRobinPacketQueue::HasAudioOrControl() const {
+  return std::any_of(streams_.begin(), streams_.end(), [](const auto& entry) {
+    const auto& queue = entry.second.packet_queue;
+    return !queue.empty() && queue.top().type <= RtpPacketMediaType::kAudio;
+  });
 }
 
 RoundRobinPacketQueue::QueuedPacket RoundRobinPacketQueue::Pop() {
@@ -365,8 +378,8 @@ void RoundRobinPacketQueue::PurgeStalePacketsForKeyframe(
                                   qp.packet->timestamp() == keyframe_rtp_ts);
       const bool recent =
           (now - qp.enqueue_time) <= TimeDelta::Millis(5);
-      const bool high_prio_ctrl =
-          (qp.type == RtpPacketMediaType::kControlHighPriority);
+      const bool high_prio_ctrl = (qp.type == RtpPacketMediaType::kControlHighPriority ||
+                                   qp.type == RtpPacketMediaType::kAudio);
       if (same_keyframe || recent || high_prio_ctrl) {
         kept.push_back(std::move(qp));
       }
@@ -405,12 +418,28 @@ PacingController::PacingController(Clock* clock,
 void PacingController::CreateProbeClusters(
     const std::vector<ProbeClusterConfig>& probe_cluster_configs) {
   for (const auto& cfg : probe_cluster_configs) {
-    prober_.CreateProbeCluster(cfg);
+    if (cfg.target_data_rate <= max_send_rate_ && !video_budget_.rate().IsFinite()) {
+      prober_.CreateProbeCluster(cfg);
+    }
+  }
+  // 纯接收端没有媒体负载，不应凭空产生一串反向探测包。
+  if (!packet_queue_.Empty()) {
+    prober_.OnIncomingPacket(packet_queue_.SizeData());
   }
 }
 
 void PacingController::SetPacingRates(DataRate pacing_rate,
-                                      DataRate padding_rate) {
+                                      DataRate padding_rate,
+                                      DataRate max_send_rate, DataRate video_limit) {
+  // 只有视频上限比会话上限更低时，才需要在共享队列中额外调度视频。
+  if (video_limit >= max_send_rate)
+    video_limit = DataRate::Infinity();
+  if (max_send_rate_ != max_send_rate || video_budget_.rate() != video_limit) {
+    video_budget_.SetRate(video_limit);
+    max_send_rate_ = max_send_rate;
+    prober_.SetEnabled(false);
+    prober_.SetEnabled(true);
+  }
   constexpr DataRate kMinPacingRate = DataRate::KilobitsPerSec(50);
   constexpr DataRate kMaxPacingRate = DataRate::KilobitsPerSec(1'000'000);
   pacing_rate_ = std::clamp(
@@ -419,10 +448,15 @@ void PacingController::SetPacingRates(DataRate pacing_rate,
   padding_rate_ = std::clamp(
       padding_rate.IsFinite() ? padding_rate : kMaxPacingRate,
       DataRate::Zero(), kMaxPacingRate);
+  // 协商上限优先于最低节奏和大队列加速，限速下不另外发送空闲填充。
+  pacing_rate_ = std::min(pacing_rate_, max_send_rate_);
+  if (max_send_rate_.IsFinite() || video_budget_.rate().IsFinite()) {
+    padding_rate_ = DataRate::Zero();
+  }
   adjusted_media_rate_ = pacing_rate_;
 
-  const int64_t max_media_debt =
-      (adjusted_media_rate_ * TimeDelta::Millis(500)).bytes();
+  const int64_t max_media_debt = std::max<int64_t>(
+      1500, (adjusted_media_rate_ * TimeDelta::Millis(500)).bytes());
   media_debt_bytes_ =
       std::clamp<int64_t>(media_debt_bytes_, -max_media_debt, max_media_debt);
   const DataSize max_pad_debt = padding_rate_ * TimeDelta::Millis(500);
@@ -468,30 +502,32 @@ void PacingController::EnqueuePacket(std::unique_ptr<RtpPacket> packet,
     packet_queue_.PurgeStalePacketsForKeyframe(now, packet->ssrc(),
                                                packet->timestamp());
   }
-  if (packet_queue_.Empty() && media_debt_bytes_ <= 0 &&
-      last_process_time_ < now) {
-    // 当发送债务为零时，防止空闲帧间隔期间残留过期的时间戳。
-    media_debt_bytes_ = 0;
-    media_debt_subbyte_rem_ = 0;
-    last_process_time_ = now;
+  if (packet_queue_.Empty()) {
+    // 在入队前结算空闲时间，只偿还已有债务，不给新帧积攒发送额度。
+    UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(now));
   }
   prober_.OnIncomingPacket(DataSize::Bytes(packet->SerializedSize()));
   packet_queue_.Push(type, now, std::move(packet));
 }
 
 Timestamp PacingController::NextSendTime() const {
+  if (max_send_rate_.IsZero()) {
+    return Timestamp::PlusInfinity();
+  }
   const Timestamp now = clock_->CurrentTime();
+  if (Congested()) {
+    return packet_queue_.Empty() ? Timestamp::PlusInfinity()
+                                 : (last_process_time_ + TimeDelta::Millis(5));
+  }
   if (prober_.is_probing()) {
     const Timestamp probe_time = prober_.NextProbeTime(now);
     if (!probe_time.IsPlusInfinity()) {
       return probe_time;
     }
   }
-  if (Congested()) {
-    return packet_queue_.Empty() ? Timestamp::PlusInfinity()
-                                 : (last_process_time_ + TimeDelta::Millis(5));
-  }
   if (!packet_queue_.Empty()) {
+    if (video_budget_.next_time() > now && !packet_queue_.HasAudioOrControl())
+      return video_budget_.next_time();
     if (media_debt_bytes_ <= 0) {
       return now;
     }
@@ -545,9 +581,9 @@ void PacingController::UpdateBudgetWithElapsedTime(TimeDelta delta) {
         media_debt_subbyte_rem_ = 0;
       }
     } else {
-      // 将操作系统定时器唤醒抖动信用上限约束在 5ms 以内（空闲状态下绝不突发积攒）。
+      // 有积压时允许补发一次粗粒度定时器晚唤醒的预算，最长补偿 20 毫秒。
       const int64_t max_jitter_credit = std::max<int64_t>(
-          1200, (adjusted_media_rate_ * TimeDelta::Millis(5)).bytes());
+          1200, (adjusted_media_rate_ * TimeDelta::Millis(20)).bytes());
       if (media_debt_bytes_ < -max_jitter_credit) {
         media_debt_bytes_ = -max_jitter_credit;
         media_debt_subbyte_rem_ = 0;
@@ -572,8 +608,9 @@ void PacingController::UpdateBudgetWithElapsedTime(TimeDelta delta) {
 void PacingController::UpdateBudgetWithSentData(DataSize size) {
   last_send_time_ = clock_->CurrentTime();
   outstanding_data_ += size;
-  const int64_t max_media_debt =
-      (adjusted_media_rate_ * TimeDelta::Millis(500)).bytes();
+  // 极低码率时也要完整偿还一个包的发送开销。
+  const int64_t max_media_debt = std::max<int64_t>(
+      size.bytes(), (adjusted_media_rate_ * TimeDelta::Millis(500)).bytes());
   media_debt_bytes_ = std::min(media_debt_bytes_ + size.bytes(), max_media_debt);
   if (padding_rate_ > DataRate::Zero()) {
     const DataSize max_pad_debt = padding_rate_ * TimeDelta::Millis(500);
@@ -582,6 +619,9 @@ void PacingController::UpdateBudgetWithSentData(DataSize size) {
 }
 
 void PacingController::ProcessPackets() {
+  if (max_send_rate_.IsZero()) {
+    return;
+  }
   const Timestamp now = clock_->CurrentTime();
   const TimeDelta elapsed = UpdateTimeAndGetElapsed(now);
   packet_queue_.UpdateQueueTime(now);
@@ -592,8 +632,8 @@ void PacingController::ProcessPackets() {
         std::max(TimeDelta::Millis(50), queue_time_limit_ - avg_wait);
     const DataRate min_rate_needed = packet_queue_.SizeData() / remaining_limit;
     // 严格限制排空加速倍率为 pacing_rate_ 的 1.35 倍以内，杜绝突发线速洪泛冲垮路由器浅队列。
-    adjusted_media_rate_ =
-        std::min(pacing_rate_ * 1.35, std::max(pacing_rate_, min_rate_needed));
+    adjusted_media_rate_ = std::min({max_send_rate_, pacing_rate_ * 1.35,
+                                     std::max(pacing_rate_, min_rate_needed)});
   } else {
     adjusted_media_rate_ = pacing_rate_;
   }
@@ -603,11 +643,10 @@ void PacingController::ProcessPackets() {
   }
 
   PacedPacketInfo pacing_info;
-  DataSize data_sent = DataSize::Zero();
 
   while (true) {
-    const bool is_probing = prober_.is_probing();
-    if (is_probing) {
+    // 带宽探测同样消耗在途额度，满窗时只允许普通媒体包执行保活。
+    if (!Congested() && prober_.is_probing()) {
       if (prober_.NextProbeTime(now) > now + kMaxEarlyProbeProcessing) {
         break;
       }
@@ -616,13 +655,13 @@ void PacingController::ProcessPackets() {
       pacing_info = PacedPacketInfo{};
     }
 
+    const bool is_probing = pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe;
     std::unique_ptr<RtpPacket> pkt = GetPendingPacket(pacing_info);
     if (!pkt) {
       DataSize padding_to_add = DataSize::Zero();
-      if (is_probing &&
-          data_sent < DataSize::Bytes(prober_.RecommendedMinProbeSize())) {
-        padding_to_add =
-            DataSize::Bytes(prober_.RecommendedMinProbeSize()) - data_sent;
+      if (is_probing) {
+        // 按探测簇的累计发包进度追赶计划时间，避免每次唤醒只发一个时间片。
+        padding_to_add = DataSize::Bytes(prober_.RecommendedMinProbeSize());
       } else if (packet_queue_.Empty() && !Congested() &&
                  padding_rate_ > DataRate::Zero() &&
                  padding_debt_ == DataSize::Zero()) {
@@ -632,7 +671,7 @@ void PacingController::ProcessPackets() {
       if (padding_to_add > DataSize::Zero()) {
         auto pad_pkts = packet_sender_->GeneratePadding(padding_to_add);
         if (pad_pkts.empty()) {
-          if (is_probing && data_sent == DataSize::Zero()) {
+          if (is_probing) {
             // 当前无法生成填充包且发包队列为空，挂起探测等待真实媒体包到达，杜绝 1ms 定时器空转。
             prober_.PauseUntilIncomingPacket();
           } else if (!is_probing && padding_rate_ > DataRate::Zero()) {
@@ -643,9 +682,11 @@ void PacingController::ProcessPackets() {
         }
         DataSize pad_batch = DataSize::Zero();
         for (auto& pad : pad_pkts) {
+          if (Congested()) {
+            break;
+          }
           const DataSize sz = DataSize::Bytes(pad->SerializedSize());
           packet_sender_->SendPacedPacket(std::move(pad), pacing_info);
-          data_sent += sz;
           pad_batch += sz;
           UpdateBudgetWithSentData(sz);
         }
@@ -659,7 +700,6 @@ void PacingController::ProcessPackets() {
 
     const DataSize pkt_size = DataSize::Bytes(pkt->SerializedSize());
     packet_sender_->SendPacedPacket(std::move(pkt), pacing_info);
-    data_sent += pkt_size;
     UpdateBudgetWithSentData(pkt_size);
     if (is_probing) {
       prober_.ProbeSent(now, pkt_size);
@@ -690,14 +730,28 @@ std::unique_ptr<RtpPacket> PacingController::GetPendingPacket(
       return nullptr;
     }
   }
+  // 等待视频预算时保留整帧的后续分片，音频仍可按队列原有优先级出队。
+  const auto now = clock_->CurrentTime();
+  if (video_budget_.next_time() > now && !packet_queue_.HasAudioOrControl())
+    return nullptr;
   auto popped = packet_queue_.Pop();
+  if (popped.packet && popped.type > RtpPacketMediaType::kAudio &&
+      !video_budget_.Admit(now, popped.packet->payload_size() + popped.packet->padding_size(),
+                           TimeDelta::Millis(5)))
+    return nullptr;
   return std::move(popped.packet);
 }
 
 // ======================= TaskQueuePacedSender 任务队列平滑发送器 =======================
 
 void PacingController::Clear() {
-  packet_queue_.Clear(clock_->CurrentTime());
+  last_process_time_ = clock_->CurrentTime();
+  packet_queue_.Clear(last_process_time_);
+  video_budget_ = {};
+  prober_.SetEnabled(false);
+  prober_.SetEnabled(true);
+  padding_rate_ = DataRate::Zero();
+  congestion_window_size_ = DataSize::Infinity();
   media_debt_bytes_ = 0;
   media_debt_subbyte_rem_ = 0;
   padding_debt_ = DataSize::Zero();
@@ -750,11 +804,12 @@ void TaskQueuePacedSender::EnsureStarted() {
 }
 
 void TaskQueuePacedSender::SetPacingRates(DataRate pacing_rate,
-                                          DataRate padding_rate) {
+                                          DataRate padding_rate,
+                                          DataRate max_send_rate, DataRate video_limit) {
   pacer_queue_->PostTask(
-      SafeTask(safety_.flag(), [this, pacing_rate, padding_rate]() {
+      SafeTask(safety_.flag(), [this, pacing_rate, padding_rate, max_send_rate, video_limit]() {
         RTC_DCHECK_RUN_ON(&pacer_checker_);
-        pacing_controller_.SetPacingRates(pacing_rate, padding_rate);
+        pacing_controller_.SetPacingRates(pacing_rate, padding_rate, max_send_rate, video_limit);
         MaybeProcessPackets(Timestamp::MinusInfinity());
       }));
 }

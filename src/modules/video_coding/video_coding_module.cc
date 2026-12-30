@@ -87,7 +87,9 @@ bool PacketBuffer::AreAdjacentSlotsCompatible(const Slot& prev,
     return false;
   }
   if (prev.is_fu && !prev.is_fu_end) {
-    return cur.is_fu && !cur.is_fu_start && cur.nalu_type == prev.nalu_type;
+    // 分片的优先级、层号和时间层必须与同一 NAL 的首片一致。
+    return cur.is_fu && !cur.is_fu_start &&
+           cur.fu_nalu_header == prev.fu_nalu_header;
   }
   return !(cur.is_fu && !cur.is_fu_start);
 }
@@ -173,7 +175,7 @@ std::vector<AssembledRtpFrame> PacketBuffer::InsertPacket(
   slot.is_fu = depkt->is_fu;
   slot.is_fu_start = depkt->is_fu_start;
   slot.is_fu_end = depkt->is_fu_end;
-  slot.nalu_type = depkt->nalu_type;
+  slot.fu_nalu_header = depkt->fu_nalu_header;
   slot.has_sps = depkt->has_sps;
   slot.has_pps = depkt->has_pps;
   slot.has_vps = depkt->has_vps;

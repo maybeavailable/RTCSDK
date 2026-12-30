@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "api/array_view.h"
+#include "api/audio_types.h"
 #include "api/network_types.h"
 #include "api/video_types.h"
 #include "rtc_video_engine.hpp"
@@ -98,6 +99,11 @@ class ISessionBackendObserver {
  public:
   virtual ~ISessionBackendObserver() = default;
 
+  virtual void OnBackendAudioSendConfig(std::optional<AudioSendConfig>) {}
+  virtual void OnBackendAudioTrack(const std::string&, const std::string&,
+                                   std::optional<AudioFormat>) {}
+  virtual void OnBackendAudioPacket(const std::string&, const std::string&, AudioPacket) {}
+  virtual void OnBackendAudioReset(const std::string&) {}
   virtual void OnBackendConnectionState(rtc_connection_state_e state,
                                         int reason_code) = 0;
   virtual void OnBackendTargetTransferRate(const TargetTransferRate& rate) = 0;
@@ -142,6 +148,11 @@ class ISessionBackend {
                            const std::string& local_peer_id) = 0;
   virtual void StopSession() = 0;
 
+  virtual int SendAudioPacket(AudioPacket) { return RTC_ERR_PROTOCOL; }
+  virtual void UpdateAudioTargetDelay(int /*delay_ms*/) {}
+  virtual int SetAudioSubscription(const std::string&, rtc_audio_subscription_e) {
+    return RTC_ERR_PROTOCOL;
+  }
   virtual int SendEncodedFrame(EncodedVideoFrame frame) = 0;
   virtual void SetLayerActive(SpatialLayer /*layer*/, bool /*active*/) {}
   virtual void ReportDecodeTime(TimeDelta /*decode_time*/) {}

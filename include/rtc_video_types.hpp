@@ -1,11 +1,13 @@
 #ifndef INCLUDE_RTC_VIDEO_TYPES_HPP_
 #define INCLUDE_RTC_VIDEO_TYPES_HPP_
 
-// C++17 实时视频与数据通道 SDK 公共基础类型定义。
+// C++17 实时音视频与数据通道 SDK 公共基础类型定义。
 
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #if defined(RTC_SDK_SHARED_BUILD)
@@ -46,7 +48,7 @@ enum rtc_transport_mode_e : int {
   RTC_TRANSPORT_MODE_MOQ_WEBTRANSPORT = 2,
 };
 
-// 视频编码格式（纯视频零音频架构）。
+// 视频编码格式。
 enum rtc_video_codec_e : int {
   RTC_CODEC_H264 = 1,
   RTC_CODEC_H265 = 2,
@@ -71,7 +73,7 @@ enum rtc_connection_state_e : int {
 // 面向 WebRTC P2P 传输的可切换拥塞控制算法（兼容标准 RTCP TWCC 反馈，无需修改对端协议）。
 enum rtc_p2p_cc_algo_e : int {
   RTC_P2P_CC_GOOG_CC = 0,  // 标准 WebRTC GoogCC（Trendline 延迟梯度 + AIMD，默认算法）
-  RTC_P2P_CC_SCREAM = 1,   // 爱立信 RFC 8298 / SCReAMv2（cwnd 自时钟包守恒 + qdelay 目标延迟 + 发送队列反压，推荐无线图传）
+  RTC_P2P_CC_SCREAM = 1,   // 参考实验性 RFC 8298，使用 TWCC 反馈和发送队列时延
 };
 
 // 面向 IETF MoQ 传输的可热插拔 QUIC 拥塞控制算法。
@@ -81,7 +83,7 @@ enum rtc_quic_cc_algo_e : int {
   RTC_QUIC_CC_CUBIC = 2,    // 基于 RFC 9438 CUBIC + RFC 9406 HyStart++ 的拥塞控制算法
   RTC_QUIC_CC_COPA = 3,     // MIT / Meta mvfst Copa 面向目标延迟的拥塞控制算法
   RTC_QUIC_CC_NEWRENO = 4,  // 基于 RFC 9002 第 7 节的 NewReno AIMD 拥塞控制算法
-  RTC_QUIC_CC_SCREAM = 5,   // 爱立信 RFC 8298 / SCReAMv2 自时钟无线多媒体拥塞控制算法
+  RTC_QUIC_CC_SCREAM = 5,   // 参考实验性 RFC 8298 的 QUIC 适配实现
 };
 
 // 通用数据通道生命周期状态（兼容 W3C RTCDataChannelState 与 IETF MoQ 数据轨道）。
@@ -102,6 +104,85 @@ struct rtc_encoded_frame_t {
   uint8_t temporal_id = 0;                           // 时域层 ID（0 表示基础层，1..3 表示 SVC 增强层）
   bool discardable = false;                          // 是否为非参考帧（MoQ 拥塞时可安全丢弃）
   uint64_t render_ts_us = 0;                         // 接收端预计本地平滑播放/上屏单调时间戳（微秒；推流侧忽略）
+};
+
+enum rtc_audio_codec_e : int {
+  RTC_AUDIO_OPUS,
+  RTC_AUDIO_PCMU,
+  RTC_AUDIO_PCMA,
+  RTC_AUDIO_G722,
+  RTC_AUDIO_L16,
+  RTC_AUDIO_MULTIOPUS,
+  RTC_AUDIO_CN,
+  RTC_AUDIO_TELEPHONE_EVENT,
+  RTC_AUDIO_RED
+};
+
+enum rtc_audio_direction_e : int {
+  RTC_AUDIO_DISABLED,
+  RTC_AUDIO_SEND_ONLY,
+  RTC_AUDIO_RECV_ONLY,
+  RTC_AUDIO_SEND_RECV
+};
+
+enum rtc_audio_playout_e : int { RTC_AUDIO_PULL, RTC_AUDIO_CALLBACK };
+enum rtc_audio_subscription_e : int {
+  RTC_AUDIO_FOLLOW_VIDEO,
+  RTC_AUDIO_SUBSCRIBE,
+  RTC_AUDIO_UNSUBSCRIBE
+};
+
+enum rtc_audio_operation_e : int {
+  RTC_AUDIO_NORMAL,
+  RTC_AUDIO_MERGE,
+  RTC_AUDIO_EXPAND,
+  RTC_AUDIO_ACCELERATE,
+  RTC_AUDIO_FAST_ACCELERATE,
+  RTC_AUDIO_PREEMPTIVE_EXPAND,
+  RTC_AUDIO_RFC3389_CNG,
+  RTC_AUDIO_CONTINUE_CNG,
+  RTC_AUDIO_CODEC_CNG,
+  RTC_AUDIO_DTMF,
+  RTC_AUDIO_CODEC_PLC,
+  RTC_AUDIO_MUTED
+};
+
+// 交错有符号 PCM。输入时间戳使用与视频一致的单调时钟，标记首个采样点。
+struct rtc_audio_frame_t {
+  std::vector<int16_t> samples;
+  int sample_rate_hz = 48000;
+  int channels = 1;
+  uint64_t capture_ts_us = 0;
+  uint64_t render_ts_us = 0;
+  std::string peer_id;
+  std::string track_id;
+  bool voice_active = false;
+  bool muted = false;
+  rtc_audio_operation_e operation = RTC_AUDIO_NORMAL;
+};
+
+struct rtc_audio_stats_t {
+  uint64_t packets_received = 0, packets_discarded = 0, duplicates = 0;
+  uint64_t packets_sent = 0, bytes_sent = 0, packet_buffer_flushes = 0;
+  uint64_t fec_packets_received = 0, fec_packets_discarded = 0;
+  uint64_t fec_recovered = 0, red_recovered = 0, decode_errors = 0;
+  uint64_t total_samples_received = 0, concealed_samples = 0;
+  uint64_t silent_concealed_samples = 0, concealment_events = 0;
+  uint64_t inserted_samples_for_deceleration = 0, removed_samples_for_acceleration = 0;
+  uint64_t jitter_buffer_delay_ms = 0, jitter_buffer_emitted_count = 0;
+  uint64_t jitter_buffer_target_delay_ms = 0, jitter_buffer_minimum_delay_ms = 0;
+  uint64_t generated_noise_samples = 0, total_processing_delay_us = 0;
+  uint64_t interruption_count = 0, total_interruption_duration_ms = 0;
+  uint64_t relative_packet_arrival_delay_ms = 0, delayed_packet_outage_samples = 0;
+  uint64_t delayed_packet_outage_events = 0;
+  int current_buffer_ms = 0, target_delay_ms = 0, filtered_delay_ms = 0;
+  int last_waiting_ms = 0, min_waiting_ms = 0, max_waiting_ms = 0;
+  int mean_waiting_ms = 0, median_waiting_ms = 0, frame_size_ms = 0;
+  int bitrate_bps = 0, level_dbov = 127;
+  uint32_t playout_timestamp = 0;  // 连续的 RTP 播放时钟。
+  uint32_t neteq_playout_timestamp = 0;  // NetEq 内部采样时钟按上游规则映射到 RTP。
+  bool next_packet_available = false;
+  rtc_audio_operation_e last_operation = RTC_AUDIO_NORMAL;
 };
 
 // 周期性实时网络与媒体传输统计快照。

@@ -378,6 +378,7 @@ void PrintUsage(const char* prog) {
       << "  --smooth-playout           启用 VCMTiming 抖动缓冲与 render_ts_us 平滑定时上屏 (默认关闭以保持 0ms 极低延迟)\n"
       << "  --headless                 不弹出 SDL2 窗口，仅执行实时解码与双算法指标打印\n"
       << "  --dump <path.h264>         同时将主通道收到的裸码流录制保存至文件\n"
+      << "  --min-frames <n>           退出时要求主通道至少成功解码 N 帧\n"
       << "  --max-frames <n>           主通道成功解码满 N 帧后自动退出 (默认 0=持续运行)\n";
 }
 
@@ -395,6 +396,7 @@ int main(int argc, char* argv[]) {
   rtc_video_codec_e codec_hint = RTC_CODEC_H264;
   bool smooth_playout = false;
   bool headless = false;
+  uint64_t min_frames = 0;
   uint64_t max_frames = 0;
 
   for (int i = 1; i < argc; ++i) {
@@ -421,6 +423,8 @@ int main(int argc, char* argv[]) {
       headless = true;
     } else if (arg == "--dump") {
       dump_path = next_val();
+    } else if (arg == "--min-frames") {
+      min_frames = static_cast<uint64_t>(std::atoll(next_val().c_str()));
     } else if (arg == "--max-frames") {
       max_frames = static_cast<uint64_t>(std::atoll(next_val().c_str()));
     }
@@ -772,5 +776,5 @@ int main(int argc, char* argv[]) {
   const uint64_t final_gc = obs_googcc.decoded_frames();
   std::cout << "[PullClient] 已退出，累计解码帧数: SCReAM=" << final_sc
             << " / WebRTC-GoogCC=" << final_gc << "\n";
-  return (max_frames > 0 && final_sc < max_frames) ? 1 : 0;
+  return final_sc < std::max(min_frames, max_frames) ? 1 : 0;
 }

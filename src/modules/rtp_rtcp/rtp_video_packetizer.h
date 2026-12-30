@@ -31,6 +31,7 @@ struct DepacketizedUnit {
   bool is_fu_start = false;
   bool is_fu_end = false;
   uint8_t nalu_type = 0;
+  uint16_t fu_nalu_header = 0;
   bool has_sps = false;
   bool has_pps = false;
   bool has_vps = false;
@@ -42,7 +43,8 @@ class H264Packetizer {
 
   std::vector<PacketizedPayload> PacketizeAnnexB(
       ArrayView<const uint8_t> bitstream,
-      bool* out_is_keyframe = nullptr);
+      bool* out_is_keyframe = nullptr,
+      bool single_nalu = false);
 
  private:
   size_t max_payload_len_;

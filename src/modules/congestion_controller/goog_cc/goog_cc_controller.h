@@ -1,7 +1,7 @@
 #ifndef SRC_MODULES_CONGESTION_CONTROLLER_GOOG_CC_GOOG_CC_CONTROLLER_H_
 #define SRC_MODULES_CONGESTION_CONTROLLER_GOOG_CC_GOOG_CC_CONTROLLER_H_
 
-// 1:1 对标 libwebrtc/modules/congestion_controller/goog_cc/ 实现：
+// 参考 libwebrtc 的发送端拥塞控制组件：
 //   1. InterArrivalDelta（包组到达间隔差值计算器）
 //   2. TrendlineEstimator + 自适应过载检测器（Adaptive OveruseDetector）
 //   3. AckedBitrateEstimator（已确认码率估计器）+ AlrDetector（应用受限区域检测器）
@@ -116,15 +116,13 @@ class AckedBitrateEstimator {
       const std::vector<PacketResult>& packet_feedback_vector);
   std::optional<DataRate> bitrate() const;
   std::optional<DataRate> PeekRate() const;
-  void set_alr_ended_time(Timestamp alr_ended_time) {
-    alr_ended_time_ = alr_ended_time;
-  }
+  void ExpectRateChange(Timestamp at_time) { rate_change_time_ = at_time; }
   void set_alr(bool in_alr) { in_alr_ = in_alr; }
 
  private:
   void UpdateWindow(Timestamp now, DataSize bytes, int rate_window_ms);
 
-  Timestamp alr_ended_time_ = Timestamp::MinusInfinity();
+  Timestamp rate_change_time_ = Timestamp::MinusInfinity();
   bool in_alr_ = false;
   int sum_bytes_ = 0;
   Timestamp current_window_ = Timestamp::MinusInfinity();
@@ -202,14 +200,17 @@ class SendSideBandwidthEstimation {
   void UpdateReceiverReport(Timestamp at_time,
                             uint8_t fraction_lost,
                             TimeDelta rtt);
+  void OnPacketSent(Timestamp send_time) {
+    if (!loss_interval_start_.IsFinite()) {
+      loss_interval_start_ = send_time;
+    }
+  }
   void UpdatePacketsLost(int64_t packets_lost,
                          int64_t number_of_packets,
                          Timestamp at_time);
   void UpdateDelayBasedEstimate(Timestamp at_time, DataRate bitrate);
   void UpdateReceiverEstimate(Timestamp at_time, DataRate bandwidth);
   void ApplyProbeBitrate(Timestamp at_time, DataRate bitrate);
-  void SetAcknowledgedRate(std::optional<DataRate> acked_rate,
-                           Timestamp at_time);
   void UpdateEstimate(Timestamp at_time);
   void UpdateRtt(TimeDelta rtt) {
     if (rtt > TimeDelta::Zero()) {
@@ -219,27 +220,22 @@ class SendSideBandwidthEstimation {
 
   DataRate target_rate() const { return current_target_; }
   DataRate receiver_limit() const { return receiver_limit_; }
-  uint8_t fraction_loss() const { return last_fraction_loss_; }
-  double loss_ratio() const {
-    return static_cast<double>(last_fraction_loss_) / 256.0;
-  }
+  double loss_ratio() const { return loss_ratio_; }
   TimeDelta rtt() const { return last_rtt_; }
 
  private:
+  void UpdateLossEstimate(Timestamp at_time, double loss);
+
   DataRate min_bitrate_;
   DataRate max_bitrate_;
   DataRate current_target_;
+  DataRate loss_based_limit_;
   DataRate delay_based_limit_ = DataRate::Infinity();
   DataRate receiver_limit_ = DataRate::Infinity();
-  std::optional<DataRate> acknowledged_rate_;
 
-  uint8_t last_fraction_loss_ = 0;
-  bool is_loss_limited_ = false;
+  double loss_ratio_ = 0.0;
   TimeDelta last_rtt_ = TimeDelta::Millis(50);
-  Timestamp last_loss_feedback_ = Timestamp::MinusInfinity();
-  Timestamp last_loss_packet_report_ = Timestamp::MinusInfinity();
-  Timestamp time_last_decrease_ = Timestamp::MinusInfinity();
-  Timestamp time_last_loss_ramp_ = Timestamp::MinusInfinity();
+  Timestamp loss_interval_start_ = Timestamp::MinusInfinity();
   int64_t lost_packets_since_last_loss_update_ = 0;
   int64_t expected_packets_since_last_loss_update_ = 0;
 };
@@ -287,6 +283,7 @@ class ProbeController {
       bool bwe_limited_due_to_packet_loss,
       Timestamp at_time);
   std::vector<ProbeClusterConfig> RequestProbe(Timestamp at_time);
+  void UpdateEstimate(DataRate rate);
   void NotifyProbeResult(DataRate probe_rate, bool saturated);
   void set_alr_start_time(std::optional<Timestamp> alr_start_time);
   void set_alr_ended_time(Timestamp at_time) { alr_end_time_ = at_time; }
@@ -346,6 +343,7 @@ class TransportFeedbackAdapter {
   RtpSeqUnwrapper seq_unwrapper_;
   std::optional<int64_t> last_unwrapped_ref_ticks_;
   int64_t last_ack_seq_num_ = -1;
+  std::optional<uint8_t> last_feedback_seq_;
   std::map<int64_t, PacketFeedbackRecord> history_;
   DataSize in_flight_bytes_ = DataSize::Zero();
 };
@@ -354,7 +352,7 @@ struct GoogCcConfig {
   DataRate min_bitrate = DataRate::KilobitsPerSec(150);
   DataRate start_bitrate = DataRate::KilobitsPerSec(1500);
   DataRate max_bitrate = DataRate::KilobitsPerSec(6000);
-  double pacing_factor = 1.1;
+  double pacing_factor = 1.25;
 };
 
 class GoogCcNetworkController final : public INetworkController {
@@ -411,7 +409,7 @@ class GoogCcNetworkController final : public INetworkController {
   BandwidthUsage prev_detector_state_ = BandwidthUsage::kBwNormal;
   Timestamp last_probe_result_time_ = Timestamp::MinusInfinity();
   DataRate last_reported_target_rate_ = DataRate::Zero();
-  uint8_t last_reported_fraction_loss_ = 0;
+  double last_reported_loss_ratio_ = 0.0;
   TimeDelta last_reported_rtt_ = TimeDelta::Zero();
 };
 

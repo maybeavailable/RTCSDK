@@ -1,13 +1,12 @@
 #ifndef SRC_MODULES_CONGESTION_CONTROLLER_SCREAM_SCREAM_CONTROLLER_H_
 #define SRC_MODULES_CONGESTION_CONTROLLER_SCREAM_SCREAM_CONTROLLER_H_
 
-// 遵循爱立信 IETF RFC 8298（Self-Clocked Rate Adaptation for Multimedia）与
-// SCReAMv2 无线改进标准的发送端实时多媒体拥塞控制器：
+// 参考实验性 RFC 8298 的发送端实时多媒体拥塞控制器，使用 TWCC 反馈和无线链路调优参数。
 //   1. 网络拥塞控制环（RFC 8298 §4.1）：
 //      - 基于 TWCC 批次最小单向时延的排队延迟（qdelay）估计，滤除 Wi-Fi A-MPDU 与 5G HARQ 微突发抖动
 //      - 自时钟在途字节守恒窗口（cwnd）控制，空口骤降时毫秒级锁死发包防止调制解调器队列膨胀
 //      - 无线空口随机误码丢包与真实拥塞丢包解耦判别，以及竞争流自适应排队目标调整
-//   2. 媒体速率控制环（RFC 8298 §4.2）：
+//   2. 媒体速率控制环（RFC 8298 第 4.1.3 节）：
 //      - 结合发送端平滑发包队列（RTP Queue）积压延迟对硬件编码器目标码率施加实时比例反压
 //      - 快速递增（Fast Increase）与拐点缩放（scl_i）机制，支持遮挡恢复后亚秒级码率回升
 
@@ -103,7 +102,6 @@ class ScreamNetworkController final : public INetworkController {
 
   bool network_available_ = false;
   bool in_fast_increase_ = true;
-  bool has_received_twcc_ = false;
 
   int64_t base_qdelay_target_us_ = 40'000;
   int64_t effective_qdelay_target_us_ = 40'000;
@@ -133,7 +131,7 @@ class ScreamNetworkController final : public INetworkController {
   std::deque<TimedSample> acked_rate_hist_;
   std::deque<double> qdelay_norm_hist_;
 
-  Timestamp last_rate_update_time_ = Timestamp::MinusInfinity();
+  Timestamp last_twcc_time_ = Timestamp::MinusInfinity();
   Timestamp last_loss_event_time_ = Timestamp::MinusInfinity();
   Timestamp last_delay_backoff_time_ = Timestamp::MinusInfinity();
   Timestamp low_qdelay_since_ = Timestamp::MinusInfinity();

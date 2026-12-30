@@ -55,9 +55,11 @@ enum class StunMessageType : uint16_t {
 };
 
 namespace stun_attr_type {
+constexpr uint16_t kMappedAddress = 0x0001;
 constexpr uint16_t kUsername = 0x0006;
 constexpr uint16_t kMessageIntegrity = 0x0008;
 constexpr uint16_t kErrorCode = 0x0009;
+constexpr uint16_t kUnknownAttributes = 0x000A;
 constexpr uint16_t kChannelNumber = 0x000C;
 constexpr uint16_t kLifetime = 0x000D;
 constexpr uint16_t kXorPeerAddress = 0x0012;
@@ -143,6 +145,14 @@ class StunMessage {
   const std::string& error_reason() const { return error_reason_; }
 
   bool has_message_integrity() const { return has_message_integrity_; }
+  bool has_fingerprint() const { return has_fingerprint_; }
+  const std::vector<uint16_t>& unknown_required_attributes() const {
+    return unknown_required_attributes_;
+  }
+  const std::vector<uint16_t>& unknown_attributes() const {
+    return unknown_attributes_;
+  }
+  StunMessage UnknownAttributeError() const;
 
   void set_xor_mapped_address(const boost::asio::ip::udp::endpoint& ep) {
     xor_mapped_ = ep;
@@ -205,6 +215,9 @@ class StunMessage {
   std::optional<int> error_code_;
   std::string error_reason_;
   bool has_message_integrity_ = false;
+  bool has_fingerprint_ = false;
+  std::vector<uint16_t> unknown_required_attributes_;
+  std::vector<uint16_t> unknown_attributes_;
   std::optional<boost::asio::ip::udp::endpoint> xor_mapped_;
   std::optional<boost::asio::ip::udp::endpoint> xor_relayed_;
   std::vector<boost::asio::ip::udp::endpoint> xor_peers_;
@@ -333,6 +346,10 @@ class IceTransportChannel {
   IceTransportState state() const {
     return state_.load(std::memory_order_acquire);
   }
+  // 在网络队列上读取当前选中对端的地址族。
+  bool SelectedRemoteIsIpv6() const {
+    return selected_pair_idx_ && pairs_[*selected_pair_idx_].remote.address.address().is_v6();
+  }
 
   static constexpr uint64_t ComputeCandidatePairPriority(
       uint32_t controlling_prio,
@@ -359,7 +376,10 @@ class IceTransportChannel {
     uint64_t priority = 0;
     PairState state = PairState::kWaiting;
     bool nominated = false;
+    bool nomination_pending = false;
+    std::optional<StunTransactionId> check_id;
     bool via_turn_relay = false;
+    Timestamp permission_wait_start = Timestamp::MinusInfinity();
     Timestamp last_ping_sent = Timestamp::MinusInfinity();
     Timestamp last_response_received = Timestamp::MinusInfinity();
     int unacked_pings = 0;
@@ -368,6 +388,7 @@ class IceTransportChannel {
   struct PendingPing {
     size_t pair_index = 0;
     Timestamp sent_time = Timestamp::MinusInfinity();
+    bool nominating = false;
   };
 
   struct ActiveTurnState {
@@ -392,16 +413,16 @@ class IceTransportChannel {
     std::map<StunTransactionId, std::vector<boost::asio::ip::udp::endpoint>>
         pending_permissions;
     std::set<uint16_t> confirmed_channels;
-    std::map<boost::asio::ip::udp::endpoint, Timestamp> permission_refreshed_at;
+    std::map<boost::asio::ip::address, Timestamp> permission_refreshed_at;
     std::map<uint16_t, Timestamp> channel_bound_at;
-    std::map<boost::asio::ip::udp::endpoint, Timestamp> last_perm_req_sent;
+    std::map<boost::asio::ip::address, Timestamp> last_perm_req_sent;
     std::map<uint16_t, Timestamp> last_channel_bind_sent;
   };
 
   struct ResolvedServerEntry {
     TurnServerSpec spec;
     std::vector<boost::asio::ip::udp::endpoint> resolved_endpoints;
-    std::set<StunTransactionId> pending_stun_tx_ids;
+    std::map<boost::asio::ip::udp::endpoint, StunTransactionId> pending_stun_tx_ids;
     bool resolving = false;
     bool dns_failed = false;
     bool srflx_gathered = false;
@@ -433,7 +454,12 @@ class IceTransportChannel {
   void RebuildCandidatePairs();
   void OnPeriodicCheckTick();
   void SendConnectivityCheck(size_t pair_index);
+  void ChangeRole(bool controlling);
+  void SelectPair(size_t pair_index);
+  void RevokeConsent();
+  bool HasConsent(Timestamp now) const;
   void StartTurnAllocation(const TurnServerSpec& turn);
+  bool HasTurnPermission(const boost::asio::ip::address& peer, Timestamp now) const;
   void EnsureTurnPeerBound(const boost::asio::ip::udp::endpoint& peer_ep);
   int SendViaTurnRelay(const boost::asio::ip::udp::endpoint& peer_ep,
                        ArrayView<const uint8_t> payload);
@@ -468,6 +494,8 @@ class IceTransportChannel {
   std::vector<IceCandidate> remote_candidates_;
   std::vector<CandidatePair> pairs_;
   std::optional<size_t> selected_pair_idx_;
+  Timestamp next_consent_check_ = Timestamp::MinusInfinity();
+  bool consent_expired_ = false;
   std::map<StunTransactionId, PendingPing> pending_pings_;
   std::optional<ActiveTurnState> turn_state_;
 

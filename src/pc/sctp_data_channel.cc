@@ -31,6 +31,7 @@ constexpr uint8_t kChunkShutdown = 0x07;
 constexpr uint8_t kChunkShutdownAck = 0x08;
 constexpr uint8_t kChunkCookieEcho = 0x0A;
 constexpr uint8_t kChunkCookieAck = 0x0B;
+constexpr uint8_t kChunkShutdownComplete = 0x0E;
 constexpr uint8_t kChunkReconfig = 0x82;
 constexpr uint8_t kChunkForwardTsn = 0xC0;
 
@@ -64,10 +65,13 @@ constexpr uint32_t kPpidWebRtcBinaryEmpty = 57;
 // DCEP 消息类型（RFC 8832 第 5 节）。
 constexpr uint8_t kDcepMsgAck = 0x02;
 constexpr uint8_t kDcepMsgOpen = 0x03;
+constexpr size_t kDcepOpenHeaderSize = 12;
 
 // 分片、流数量与接收窗口边界常量。
 constexpr size_t kMaxSctpFragmentPayload = 1000;
 constexpr size_t kMaxSctpPacketBytes = 1160;
+constexpr size_t kPmdcs = kMaxSctpPacketBytes - 12;
+constexpr size_t kMaxBurst = 4;
 constexpr uint16_t kDefaultMaxStreams = 1024;
 constexpr uint32_t kDefaultAdvertisedRwnd = 1024 * 1024;
 constexpr size_t kRxEntryOverheadBytes = 64;
@@ -75,8 +79,6 @@ constexpr size_t kMaxSeenTsns = 4096;
 constexpr size_t kMaxRxFragments = 2048;
 constexpr size_t kMaxStreamOrderedBufferedMsgs = 1024;
 constexpr size_t kMaxTotalOrderedBufferedMsgs = 2048;
-constexpr size_t kMaxEarlyRxStreams = 64;
-constexpr size_t kMaxEarlyRxMsgsPerStream = 32;
 
 // 状态 Cookie 结构常量：44B 载荷 + 32B HMAC-SHA256 = 76B（TLV 长度 80B）。
 constexpr uint32_t kStateCookieMagic = 0x5254434Bu;
@@ -184,13 +186,10 @@ void SctpDataChannelManager::ResetAssociationTransportState() {
   next_expected_ssn_.clear();
   ordered_ready_.clear();
   partial_rx_messages_.clear();
-  early_rx_messages_.clear();
   rx_frag_bytes_ = 0;
   ordered_ready_bytes_ = 0;
   ordered_ready_count_ = 0;
   partial_rx_bytes_ = 0;
-  early_rx_bytes_ = 0;
-  early_rx_count_ = 0;
   sack_needed_ = false;
   packets_since_sack_ = 0;
   sack_deadline_ = Timestamp::PlusInfinity();
@@ -200,7 +199,9 @@ void SctpDataChannelManager::ResetAssociationTransportState() {
   last_handshake_tx_ = Timestamp::MinusInfinity();
   handshake_rtx_count_ = 0;
 
-  cwnd_bytes_ = 4 * 1200;
+  cwnd_bytes_ = initial_cwnd_bytes_;
+  last_data_sent_ = Timestamp::MinusInfinity();
+  timeout_recovery_ = false;
   ssthresh_bytes_ = 128 * 1024;
   partial_bytes_acked_ = 0;
   flight_bytes_ = 0;
@@ -211,10 +212,12 @@ void SctpDataChannelManager::ResetAssociationTransportState() {
   rto_us_ = 200'000;
   has_rtt_sample_ = false;
   assoc_rtx_count_ = 0;
+  t2_shutdown_deadline_ = Timestamp::PlusInfinity();
   t3_rtx_deadline_ = Timestamp::PlusInfinity();
 
   outbound_buffered_bytes_ = 0;
   outbound_chunks_.clear();
+  highest_sent_tsn_unwrapped_ = -1;
   abandoned_ordered_streams_.clear();
   dup_sack_below_adv_count_ = 0;
   last_forward_tsn_tx_ = Timestamp::MinusInfinity();
@@ -245,6 +248,15 @@ size_t SctpDataChannelManager::EffectiveMaxMessageSize() const {
 
 uint32_t SctpDataChannelManager::CurrentPeerReconfigRespSeq() const {
   return last_peer_reconfig_seq_.value_or(peer_initial_tsn_ - 1u);
+}
+
+void SctpDataChannelManager::SetRemoteAddressFamily(bool ipv6) {
+  // RFC 9260 第 7.2.1 节：初始窗口以包含分块头的最大 DATA 块为单位。
+  initial_cwnd_bytes_ =
+      std::min(4 * kPmdcs, std::max<size_t>(2 * kPmdcs, ipv6 ? 4344 : 4404));
+  if (!started_) {
+    cwnd_bytes_ = initial_cwnd_bytes_;
+  }
 }
 
 void SctpDataChannelManager::ConfigureAndStart(DtlsRole dtls_role,
@@ -298,8 +310,7 @@ void SctpDataChannelManager::Shutdown(bool notify_closed) {
   }
 }
 
-void SctpDataChannelManager::ClearStreamRxState(uint16_t sid,
-                                                bool clear_early_rx) {
+void SctpDataChannelManager::ClearStreamRxState(uint16_t sid) {
   const auto ord_it = ordered_ready_.find(sid);
   if (ord_it != ordered_ready_.end()) {
     for (const auto& [ssn_k, m] : ord_it->second) {
@@ -321,28 +332,23 @@ void SctpDataChannelManager::ClearStreamRxState(uint16_t sid,
     partial_rx_messages_.erase(part_it);
   }
   next_expected_ssn_.erase(sid);
-  if (clear_early_rx) {
-    const auto early_it = early_rx_messages_.find(sid);
-    if (early_it != early_rx_messages_.end()) {
-      for (const auto& [is_bin, msg_data] : early_it->second) {
-        (void)is_bin;
-        early_rx_bytes_ = (early_rx_bytes_ >= msg_data.size())
-                              ? (early_rx_bytes_ - msg_data.size())
-                              : 0;
-      }
-      early_rx_count_ = (early_rx_count_ >= early_it->second.size())
-                            ? (early_rx_count_ - early_it->second.size())
-                            : 0;
-      early_rx_messages_.erase(early_it);
-    }
+}
+
+void SctpDataChannelManager::RejectChannel(uint16_t sid) {
+  const auto it = sid_to_channel_id_.find(sid);
+  if (it != sid_to_channel_id_.end()) {
+    CloseDataChannel(it->second);
+  } else if (sid < peer_mis_) {
+    ClearStreamRxState(sid);
+    EnqueueOutgoingStreamReset(sid, clock_->CurrentTime());
   }
 }
 
 size_t SctpDataChannelManager::ComputeBufferedRxBytes() const {
   const size_t payload_bytes = rx_frag_bytes_ + ordered_ready_bytes_ +
-                               partial_rx_bytes_ + early_rx_bytes_;
+                               partial_rx_bytes_;
   const size_t entry_count = rx_fragments_.size() + ordered_ready_count_ +
-                             partial_rx_messages_.size() + early_rx_count_;
+                             partial_rx_messages_.size();
   return payload_bytes + entry_count * kRxEntryOverheadBytes;
 }
 
@@ -382,9 +388,19 @@ std::optional<uint16_t> SctpDataChannelManager::AllocateNextLocalStreamId() {
 }
 
 int SctpDataChannelManager::CreateDataChannel(const DataChannelConfig& config) {
+  if (IsShuttingDown()) {
+    return RTC_ERR_NOT_CONNECTED;
+  }
   if (config.label.size() > 65535 || config.protocol.size() > 65535 ||
+      !IsValidUtf8(config.label) || !IsValidUtf8(config.protocol) ||
       (config.max_retransmits >= 0 && config.max_packet_lifetime_ms >= 0) ||
       channels_.size() >= 2048) {
+    return RTC_ERR_INVALID_ARG;
+  }
+  const std::string label =
+      config.label.empty() ? "data_" + std::to_string(next_channel_id_) : config.label;
+  if (!config.negotiated &&
+      kDcepOpenHeaderSize + label.size() + config.protocol.size() > EffectiveMaxMessageSize()) {
     return RTC_ERR_INVALID_ARG;
   }
   std::optional<uint16_t> preallocated_sid;
@@ -411,9 +427,7 @@ int SctpDataChannelManager::CreateDataChannel(const DataChannelConfig& config) {
   ChannelEntry entry;
   entry.channel_id = channel_id;
   entry.config = config;
-  if (entry.config.label.empty()) {
-    entry.config.label = "data_" + std::to_string(channel_id);
-  }
+  entry.config.label = label;
   if (preallocated_sid.has_value()) {
     entry.sctp_sid = *preallocated_sid;
     sid_to_channel_id_[*preallocated_sid] = channel_id;
@@ -430,8 +444,14 @@ int SctpDataChannelManager::CreateDataChannel(const DataChannelConfig& config) {
 int SctpDataChannelManager::SendData(int channel_id,
                                      ArrayView<const uint8_t> payload,
                                      bool is_binary) {
+  if (IsShuttingDown()) {
+    return RTC_ERR_NOT_CONNECTED;
+  }
   constexpr size_t kMaxOutboundBufferedBytes = kMaxSctpMessageSize;
-  if (payload.size() > EffectiveMaxMessageSize()) {
+  if (payload.size() > EffectiveMaxMessageSize() ||
+      (!is_binary && !payload.empty() &&
+       !IsValidUtf8(std::string_view(reinterpret_cast<const char*>(payload.data()),
+                                     payload.size())))) {
     return RTC_ERR_INVALID_ARG;
   }
   const auto it = channels_.find(channel_id);
@@ -472,8 +492,10 @@ int SctpDataChannelManager::SendData(int channel_id,
     wire_payload = empty_placeholder;
   }
 
-  const uint16_t ssn = ch.config.ordered ? ch.next_tx_ssn++ : 0;
-  EnqueueSctpMessage(*ch.sctp_sid, ch.config.ordered, ssn, ppid, wire_payload,
+  // RFC 8832 第 6 节：收到 ACK 或首条对端消息前，业务消息也按序发送。
+  const bool ordered = ch.SendOrdered();
+  const uint16_t ssn = ordered ? ch.next_tx_ssn++ : 0;
+  EnqueueSctpMessage(*ch.sctp_sid, ordered, ssn, ppid, wire_payload,
                      ch.config.max_retransmits,
                      ch.config.max_packet_lifetime_ms, now);
   FlushTransmitQueue(now);
@@ -498,7 +520,7 @@ int SctpDataChannelManager::CloseDataChannel(int channel_id) {
     if (ch.sctp_sid.has_value()) {
       const uint16_t sid = *ch.sctp_sid;
       sid_to_channel_id_.erase(sid);
-      ClearStreamRxState(sid, /*clear_early_rx=*/true);
+      ClearStreamRxState(sid);
     }
     channels_.erase(it);
     if (observer_ != nullptr) {
@@ -634,7 +656,7 @@ void SctpDataChannelManager::FinalizeChannelCloseIfReady(int channel_id) {
     const auto sid_it = sid_to_channel_id_.find(sid);
     if (sid_it != sid_to_channel_id_.end() && sid_it->second == channel_id) {
       sid_to_channel_id_.erase(sid_it);
-      ClearStreamRxState(sid, /*clear_early_rx=*/true);
+      ClearStreamRxState(sid);
     }
   }
   channels_.erase(ch_it);
@@ -955,6 +977,7 @@ void SctpDataChannelManager::HandleCookieEchoChunk(
       } else {
         ch_it->second.sctp_sid.reset();
         ch_it->second.open_sent = false;
+        ch_it->second.peer_confirmed = false;
         ch_it->second.next_tx_ssn = 0;
         ++ch_it;
       }
@@ -1040,10 +1063,16 @@ void SctpDataChannelManager::ActivateChannelIfReady(ChannelEntry* ch,
       assoc_state_ != AssocState::kEstablished) {
     return;
   }
-  if (ch->sctp_sid.has_value() && *ch->sctp_sid >= peer_mis_) {
+  // 预创建通道在协商后才能获知对端的消息上限，发送 OPEN 前再次确认。
+  if ((ch->sctp_sid && *ch->sctp_sid >= peer_mis_) ||
+      (!ch->config.negotiated && !ch->open_sent &&
+       kDcepOpenHeaderSize + ch->config.label.size() + ch->config.protocol.size() >
+           EffectiveMaxMessageSize())) {
     const int cid = ch->channel_id;
     const std::string label = ch->config.label;
-    sid_to_channel_id_.erase(*ch->sctp_sid);
+    if (ch->sctp_sid) {
+      sid_to_channel_id_.erase(*ch->sctp_sid);
+    }
     channels_.erase(cid);
     if (observer_ != nullptr) {
       observer_->OnSctpDataChannelState(cid, label, RTC_DATA_CHANNEL_CLOSED);
@@ -1101,9 +1130,10 @@ void SctpDataChannelManager::ActivateChannelIfReady(ChannelEntry* ch,
       ppid = msg.is_binary ? kPpidWebRtcBinaryEmpty : kPpidWebRtcStringEmpty;
       wire_payload = empty_placeholder;
     }
-    const uint16_t ssn = active_ch.config.ordered ? active_ch.next_tx_ssn++ : 0;
+    const bool ordered = active_ch.SendOrdered();
+    const uint16_t ssn = ordered ? active_ch.next_tx_ssn++ : 0;
     const Timestamp created_at = msg.queued_at.IsFinite() ? msg.queued_at : now;
-    EnqueueSctpMessage(*active_ch.sctp_sid, active_ch.config.ordered, ssn, ppid,
+    EnqueueSctpMessage(*active_ch.sctp_sid, ordered, ssn, ppid,
                        wire_payload, active_ch.config.max_retransmits,
                        active_ch.config.max_packet_lifetime_ms, created_at);
   }
@@ -1124,7 +1154,7 @@ void SctpDataChannelManager::SendDcepOpen(const ChannelEntry& ch,
 
   const std::string& label = ch.config.label;
   const std::string& proto = ch.config.protocol;
-  std::vector<uint8_t> dcep(12 + label.size() + proto.size(), 0);
+  std::vector<uint8_t> dcep(kDcepOpenHeaderSize + label.size() + proto.size(), 0);
   dcep[0] = kDcepMsgOpen;
   dcep[1] = chan_type;
   WriteBigEndian16(dcep.data() + 2, 256);
@@ -1132,10 +1162,10 @@ void SctpDataChannelManager::SendDcepOpen(const ChannelEntry& ch,
   WriteBigEndian16(dcep.data() + 8, static_cast<uint16_t>(label.size()));
   WriteBigEndian16(dcep.data() + 10, static_cast<uint16_t>(proto.size()));
   if (!label.empty()) {
-    std::memcpy(dcep.data() + 12, label.data(), label.size());
+    std::memcpy(dcep.data() + kDcepOpenHeaderSize, label.data(), label.size());
   }
   if (!proto.empty()) {
-    std::memcpy(dcep.data() + 12 + label.size(), proto.data(), proto.size());
+    std::memcpy(dcep.data() + kDcepOpenHeaderSize + label.size(), proto.data(), proto.size());
   }
 
   // RFC 8832 第 5.1 节：DATA_CHANNEL_OPEN 必须按序可靠发送；占用该流首个有序 SSN。
@@ -1211,7 +1241,7 @@ void SctpDataChannelManager::EnqueueSctpMessage(
 void SctpDataChannelManager::FlushTransmitQueue(
     Timestamp now,
     bool allow_one_fast_rtx_packet) {
-  if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0) {
+  if (!CanDrainData() || peer_vtag_ == 0) {
     return;
   }
   if (in_flush_transmit_) {
@@ -1226,7 +1256,7 @@ void SctpDataChannelManager::FlushTransmitQueue(
   do {
     pending_reentrant_flush_ = false;
     CheckAbandonedAndSendForwardTsn(now);
-    if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0) {
+    if (!CanDrainData() || peer_vtag_ == 0) {
       break;
     }
 
@@ -1246,7 +1276,6 @@ void SctpDataChannelManager::FlushTransmitQueue(
     };
 
     for (auto& [tsn, ch] : outbound_chunks_) {
-      (void)tsn;
       if (ch.acked || ch.abandoned) {
         continue;
       }
@@ -1254,28 +1283,41 @@ void SctpDataChannelManager::FlushTransmitQueue(
         continue;
       }
 
+      // RFC 9260 第 7.2 节：空闲后首次发送时补算每个完整 RTO 的减窗。
+      if (flight_bytes_ == 0 && last_data_sent_.IsFinite() &&
+          cwnd_bytes_ > 4 * kPmdcs) {
+        const int64_t idle_rtos = (now - last_data_sent_).us() / rto_us_;
+        if (idle_rtos > 0) {
+          ssthresh_bytes_ = cwnd_bytes_;
+          for (int64_t i = 0; i < idle_rtos && cwnd_bytes_ > 4 * kPmdcs; ++i) {
+            cwnd_bytes_ = std::max(cwnd_bytes_ / 2, 4 * kPmdcs);
+          }
+        }
+      }
+
       const size_t chunk_wire_len = 16 + ch.payload.size();
-      const size_t padded_len = (chunk_wire_len + 3u) & ~size_t{3};
+      const size_t padded_len = ch.PaddedSize();
       const bool bypass_cwnd_for_fast_rtx =
           fast_rtx_packet_open && ch.needs_retransmit &&
           (bundle.empty() ||
            12 + bundle.size() + padded_len <= kMaxSctpPacketBytes);
 
-      // RFC 4960 第 6.1 / 7.2 节：同时遵守 cwnd 与对端 a_rwnd（flight_bytes_ == 0 时允许 1 个零窗口探测块）。
-      if (flight_bytes_ > 0) {
-        if (flight_bytes_ + chunk_wire_len > peer_rwnd_) {
-          break;
-        }
-        if (!bypass_cwnd_for_fast_rtx &&
-            flight_bytes_ + chunk_wire_len > cwnd_bytes_) {
-          break;
-        }
+      // 允许最后一包跨过窗口边界。超时后只允许重发一个数据报，直到收到确认。
+      if (timeout_recovery_ && flight_bytes_ > bundle.size()) {
+        break;
+      }
+      if (!ch.needs_retransmit && flight_bytes_ > 0 &&
+          flight_bytes_ + padded_len > peer_rwnd_) {
+        break;
+      }
+      if (!bypass_cwnd_for_fast_rtx && flight_bytes_ >= cwnd_bytes_) {
+        break;
       }
 
       if (!bundle.empty() &&
           12 + bundle.size() + padded_len > kMaxSctpPacketBytes) {
         seal_bundle();
-        if (flight_bytes_ > 0 && flight_bytes_ + chunk_wire_len > cwnd_bytes_) {
+        if (timeout_recovery_ || packets_to_send.size() >= kMaxBurst) {
           break;
         }
       }
@@ -1297,10 +1339,12 @@ void SctpDataChannelManager::FlushTransmitQueue(
 
       if (!ch.in_flight) {
         ch.in_flight = true;
-        flight_bytes_ += chunk_wire_len;
+        flight_bytes_ += padded_len;
       }
       ch.needs_retransmit = false;
+      last_data_sent_ = now;
       ch.last_sent_at = now;
+      highest_sent_tsn_unwrapped_ = std::max(highest_sent_tsn_unwrapped_, tsn);
       ++ch.tx_count;
       if (!t3_rtx_deadline_.IsFinite()) {
         t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
@@ -1311,8 +1355,7 @@ void SctpDataChannelManager::FlushTransmitQueue(
 
     const uint32_t vtag = peer_vtag_;
     for (const auto& pkt_chunks : packets_to_send) {
-      if (assoc_state_ != AssocState::kEstablished || peer_vtag_ == 0 ||
-          peer_vtag_ != vtag) {
+      if (!CanDrainData() || peer_vtag_ == 0 || peer_vtag_ != vtag) {
         break;
       }
       SendChunksPacket(vtag, pkt_chunks);
@@ -1322,8 +1365,7 @@ void SctpDataChannelManager::FlushTransmitQueue(
       fast_rtx_flag = true;
       pending_reentrant_fast_rtx_ = false;
     }
-  } while (pending_reentrant_flush_ &&
-           assoc_state_ == AssocState::kEstablished && peer_vtag_ != 0);
+  } while (pending_reentrant_flush_ && CanDrainData() && peer_vtag_ != 0);
 
   in_flush_transmit_ = false;
 }
@@ -1401,7 +1443,7 @@ void SctpDataChannelManager::CheckAbandonedAndSendForwardTsn(Timestamp now) {
         ch.abandoned = true;
         ch.needs_retransmit = false;
         if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
+          const size_t sz = ch.PaddedSize();
           flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
           ch.in_flight = false;
         }
@@ -1507,7 +1549,7 @@ void SctpDataChannelManager::OnInboundSctpPacket(
           (rx_vtag != local_vtag_ && assoc_state_ != AssocState::kEstablished)) {
         break;
       }
-    } else if (ctype == kChunkAbort) {
+    } else if (ctype == kChunkAbort || ctype == kChunkShutdownComplete) {
       const bool valid_t_vtag =
           ((cflags & 0x01u) != 0u) && peer_vtag_ != 0 && rx_vtag == peer_vtag_;
       if (rx_vtag != local_vtag_ && !valid_t_vtag) {
@@ -1521,12 +1563,18 @@ void SctpDataChannelManager::OnInboundSctpPacket(
         packet.subview(off + 4, static_cast<size_t>(clen - 4));
     switch (ctype) {
       case kChunkInit:
+        if (IsShuttingDown()) {
+          return;
+        }
         HandleInitChunk(src_port, body, now);
         return;
       case kChunkInitAck:
         HandleInitAckChunk(body, now);
         break;
       case kChunkCookieEcho:
+        if (IsShuttingDown()) {
+          return;
+        }
         HandleCookieEchoChunk(rx_vtag, src_port, body, now);
         break;
       case kChunkCookieAck:
@@ -1551,14 +1599,20 @@ void SctpDataChannelManager::OnInboundSctpPacket(
       case kChunkReconfig:
         HandleReconfigChunk(body, now);
         break;
-      case kChunkShutdown: {
-        if (assoc_state_ == AssocState::kEstablished && peer_vtag_ != 0) {
-          std::vector<uint8_t> sack;
-          AppendChunkHeader(kChunkShutdownAck, 0, 4, &sack);
-          SendChunksPacket(peer_vtag_, sack);
+      case kChunkShutdown:
+        if (body.size() == 4) {
+          if (assoc_state_ == AssocState::kShutdownAckSent) {
+            SendShutdownAck(now);
+          } else {
+            HandleSackChunk(body, now, true);
+          }
         }
         break;
-      }
+      case kChunkShutdownComplete:
+        if (body.empty() && assoc_state_ == AssocState::kShutdownAckSent) {
+          Shutdown(true);
+        }
+        return;
       case kChunkAbort: {
         std::vector<std::pair<int, std::string>> to_close;
         for (const auto& [cid, ch] : channels_) {
@@ -1693,25 +1747,6 @@ void SctpDataChannelManager::HandleDataChunk(
     }
   }
 
-  if (ppid != kPpidDcep &&
-      sid_to_channel_id_.find(sid) == sid_to_channel_id_.end()) {
-    const auto early_it = early_rx_messages_.find(sid);
-    if (early_it == early_rx_messages_.end() &&
-        early_rx_messages_.size() >= kMaxEarlyRxStreams) {
-      drop_before_sack();
-      return;
-    }
-    const size_t cur_early =
-        (early_it != early_rx_messages_.end()) ? early_it->second.size() : 0;
-    const auto ord_it = ordered_ready_.find(sid);
-    const size_t cur_ord =
-        (ord_it != ordered_ready_.end()) ? ord_it->second.size() : 0;
-    if (cur_early + cur_ord >= kMaxEarlyRxMsgsPerStream) {
-      drop_before_sack();
-      return;
-    }
-  }
-
   if (!has_peer_initial_tsn_) {
     peer_initial_tsn_ = tsn;
     peer_cum_tsn_ack_unwrapped_ = base_cum_tsn;
@@ -1831,7 +1866,7 @@ void SctpDataChannelManager::DeliverReassembledMessage(
   if (unordered) {
     // RFC 8832 第 5.1 节：DCEP 控制报文（OPEN/ACK）必须使用有序模式发送，拒绝无序 DCEP 注入。
     if (ppid == kPpidDcep) {
-      RTC_LOG(kWarning) << "Rejected unordered DCEP message on sid=" << sid;
+      RejectChannel(sid);
       return;
     }
     DeliverUserPayloadOnStream(sid, ppid, std::move(payload));
@@ -1912,24 +1947,25 @@ void SctpDataChannelManager::DrainOrderedStream(uint16_t sid) {
 void SctpDataChannelManager::HandleDcepMessage(
     uint16_t sid,
     ArrayView<const uint8_t> payload) {
-  if (payload.empty()) {
-    return;
-  }
-  const uint8_t msg_type = payload[0];
-  if (msg_type == kDcepMsgAck) {
-    return;
-  }
-  if (msg_type != kDcepMsgOpen || payload.size() < 12) {
+  const auto existing = sid_to_channel_id_.find(sid);
+  if (payload.size() == 1 && payload[0] == kDcepMsgAck) {
+    if (existing != sid_to_channel_id_.end()) {
+      auto it = channels_.find(existing->second);
+      if (it != channels_.end() && it->second.open_sent) {
+        it->second.peer_confirmed = true;
+      }
+    }
     return;
   }
 
-  // RFC 8832 第 5.1 节：拒绝在已打开本地流上的 DCEP OPEN 冲突（Glare），禁止静默合并。
-  if (sid_to_channel_id_.find(sid) != sid_to_channel_id_.end()) {
-    RTC_LOG(kWarning) << "Rejected DCEP OPEN glare on already-open stream sid="
-                      << sid;
-    return;
-  }
-  if (channels_.size() >= 2048) {
+  // RFC 8832 第 6 节：客户端使用偶数流，服务端使用奇数流。
+  const uint16_t peer_parity = dtls_role_ == DtlsRole::kClient ? 1u : 0u;
+  if (payload.size() < kDcepOpenHeaderSize || payload[0] != kDcepMsgOpen ||
+      (sid & 1u) != peer_parity || sid >= peer_mis_ ||
+      existing != sid_to_channel_id_.end() ||
+      outbound_reset_pending_sids_.count(sid) != 0 ||
+      channels_.size() >= 2048) {
+    RejectChannel(sid);
     return;
   }
 
@@ -1937,12 +1973,14 @@ void SctpDataChannelManager::HandleDcepMessage(
   const uint32_t rel_param = ReadBigEndian32(payload.data() + 4);
   const uint16_t label_len = ReadBigEndian16(payload.data() + 8);
   const uint16_t proto_len = ReadBigEndian16(payload.data() + 10);
-  if (12u + label_len + proto_len > payload.size()) {
+  if (kDcepOpenHeaderSize + label_len + proto_len != payload.size()) {
+    RejectChannel(sid);
     return;
   }
 
   const uint8_t rel_kind = static_cast<uint8_t>(chan_type & 0x7Fu);
   if (rel_kind > 0x02u) {
+    RejectChannel(sid);
     RTC_LOG(kWarning) << "Rejected DCEP OPEN with unsupported channel_type="
                       << static_cast<int>(chan_type);
     return;
@@ -1950,13 +1988,12 @@ void SctpDataChannelManager::HandleDcepMessage(
   const int32_t clamped_rel = static_cast<int32_t>(
       std::min<uint32_t>(rel_param, static_cast<uint32_t>(INT32_MAX)));
 
-  std::string label(reinterpret_cast<const char*>(payload.data() + 12),
-                    label_len);
-  std::string proto(
-      reinterpret_cast<const char*>(payload.data() + 12 + label_len),
-      proto_len);
+  std::string label(reinterpret_cast<const char*>(payload.data() + kDcepOpenHeaderSize), label_len);
+  std::string proto(reinterpret_cast<const char*>(payload.data() + kDcepOpenHeaderSize + label_len),
+                    proto_len);
   // RFC 8832 第 5.1 节：Label 与 Protocol 字段必须为合法的 UTF-8 字符串。
   if (!IsValidUtf8(label) || !IsValidUtf8(proto)) {
+    RejectChannel(sid);
     RTC_LOG(kWarning) << "Rejected DCEP OPEN with invalid UTF-8 label/protocol";
     return;
   }
@@ -1974,36 +2011,15 @@ void SctpDataChannelManager::HandleDcepMessage(
   }
   entry.sctp_sid = sid;
   entry.state = RTC_DATA_CHANNEL_OPEN;
-  entry.open_sent = true;
+  entry.peer_confirmed = true;
   entry.open_notified = true;
   channels_.emplace(channel_id, std::move(entry));
   sid_to_channel_id_[sid] = channel_id;
 
-  if (observer_ != nullptr) {
-    observer_->OnSctpDataChannelState(channel_id, label, RTC_DATA_CHANNEL_OPEN);
-  }
-
+  // 先发送确认，避免打开回调中发送的无序消息先于确认进入队列。
   SendDcepAck(sid, clock_->CurrentTime());
-
-  // 冲刷可能在无序模式下先于 DATA_CHANNEL_OPEN 到达的应用消息并归还接收缓冲计数。
-  const auto early_it = early_rx_messages_.find(sid);
-  if (early_it != early_rx_messages_.end()) {
-    auto queue = std::move(early_it->second);
-    early_rx_messages_.erase(early_it);
-    for (const auto& [is_bin, msg_data] : queue) {
-      (void)is_bin;
-      early_rx_bytes_ = (early_rx_bytes_ >= msg_data.size())
-                            ? (early_rx_bytes_ - msg_data.size())
-                            : 0;
-    }
-    early_rx_count_ =
-        (early_rx_count_ >= queue.size()) ? (early_rx_count_ - queue.size()) : 0;
-    for (auto& [is_bin, msg_data] : queue) {
-      if (observer_ != nullptr) {
-        observer_->OnSctpDataChannelMessage(channel_id, is_bin,
-                                            std::move(msg_data));
-      }
-    }
+  if (observer_ != nullptr && channels_.count(channel_id) != 0) {
+    observer_->OnSctpDataChannelState(channel_id, label, RTC_DATA_CHANNEL_OPEN);
   }
 }
 
@@ -2011,6 +2027,16 @@ void SctpDataChannelManager::DeliverUserPayloadOnStream(
     uint16_t sid,
     uint32_t ppid,
     std::vector<uint8_t> payload) {
+  const auto cid_it = sid_to_channel_id_.find(sid);
+  if (cid_it == sid_to_channel_id_.end()) {
+    RejectChannel(sid);
+    return;
+  }
+  auto ch_it = channels_.find(cid_it->second);
+  if (ch_it == channels_.end() || ch_it->second.state != RTC_DATA_CHANNEL_OPEN) {
+    return;
+  }
+  ch_it->second.peer_confirmed = true;
   // RFC 8831 第 6.6 节：PPID 52/54 为旧式非 EOR 分块消息，须按流累积至收到终止 PPID 53/51 后再合并投递。
   if (ppid == kPpidWebRtcBinaryPartial || ppid == kPpidWebRtcStringPartial) {
     const bool partial_is_bin = (ppid == kPpidWebRtcBinaryPartial);
@@ -2048,6 +2074,7 @@ void SctpDataChannelManager::DeliverUserPayloadOnStream(
     is_binary = true;
   } else {
     RTC_LOG(kWarning) << "Rejected SCTP user message with unknown PPID=" << ppid;
+    RejectChannel(sid);
     return;
   }
 
@@ -2068,29 +2095,14 @@ void SctpDataChannelManager::DeliverUserPayloadOnStream(
       payload = std::move(merged);
     }
   }
-  if (!is_binary &&
+  if (!is_binary && !payload.empty() &&
       !IsValidUtf8(std::string_view(
           reinterpret_cast<const char*>(payload.data()), payload.size()))) {
     RTC_LOG(kWarning) << "Dropped SCTP WebRTC string message with invalid UTF-8";
+    RejectChannel(sid);
     return;
   }
 
-  const auto cid_it = sid_to_channel_id_.find(sid);
-  if (cid_it == sid_to_channel_id_.end()) {
-    if (early_rx_messages_.find(sid) == early_rx_messages_.end() &&
-        early_rx_messages_.size() >= kMaxEarlyRxStreams) {
-      return;
-    }
-    auto& q = early_rx_messages_[sid];
-    if (q.size() < kMaxEarlyRxMsgsPerStream) {
-      early_rx_bytes_ += payload.size();
-      ++early_rx_count_;
-      q.emplace_back(is_binary, std::move(payload));
-    } else if (q.empty()) {
-      early_rx_messages_.erase(sid);
-    }
-    return;
-  }
   if (observer_ != nullptr) {
     observer_->OnSctpDataChannelMessage(cid_it->second, is_binary,
                                         std::move(payload));
@@ -2165,7 +2177,7 @@ void SctpDataChannelManager::ExecuteInboundStreamReset(
     if (sid >= negotiated_mis_) {
       continue;
     }
-    ClearStreamRxState(sid, /*clear_early_rx=*/true);
+    ClearStreamRxState(sid);
 
     const auto cid_it = sid_to_channel_id_.find(sid);
     if (cid_it == sid_to_channel_id_.end()) {
@@ -2396,15 +2408,28 @@ void SctpDataChannelManager::SendSackChunk(Timestamp /*now*/) {
   sack_deadline_ = Timestamp::PlusInfinity();
 }
 
-void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body,
-                                             Timestamp now) {
-  if (assoc_state_ != AssocState::kEstablished || chunk_body.size() < 12) {
+void SctpDataChannelManager::SendShutdownAck(Timestamp now) {
+  if (assoc_state_ != AssocState::kShutdownAckSent) {
+    assoc_rtx_count_ = 0;
+    assoc_state_ = AssocState::kShutdownAckSent;
+  }
+  t2_shutdown_deadline_ = now + TimeDelta::Micros(rto_us_);
+  std::vector<uint8_t> ack;
+  AppendChunkHeader(kChunkShutdownAck, 0, 4, &ack);
+  SendChunksPacket(peer_vtag_, ack);
+}
+
+void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body, Timestamp now,
+                                             bool shutdown) {
+  if (!CanDrainData() || chunk_body.size() < (shutdown ? 4u : 12u)) {
     return;
   }
+  // RFC 9260 第 9.2 节：SHUTDOWN 仅携带累计确认，复用 SACK 处理已发数据。
   const uint32_t cum_ack = ReadBigEndian32(chunk_body.data());
-  const uint32_t sack_arwnd = ReadBigEndian32(chunk_body.data() + 4);
-  const uint16_t num_gaps = ReadBigEndian16(chunk_body.data() + 8);
-  if (12u + static_cast<size_t>(num_gaps) * 4u > chunk_body.size()) {
+  const uint32_t sack_arwnd = shutdown ? peer_rwnd_ : ReadBigEndian32(chunk_body.data() + 4);
+  const uint16_t num_gaps = shutdown ? 0 : ReadBigEndian16(chunk_body.data() + 8);
+  const uint16_t duplicates = shutdown ? 0 : ReadBigEndian16(chunk_body.data() + 10);
+  if (!shutdown && 12u + (num_gaps + duplicates) * 4u != chunk_body.size()) {
     return;
   }
 
@@ -2416,7 +2441,9 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
     return;
   }
   const int64_t cum_ack_uw = last_acked_tx_tsn_unwrapped_ + cum_delta;
-  const int64_t max_sent_tsn_uw = next_tx_tsn_unwrapped_ - 1;
+  // 排队时已分配 TSN，但只能确认实际发送或已由 FORWARD TSN 跳过的数据。
+  const int64_t max_sent_tsn_uw =
+      std::max(highest_sent_tsn_unwrapped_, advanced_peer_ack_point_unwrapped_);
   if (cum_ack_uw > max_sent_tsn_uw) {
     RTC_LOG(kWarning) << "Dropped SCTP SACK acknowledging unsent cum_ack="
                       << cum_ack << " > max_sent_tsn="
@@ -2429,19 +2456,22 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
   for (uint16_t i = 0; i < num_gaps; ++i) {
     const uint16_t s_off = ReadBigEndian16(chunk_body.data() + 12 + i * 4);
     const uint16_t e_off = ReadBigEndian16(chunk_body.data() + 14 + i * 4);
-    if (s_off > 0 && e_off >= s_off) {
-      const int64_t gs = cum_ack_uw + s_off;
-      const int64_t ge = cum_ack_uw + e_off;
-      if (ge > max_sent_tsn_uw) {
-        RTC_LOG(kWarning) << "Dropped SCTP SACK with unsent gap_end=" << ge;
-        return;
-      }
-      gap_ranges.emplace_back(gs, ge);
+    const int64_t gs = cum_ack_uw + s_off;
+    const int64_t ge = cum_ack_uw + e_off;
+    if (!s_off || e_off < s_off || ge > max_sent_tsn_uw ||
+        (!gap_ranges.empty() && gs <= gap_ranges.back().second)) {
+      return;
     }
+    gap_ranges.emplace_back(gs, ge);
   }
 
+  if (shutdown) {
+    assoc_state_ = AssocState::kShutdownReceived;
+  }
   peer_rwnd_ = sack_arwnd;
 
+  const bool was_in_fast_recovery = in_fast_recovery_;
+  const size_t prior_flight = flight_bytes_;
   const int64_t prev_last_acked = last_acked_tx_tsn_unwrapped_;
   const int64_t prev_adv_ack = advanced_peer_ack_point_unwrapped_;
   const bool cum_ack_advanced = (cum_ack_uw > last_acked_tx_tsn_unwrapped_);
@@ -2469,32 +2499,51 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
     }
   }
 
-  int64_t highest_sacked_tsn_uw = cum_ack_uw;
-  if (!gap_ranges.empty()) {
-    highest_sacked_tsn_uw =
-        std::max(highest_sacked_tsn_uw, gap_ranges.back().second);
-  }
-
-  auto in_any_gap = [&gap_ranges](int64_t tsn_uw) {
-    for (const auto& [gs, ge] : gap_ranges) {
-      if (gs <= tsn_uw && tsn_uw <= ge) {
-        return true;
+  // RFC 9260 第 7.2.4 节：只有新确认的最高序号之前的缺口才能累计丢失报告。
+  int64_t highest_new_ack = cum_ack_uw;
+  for (auto gap = gap_ranges.rbegin(); gap != gap_ranges.rend(); ++gap) {
+    if (was_in_fast_recovery && cum_ack_advanced) {
+      highest_new_ack = gap->second;
+      break;
+    }
+    auto it = outbound_chunks_.upper_bound(gap->second);
+    while (it != outbound_chunks_.begin()) {
+      --it;
+      if (it->first < gap->first) {
+        break;
+      }
+      if (!it->second.acked && !it->second.abandoned) {
+        highest_new_ack = it->first;
+        break;
       }
     }
-    return false;
-  };
+    if (highest_new_ack > cum_ack_uw) {
+      break;
+    }
+  }
 
+  auto gap = gap_ranges.begin();
+  bool saw_outstanding = false;
+  bool restart_timer = false;
   size_t newly_acked_bytes = 0;
   bool fast_rtx_triggered = false;
   bool rtt_sampled_in_sack = false;
   for (auto it = outbound_chunks_.begin(); it != outbound_chunks_.end();) {
     const int64_t tsn_uw = it->first;
     OutboundDataChunk& ch = it->second;
-    const bool acked_now = (tsn_uw <= cum_ack_uw) || in_any_gap(tsn_uw);
-    if (acked_now && !ch.acked) {
+    while (gap != gap_ranges.end() && gap->second < tsn_uw) {
+      ++gap;
+    }
+    const bool acked_now = tsn_uw <= cum_ack_uw ||
+                           (gap != gap_ranges.end() && gap->first <= tsn_uw);
+    const bool first_outstanding = !saw_outstanding && ch.in_flight;
+    saw_outstanding |= ch.in_flight;
+    if (acked_now && !ch.acked && !ch.abandoned) {
+      restart_timer |= first_outstanding;
+      ch.gap_reports = 0;
       ch.acked = true;
       ch.needs_retransmit = false;
-      const size_t sz = 16 + ch.payload.size();
+      const size_t sz = ch.PaddedSize();
       newly_acked_bytes += sz;
       if (ch.in_flight) {
         flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
@@ -2518,24 +2567,28 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
         rto_us_ = std::clamp<int64_t>(srtt_us_ + 4 * rttvar_us_, 60'000,
                                       2'000'000);
       }
+    } else if (ch.acked && !acked_now && !shutdown && !ch.abandoned) {
+      // 对端撤回了先前的选择性确认，恢复在途记账和超时检测。
+      ch.acked = false;
+      ch.in_flight = true;
+      flight_bytes_ += ch.PaddedSize();
+      ch.gap_reports = 1;
     } else if (!ch.acked && !ch.abandoned && ch.tx_count > 0 &&
                !ch.fast_retransmitted && !ch.needs_retransmit &&
-               tsn_uw < highest_sacked_tsn_uw) {
-      // RFC 4960 第 7.2.4 节：累计 3 次 Gap Ack 缺失报告触发单次快速重传。
+               tsn_uw < highest_new_ack) {
       ++ch.gap_reports;
       if (ch.gap_reports >= 3) {
         ch.needs_retransmit = true;
         ch.fast_retransmitted = true;
         ch.gap_reports = 0;
         if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
+          const size_t sz = ch.PaddedSize();
           flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
           ch.in_flight = false;
         }
-        if (ch.max_retransmits < 0 ||
-            ch.tx_count <= static_cast<uint32_t>(ch.max_retransmits)) {
-          fast_rtx_triggered = true;
-        }
+        // RFC 7496 §3.1：放弃消息只取消重传，仍须响应本次拥塞事件。
+        fast_rtx_triggered = true;
+        restart_timer |= first_outstanding;
       }
     }
 
@@ -2555,28 +2608,37 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
 
   if (newly_acked_bytes > 0 || cum_ack_advanced) {
     assoc_rtx_count_ = 0;
+    // 对端确认 FORWARD-TSN 也表明关联已经恢复，无须为跳过的数据增加窗口。
+    timeout_recovery_ = false;
   }
 
-  // RFC 4960 第 7.2.4 节：Fast Recovery 期间每个 RTT 最多减半一次 cwnd。
-  if (fast_rtx_triggered) {
-    if (!in_fast_recovery_) {
-      ssthresh_bytes_ = std::max<size_t>(cwnd_bytes_ / 2, 4 * 1200);
-      cwnd_bytes_ = ssthresh_bytes_;
-      partial_bytes_acked_ = 0;
-      in_fast_recovery_ = true;
-      fast_recovery_exit_point_ = max_sent_tsn_uw;
-    }
-  } else if (cum_ack_advanced && newly_acked_bytes > 0 && !in_fast_recovery_) {
+  // 先按确认到达前的窗口利用率计算增量，再处理本次快速恢复。
+  if (newly_acked_bytes > 0 && !was_in_fast_recovery) {
     if (cwnd_bytes_ <= ssthresh_bytes_) {
-      cwnd_bytes_ = std::min<size_t>(
-          cwnd_bytes_ + std::min<size_t>(newly_acked_bytes, 1200), 1024 * 1024);
+      if (prior_flight >= cwnd_bytes_) {
+        cwnd_bytes_ = std::min<size_t>(
+            cwnd_bytes_ + std::min(newly_acked_bytes, kPmdcs), 1024 * 1024);
+      }
     } else {
       partial_bytes_acked_ += newly_acked_bytes;
-      if (partial_bytes_acked_ >= cwnd_bytes_) {
+      if (prior_flight < cwnd_bytes_) {
+        partial_bytes_acked_ = std::min(partial_bytes_acked_, cwnd_bytes_);
+      } else if (partial_bytes_acked_ >= cwnd_bytes_) {
         partial_bytes_acked_ -= cwnd_bytes_;
-        cwnd_bytes_ = std::min<size_t>(cwnd_bytes_ + 1200, 1024 * 1024);
+        cwnd_bytes_ = std::min<size_t>(cwnd_bytes_ + kPmdcs, 1024 * 1024);
       }
     }
+  }
+  if (flight_bytes_ == 0) {
+    partial_bytes_acked_ = 0;
+  }
+  const bool enter_fast_recovery = fast_rtx_triggered && !in_fast_recovery_;
+  if (enter_fast_recovery) {
+    ssthresh_bytes_ = std::max(cwnd_bytes_ / 2, 4 * kPmdcs);
+    cwnd_bytes_ = ssthresh_bytes_;
+    partial_bytes_acked_ = 0;
+    in_fast_recovery_ = true;
+    fast_recovery_exit_point_ = max_sent_tsn_uw;
   }
 
   // RFC 3758 第 3.5 节：当 SACK 指示 cum_ack 仍落后于已发送的 advanced_peer_ack_point 时驱动重发。
@@ -2593,7 +2655,7 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
   }
 
   const int64_t adv_before_flush = advanced_peer_ack_point_unwrapped_;
-  FlushTransmitQueue(now, fast_rtx_triggered);
+  FlushTransmitQueue(now, enter_fast_recovery);
   if (need_reemit_ftsn &&
       advanced_peer_ack_point_unwrapped_ == adv_before_flush &&
       last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_) {
@@ -2605,9 +2667,12 @@ void SctpDataChannelManager::HandleSackChunk(ArrayView<const uint8_t> chunk_body
       (last_acked_tx_tsn_unwrapped_ < advanced_peer_ack_point_unwrapped_);
   if (flight_bytes_ == 0 && !has_unacked_ftsn) {
     t3_rtx_deadline_ = Timestamp::PlusInfinity();
-  } else if (newly_acked_bytes > 0 || cum_ack_advanced ||
-             !t3_rtx_deadline_.IsFinite()) {
+  } else if (restart_timer || !t3_rtx_deadline_.IsFinite()) {
     t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);
+  }
+  if (assoc_state_ == AssocState::kShutdownReceived &&
+      last_acked_tx_tsn_unwrapped_ == next_tx_tsn_unwrapped_ - 1) {
+    SendShutdownAck(now);
   }
 }
 
@@ -2616,8 +2681,20 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
     return;
   }
 
+  if (assoc_state_ == AssocState::kShutdownAckSent) {
+    if (now >= t2_shutdown_deadline_) {
+      if (++assoc_rtx_count_ > 10) {
+        Shutdown(true);
+      } else {
+        rto_us_ = std::min<int64_t>(2 * rto_us_, 2'000'000);
+        SendShutdownAck(now);
+      }
+    }
+    return;
+  }
+
   // 1. 驱动 SCTP 四次握手重传（以及被动端超时兜底主动握手）。
-  if (assoc_state_ != AssocState::kEstablished) {
+  if (!CanDrainData()) {
     if (assoc_state_ == AssocState::kClosed &&
         handshake_started_at_.IsFinite() &&
         (now - handshake_started_at_) >= TimeDelta::Millis(1000)) {
@@ -2742,7 +2819,7 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
       if (!ch.acked && !ch.abandoned && ch.tx_count > 0) {
         ch.needs_retransmit = true;
         if (ch.in_flight) {
-          const size_t sz = 16 + ch.payload.size();
+          const size_t sz = ch.PaddedSize();
           flight_bytes_ = (flight_bytes_ >= sz) ? (flight_bytes_ - sz) : 0;
           ch.in_flight = false;
         }
@@ -2757,8 +2834,9 @@ void SctpDataChannelManager::OnPeriodicTick(Timestamp now) {
       fast_recovery_exit_point_ = -1;
       partial_bytes_acked_ = 0;
       if (marked_any) {
-        ssthresh_bytes_ = std::max<size_t>(cwnd_bytes_ / 2, 4 * 1200);
-        cwnd_bytes_ = 2 * 1200;
+        ssthresh_bytes_ = std::max(cwnd_bytes_ / 2, 4 * kPmdcs);
+        cwnd_bytes_ = kPmdcs;
+        timeout_recovery_ = true;
       }
       rto_us_ = std::min<int64_t>(rto_us_ * 2, 2'000'000);
       t3_rtx_deadline_ = now + TimeDelta::Micros(rto_us_);

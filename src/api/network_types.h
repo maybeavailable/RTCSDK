@@ -20,11 +20,12 @@ enum class BandwidthUsage {
 
 enum class RtpPacketMediaType : uint8_t {
   kControlHighPriority = 0,
-  kRetransmission = 1,
-  kVideoKeyFrame = 2,
-  kVideoDelta = 3,
-  kForwardErrorCorrection = 4,
-  kPadding = 5,
+  kAudio = 1,
+  kRetransmission = 2,
+  kVideoKeyFrame = 3,
+  kVideoDelta = 4,
+  kForwardErrorCorrection = 5,
+  kPadding = 6,
 };
 
 struct PacedPacketInfo {
@@ -92,6 +93,7 @@ struct TargetTransferRate {
   DataRate stable_target_rate = DataRate::Zero();
   TimeDelta rtt = TimeDelta::Millis(50);
   double loss_rate_ratio = 0.0;
+  DataRate video_limit = DataRate::Infinity();
 };
 
 struct PacerConfig {

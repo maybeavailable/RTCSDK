@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -73,7 +74,9 @@ StunTurnRelayServer::StunTurnRelayServer(StunTurnServerConfig config)
       rx_buf_(65536, 0),
       next_relay_port_cursor_(config_.min_relay_port),
       safety_(PendingTaskSafetyFlag::CreateDetached()) {
-  RAND_bytes(nonce_secret_.data(), static_cast<int>(nonce_secret_.size()));
+  config_.max_lifetime_sec = std::max(1u, config_.max_lifetime_sec);
+  config_.default_lifetime_sec =
+      std::clamp(config_.default_lifetime_sec, 1u, config_.max_lifetime_sec);
   if (config_.min_relay_port == 0) {
     config_.min_relay_port = 49152;
   }
@@ -101,9 +104,12 @@ std::string StunTurnRelayServer::ComputeRestApiPassword(
     std::string_view timed_username) {
   unsigned char hmac_raw[20]{};
   unsigned int hmac_len = 0;
-  HMAC(EVP_sha1(), rest_secret.data(), static_cast<int>(rest_secret.size()),
-       reinterpret_cast<const unsigned char*>(timed_username.data()),
-       timed_username.size(), hmac_raw, &hmac_len);
+  if (!HMAC(EVP_sha1(), rest_secret.data(), static_cast<int>(rest_secret.size()),
+            reinterpret_cast<const unsigned char*>(timed_username.data()),
+            timed_username.size(), hmac_raw, &hmac_len) ||
+      hmac_len != sizeof(hmac_raw)) {
+    return {};
+  }
 
   unsigned char b64_buf[32]{};
   const int b64_len = EVP_EncodeBlock(b64_buf, hmac_raw, 20);
@@ -117,6 +123,10 @@ std::string StunTurnRelayServer::ComputeRestApiPassword(
 bool StunTurnRelayServer::Start() {
   bool ok = false;
   queue_.Invoke([this, &ok]() {
+    if (queue_.IsStopped() || !stopped_.load(std::memory_order_acquire) ||
+        RAND_bytes(nonce_secret_.data(), static_cast<int>(nonce_secret_.size())) != 1) {
+      return;
+    }
     RTC_DCHECK_RUN_ON(&checker_);
     boost::system::error_code ec;
     const auto addr = boost::asio::ip::make_address_v4(config_.bind_ip, ec);
@@ -340,6 +350,12 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
     if (!req.has_value()) {
       return;
     }
+    if (!req->unknown_required_attributes().empty()) {
+      const auto wire = req->UnknownAttributeError().Serialize("", true);
+      boost::system::error_code ec;
+      control_socket_.send_to(boost::asio::buffer(wire), from, 0, ec);
+      return;
+    }
     ++stat_stun_bindings_;
     StunMessage resp(StunMessageType::kBindingResponse);
     resp.set_transaction_id(req->transaction_id());
@@ -388,7 +404,8 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
     }
 
     if (auto existing = LookupActiveAllocation(from, now)) {
-      if (existing->create_tx_id == req.transaction_id()) {
+      if (existing->create_tx_id == req.transaction_id() &&
+          existing->username == username) {
         // 幂等重传上一次成功的 AllocateResponse（防客户端 UDP 丢包重试误判）。
         StunMessage dup_resp(StunMessageType::kAllocateResponse);
         dup_resp.set_transaction_id(req.transaction_id());
@@ -506,7 +523,7 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
     }
 
     uint32_t granted_lifetime = std::clamp<uint32_t>(
-        req.lifetime().value_or(config_.default_lifetime_sec), 60u,
+        req.lifetime().value_or(config_.default_lifetime_sec), config_.default_lifetime_sec,
         config_.max_lifetime_sec);
     if (cred_max_ttl_sec.has_value()) {
       granted_lifetime = std::min<uint32_t>(
@@ -587,8 +604,8 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
       return;
     }
 
-    uint32_t granted =
-        std::clamp<uint32_t>(requested, 60u, config_.max_lifetime_sec);
+    uint32_t granted = std::clamp(requested, config_.default_lifetime_sec,
+                                  config_.max_lifetime_sec);
     if (cred_max_ttl_sec.has_value()) {
       granted =
           std::min<uint32_t>(granted, std::max<uint32_t>(1u, *cred_max_ttl_sec));
@@ -635,9 +652,16 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
                         false, from, ikey);
       return;
     }
-    size_t new_ips = 0;
+    std::set<uint32_t> new_ips;
     for (const auto& peer_ep : req.xor_peer_addresses()) {
-      if (!IsAllowedPeerEndpoint(peer_ep, alloc_ptr.get())) {
+      // RFC 8656 第 10 节按地址授予权限，端口只在发送数据或绑定通道时检查。
+      if (!peer_ep.address().is_v4()) {
+        SendErrorResponse(StunMessageType::kCreatePermissionErrorResponse,
+                          req.transaction_id(), 443, "Peer Address Family Mismatch",
+                          false, from, ikey);
+        return;
+      }
+      if (!IsAllowedPeerEndpoint({peer_ep.address(), 0})) {
         SendErrorResponse(StunMessageType::kCreatePermissionErrorResponse,
                           req.transaction_id(), 403, "Forbidden Peer Address",
                           false, from, ikey);
@@ -645,10 +669,10 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
       }
       if (alloc_ptr->ip_permissions.find(peer_ep.address().to_v4().to_uint()) ==
           alloc_ptr->ip_permissions.end()) {
-        ++new_ips;
+        new_ips.insert(peer_ep.address().to_v4().to_uint());
       }
     }
-    if (alloc_ptr->ip_permissions.size() + new_ips >
+    if (alloc_ptr->ip_permissions.size() + new_ips.size() >
         kMaxPermissionsPerAllocation) {
       SendErrorResponse(StunMessageType::kCreatePermissionErrorResponse,
                         req.transaction_id(), 508, "Insufficient Capacity",
@@ -749,9 +773,15 @@ void StunTurnRelayServer::HandleStunOrTurnPacket(
                           false, from, ikey);
         return;
       }
+      if (old_cit != alloc.channel_to_peer.end()) {
+        alloc.channel_to_peer.erase(old_cit);
+      }
       alloc.peer_to_channel.erase(existing_peer);
     }
 
+    if (existing_ch != alloc.channel_to_peer.end()) {
+      alloc.peer_to_channel.erase(existing_ch->second.peer_ep);
+    }
     alloc.channel_to_peer[ch] = TurnAllocation::ChannelBindingInfo{
         peer_ep, now + TimeDelta::Seconds(kChannelLifetimeSec)};
     alloc.peer_to_channel[peer_ep] = ch;
@@ -808,7 +838,7 @@ bool StunTurnRelayServer::AuthenticateTurnRequest(
 
   const auto password = LookupUserPassword(*unverified->username(), unix_now,
                                            out_cred_max_ttl_sec);
-  if (!password.has_value()) {
+  if (!password.has_value() || password->empty()) {
     ++stat_auth_failures_;
     SendErrorResponse(error_resp_type, unverified->transaction_id(), 401,
                       "Unauthorized", true, from);
@@ -817,6 +847,9 @@ bool StunTurnRelayServer::AuthenticateTurnRequest(
 
   const std::string ikey = StunMessage::ComputeLongTermKey(
       *unverified->username(), config_.realm, *password);
+  if (ikey.empty()) {
+    return false;
+  }
   auto verified = StunMessage::Parse(raw_datagram, ikey);
   if (!verified.has_value()) {
     ++stat_auth_failures_;
@@ -825,6 +858,12 @@ bool StunTurnRelayServer::AuthenticateTurnRequest(
     return false;
   }
 
+  if (!verified->unknown_required_attributes().empty()) {
+    const auto wire = verified->UnknownAttributeError().Serialize(ikey, true);
+    boost::system::error_code ec;
+    control_socket_.send_to(boost::asio::buffer(wire), from, 0, ec);
+    return false;
+  }
   *out_verified_msg = std::move(*verified);
   *out_username = *out_verified_msg->username();
   *out_integrity_key = ikey;
@@ -875,9 +914,11 @@ std::string StunTurnRelayServer::GenerateNonce(
 
   unsigned char mac[20]{};
   unsigned int mac_len = 0;
-  HMAC(EVP_sha1(), nonce_secret_.data(), static_cast<int>(nonce_secret_.size()),
-       reinterpret_cast<const unsigned char*>(mac_input.data()),
-       mac_input.size(), mac, &mac_len);
+  if (!HMAC(EVP_sha1(), nonce_secret_.data(), static_cast<int>(nonce_secret_.size()),
+            reinterpret_cast<const unsigned char*>(mac_input.data()),
+            mac_input.size(), mac, &mac_len) || mac_len != sizeof(mac)) {
+    return {};
+  }
 
   std::ostringstream full;
   full << ts_hex << '.';
@@ -903,8 +944,8 @@ bool StunTurnRelayServer::VerifyNonce(
   if (ec != std::errc() || ptr != ts_hex.data() + ts_hex.size()) {
     return false;
   }
-  const int64_t age = unix_now_sec - static_cast<int64_t>(issued_ts);
-  if (age < -60 || age > kNonceMaxAgeSec) {
+  if (issued_ts > static_cast<uint64_t>(unix_now_sec + 60) ||
+      unix_now_sec - static_cast<int64_t>(issued_ts) > kNonceMaxAgeSec) {
     return false;
   }
   const std::string expected =
@@ -936,7 +977,7 @@ void StunTurnRelayServer::SendErrorResponse(
 bool StunTurnRelayServer::IsAllowedPeerEndpoint(
     const boost::asio::ip::udp::endpoint& peer_ep,
     const TurnAllocation* sender_alloc) const {
-  if (!peer_ep.address().is_v4() || peer_ep.port() == 0) {
+  if (!peer_ep.address().is_v4() || (sender_alloc && peer_ep.port() == 0)) {
     return false;
   }
   const auto ipv4 = peer_ep.address().to_v4();
@@ -1096,7 +1137,7 @@ void StunTurnRelayServer::DeliverPeerPayloadToClient(
   if (pc_it != target_alloc->peer_to_channel.end()) {
     const auto cit = target_alloc->channel_to_peer.find(pc_it->second);
     if (cit != target_alloc->channel_to_peer.end() &&
-        now < cit->second.expires_at) {
+        cit->second.peer_ep == peer_ep && now < cit->second.expires_at) {
       const auto ch_wire = TurnChannelDataCodec::Wrap(pc_it->second, payload);
       control_socket_.send_to(boost::asio::buffer(ch_wire),
                               target_alloc->client_endpoint, 0, ec);
@@ -1108,6 +1149,9 @@ void StunTurnRelayServer::DeliverPeerPayloadToClient(
   data_ind.set_xor_peer_address(peer_ep);
   data_ind.set_data(payload);
   const auto ind_wire = data_ind.Serialize("", true);
+  if (ind_wire.empty()) {
+    return;
+  }
   control_socket_.send_to(boost::asio::buffer(ind_wire),
                           target_alloc->client_endpoint, 0, ec);
 }

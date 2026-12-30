@@ -32,6 +32,7 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/task_queue.h"
 #include "rtc_video_engine.hpp"
+#include "demo_audio.h"
 
 namespace {
 
@@ -103,6 +104,7 @@ constexpr const char kBrowserHtmlPage[] = R"HTML(<!DOCTYPE html>
     async function startP2P() {
       const pc = new RTCPeerConnection();
       pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
       activeDc = pc.createDataChannel('browser_ctrl');
       activeDc.onopen = () => {
         log('WebRTC DataChannel [browser_ctrl] OPEN!');
@@ -110,7 +112,7 @@ constexpr const char kBrowserHtmlPage[] = R"HTML(<!DOCTYPE html>
       };
       activeDc.onmessage = (ev) => log('[DC RX] ' + ev.data);
       pc.ontrack = (ev) => {
-        log('Received remote H.264 track from Embedded RTCSDK!');
+        log('Received remote ' + ev.track.kind + ' track. Unmute the player to hear the test tone.');
         document.getElementById('remoteVideo').srcObject = ev.streams[0];
       };
       pc.oniceconnectionstatechange = () => log('ICE state: ' + pc.iceConnectionState);
@@ -130,7 +132,15 @@ constexpr const char kBrowserHtmlPage[] = R"HTML(<!DOCTYPE html>
         body: pc.localDescription.sdp
       });
       const answerSdp = await resp.text();
+      if (!resp.ok) {
+        pc.close();
+        log('SDP negotiation failed (' + resp.status + '): ' + answerSdp);
+        return;
+      }
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+      if (/^m=video 0 /m.test(answerSdp)) {
+        log('No compatible H.264 codec. Only the data channel is available.');
+      }
       log('Applied Embedded RTCSDK SDP Answer!');
     }
   </script>
@@ -144,7 +154,7 @@ constexpr const char kBrowserHtmlPage[] = R"HTML(<!DOCTYPE html>
 std::vector<uint8_t> BuildValidH264IpcmColorFrame(int frame_index) {
   // SPS（16x16 Baseline 42e01f，poc_type=2）+ PPS（CAVLC）+ IDR I_PCM 帧头。
   static const uint8_t kAnnexBHeaders[] = {
-      0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0xF2,
+      0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x79,
       0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80,
       0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x86, 0x80,
   };
@@ -392,6 +402,9 @@ class BrowserP2pHttpGateway {
     cfg.publish_codec = RTC_CODEC_H264;
     cfg.enable_flexfec = true;
     cfg.zero_playout_delay = true;
+#if RTC_ENABLE_AUDIO
+    cfg.audio.direction = RTC_AUDIO_SEND_ONLY;
+#endif
 
     active_engine_ = rtc::RtcVideoEngine::Create(cfg, active_obs_.get());
     active_obs_->BindEngine(active_engine_.get());
@@ -403,6 +416,7 @@ class BrowserP2pHttpGateway {
   void RunFramePumpLoop() {
     uint64_t ts_us = 1'000'000;
     int frame_idx = 0;
+    DemoAudio audio;
     while (!stopped_.load(std::memory_order_acquire)) {
       {
         std::lock_guard<std::mutex> lock(session_mu_);
@@ -414,6 +428,7 @@ class BrowserP2pHttpGateway {
           frame.capture_ts_us = ts_us;
           frame.is_keyframe = true;
           frame.layer = RTC_STREAM_LAYER_HIGH;
+          audio.PushUntil(active_engine_.get(), ts_us);
           active_engine_->PushVideoFrame(frame);
         }
       }
@@ -498,6 +513,10 @@ int RunAutomatedBrowserSelfTest() {
   rtc::EngineConfig browser_cfg;
   browser_cfg.transport_mode = RTC_TRANSPORT_MODE_WEBRTC_P2P;
   browser_cfg.publish_codec = RTC_CODEC_H264;
+#if RTC_ENABLE_AUDIO
+  browser_cfg.audio.direction = RTC_AUDIO_RECV_ONLY;
+  browser_cfg.audio.playout = RTC_AUDIO_CALLBACK;
+#endif
   auto browser_client = rtc::RtcVideoEngine::Create(browser_cfg, &browser_obs);
   rtc::DataChannelConfig dc_cfg;
   dc_cfg.label = "browser_ctrl";

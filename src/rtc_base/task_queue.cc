@@ -166,64 +166,44 @@ TaskQueueBoost::TaskQueueBoost(std::string queue_name,
 TaskQueueBoost::~TaskQueueBoost() { Shutdown(); }
 
 void TaskQueueBoost::Shutdown() {
-  std::vector<std::shared_ptr<boost::asio::steady_timer>> timers_to_cancel;
-  bool first_caller = false;
+  const auto state = state_;
+  std::thread worker;
   {
-    std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
-    if (!state_->stopped.exchange(true, std::memory_order_acq_rel)) {
-      first_caller = true;
-      for (const auto& wt : state_->active_timers) {
-        if (auto locked = wt.lock()) {
-          timers_to_cancel.push_back(std::move(locked));
+    std::unique_lock<std::mutex> lk(state->lifecycle_mu);
+    if (!state->stopped.exchange(true, std::memory_order_acq_rel)) {
+      state->work_guard.reset();
+      state->io_ctx.stop();
+      for (const auto& wt : state->active_timers) {
+        if (auto timer = wt.lock()) {
+          boost::system::error_code ec;
+          timer->cancel(ec);
         }
       }
-      state_->active_timers.clear();
-      state_->work_guard.reset();
-      state_->io_ctx.stop();
+      state->active_timers.clear();
     }
-  }
-  if (first_caller) {
-    for (const auto& timer : timers_to_cancel) {
-      boost::system::error_code ec;
-      timer->cancel(ec);
-    }
-    timers_to_cancel.clear();
-  }
 
-  // 使用独立互斥锁串行化多线程并发调用 Shutdown() 与 ~TaskQueueBoost() 时的 join/detach，
-  // 彻底杜绝第二个调用者提前退回析构 std::thread 引发 std::terminate()。
-  std::lock_guard<std::mutex> join_lk(thread_join_mu_);
-  if (thread_.joinable()) {
-    if (thread_.get_id() == std::this_thread::get_id()) {
-      // 当在回调线程自身内部销毁客户端时，提前清空 TLS 中的 TaskQueueBase* 悬垂指针，
-      // 置位 checker_shutdown_flag 防止后续析构链触发虚调用，并由值捕获的 CoreState 保障安全退栈。
+    if (state->worker_tid == std::this_thread::get_id()) {
+      // 回调内析构时清除线程局部指针，队列状态仍由工作线程持有至退出。
       if (g_current_task_queue == this) {
         g_current_task_queue = nullptr;
       }
-      {
-        std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
-        state_->worker_detached = true;
-        state_->checker_shutdown_flag->store(true, std::memory_order_release);
-        state_->lifecycle_cv.notify_all();
+      state->checker_shutdown_flag->store(true, std::memory_order_release);
+      if (thread_.joinable()) {
+        thread_.detach();
       }
-      thread_.detach();
       return;
     }
-    thread_.join();
-    std::lock_guard<std::mutex> lk(state_->lifecycle_mu);
-    state_->worker_tid = std::thread::id{};
-    state_->shutdown_complete.store(true, std::memory_order_release);
-    state_->checker_shutdown_flag->store(true, std::memory_order_release);
-    state_->lifecycle_cv.notify_all();
-  } else {
-    std::unique_lock<std::mutex> lk(state_->lifecycle_mu);
-    if (state_->worker_tid != std::this_thread::get_id()) {
-      state_->lifecycle_cv.wait(lk, [this]() {
-        return state_->shutdown_complete.load(std::memory_order_acquire) ||
-               state_->worker_detached;
+
+    if (!thread_.joinable()) {
+      state->lifecycle_cv.wait(lk, [&state]() {
+        return state->shutdown_complete.load(std::memory_order_acquire);
       });
+      return;
     }
+    // 只转移一次线程所有权。等待期间工作线程仍可进入关闭流程。
+    worker = std::move(thread_);
   }
+  worker.join();
 }
 
 void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
@@ -236,10 +216,10 @@ void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
   }
   std::shared_ptr<CoreState> state = state_;
   {
-    std::lock_guard<std::mutex> lk(state->lifecycle_mu);
+    std::unique_lock<std::mutex> lk(state->lifecycle_mu);
     if (state->worker_tid == std::this_thread::get_id()) {
-      // 回调线程自析构窗口（g_current_task_queue 已置空但 io_ctx.run() 尚未退栈）：
-      // 直接在当前线程内联执行，避免等待自身线程退栈造成自死锁。
+      // 关闭后线程局部指针已清空，内联任务仍可能再次进入队列。
+      lk.unlock();
       task->Run();
       return;
     }
@@ -254,7 +234,7 @@ void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
         return state->shutdown_complete.load(std::memory_order_acquire);
       });
       lk.unlock();
-      std::lock_guard<std::mutex> exec_lk(state->post_shutdown_exec_mu);
+      std::lock_guard<std::recursive_mutex> exec_lk(state->post_shutdown_exec_mu);
       CurrentTaskQueueSetter setter(nullptr);
       task->Run();
       return;
@@ -291,7 +271,7 @@ void TaskQueueBoost::InvokeImpl(QueuedTask* task) {
 
   if (!ran_on_strand) {
     // io_ctx.run() 已完全退栈且该槽位未在队列线程上运行，串行化兜底执行以确保不丢不并发不抛异常。
-    std::lock_guard<std::mutex> exec_lk(state->post_shutdown_exec_mu);
+    std::lock_guard<std::recursive_mutex> exec_lk(state->post_shutdown_exec_mu);
     CurrentTaskQueueSetter setter(nullptr);
     task->Run();
   }

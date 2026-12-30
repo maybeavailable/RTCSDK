@@ -4,6 +4,10 @@
 // 1:1 对标 libwebrtc/p2p/base/dtls_transport.h、pc/srtp_session.h、
 // pc/srtp_transport.h、call/rtp_demuxer.h 与 pc/webrtc_sdp.h 实现。
 
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <srtp.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -17,14 +21,11 @@
 #include <string_view>
 #include <vector>
 
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <srtp.h>
-
 #include "api/array_view.h"
+#include "api/audio_types.h"
 #include "api/units.h"
 #include "api/video_types.h"
-#include "modules/rtp_rtcp/rtp_packet.h"
+#include "modules/rtp_rtcp/rtcp_session.h"
 #include "p2p/stun_turn_ice.h"
 #include "rtc_base/packet_slab_pool.h"
 
@@ -69,9 +70,8 @@ class SrtpSessionPair {
   SrtpSessionPair(const SrtpSessionPair&) = delete;
   SrtpSessionPair& operator=(const SrtpSessionPair&) = delete;
 
-  bool SetupKeys(SrtpCipherProfile profile,
-                 ArrayView<const uint8_t> send_master_key_and_salt,
-                 ArrayView<const uint8_t> recv_master_key_and_salt);
+  bool SetupKeys(SrtpCipherProfile profile, ArrayView<const uint8_t> send_master_key_and_salt,
+                 ArrayView<const uint8_t> recv_master_key_and_salt, int encrypted_ext = 0);
   void Reset();
 
   bool IsActive() const { return active_.load(std::memory_order_acquire); }
@@ -102,6 +102,7 @@ class DtlsSrtpObserver {
   virtual ~DtlsSrtpObserver() = default;
 
   virtual void OnDtlsSrtpHandshakeComplete() = 0;
+  virtual void OnDtlsSrtpClosed() = 0;
   virtual void OnDtlsSrtpError(std::string_view reason) = 0;
   virtual void OnIceTransportState(IceTransportState /*state*/) {}
   virtual void OnDecryptedRtpPacket(const RtpPacket& packet,
@@ -124,8 +125,8 @@ class DtlsSrtpTransport final : public IceTransportObserver {
   DtlsSrtpTransport(const DtlsSrtpTransport&) = delete;
   DtlsSrtpTransport& operator=(const DtlsSrtpTransport&) = delete;
 
-  void SetDtlsRoleAndRemoteFingerprint(DtlsRole role,
-                                       std::string expected_sha256_fp);
+  void SetDtlsRoleAndRemoteFingerprint(DtlsRole role, std::string expected_sha256_fp,
+                                       bool restart = false);
   void SetRtpHeaderExtensionMap(const RtpHeaderExtensionMap& ext_map);
   void StartHandshakeIfReady();
 
@@ -225,36 +226,65 @@ class RtpDemuxer {
   RtpPacketSinkInterface* default_sink_ = nullptr;
 };
 
-struct VideoMediaTrackDesc {
+struct RtpMediaTrackDesc {
   std::string mid = "0";
   std::string track_id;
   std::string stream_id;
   std::string cname = "rtc";
-  VideoCodec codec = VideoCodec::kH264;
   bool direction_send = true;
   bool direction_recv = true;
+  DataRate max_send_rate = DataRate::Infinity();
+  RtcpBandwidth rtcp;
 
+  uint32_t primary_ssrc = 0;
+  RtpHeaderExtensionMap ext_map = RtpHeaderExtensionMap::BrowserDefault();
+  std::map<uint8_t, std::string> ext_directions;
+  std::set<std::string> feedback{"goog-remb", "transport-cc", "ccm fir", "ccm tmmbr", "nack", "nack pli"};
+  bool rtcp_rsize = true;
+
+  RtpHeaderExtensionMap ExtensionsFor(bool sending) const;
+};
+
+struct VideoMediaTrackDesc : RtpMediaTrackDesc {
+  VideoCodec codec = VideoCodec::kH264;
   uint8_t video_pt = 96;
   uint8_t rtx_pt = 97;
   uint8_t flexfec_pt = 118;
   bool has_rtx = true;
   bool has_flexfec = true;
   std::string h264_profile_level_id = "42e01f";
+  bool h264_single_nalu = false;
   // RFC 8627 第 5.1.2 节标准子类型 `flexfec`（对端若提供 `flexfec-03` 则自动回显兼容）。
   std::string flexfec_subtype = "flexfec";
   uint32_t flexfec_repair_window_us = 10'000'000;
 
-  uint32_t primary_ssrc = 0;
   uint32_t primary_rtx_ssrc = 0;
   uint32_t flexfec_ssrc = 0;
+};
 
-  RtpHeaderExtensionMap ext_map = RtpHeaderExtensionMap::BrowserDefault();
+struct AudioConfig;
+struct AudioMediaTrackDesc : RtpMediaTrackDesc {
+  std::vector<uint8_t> pts;
+  std::map<uint8_t, AudioFormat> formats;
+  std::map<uint8_t, std::string> fmtp;
+  std::map<int, std::set<std::string>> pt_feedback;
+  std::map<uint8_t, int> rtx_clocks;
+  int primary = -1, red = -1, cn = -1, dtmf = -1, rtx = -1;
+  int packet_ms = 20, max_packet_ms = 120;
+  uint32_t rtx_ssrc = 0;
+  AudioSendConfig send;
+  static AudioMediaTrackDesc Offer(const AudioConfig& config);
+  void ParseAttribute(const std::string& line);
+  bool ValidRtxMapping() const;
+  bool Select(const AudioConfig& config);
+  std::string Attributes() const;
 };
 
 enum class SdpMediaKind {
   kVideo = 0,
   kApplication = 1,
   kUnsupported = 2,
+  kAudio = 3,
 };
 
 struct RejectedMediaDesc {
@@ -270,24 +300,47 @@ struct DataChannelMediaDesc {
   uint32_t max_message_size = 262144;
 };
 
+// 保留原始顺序及端口含义，避免把不支持的段和对端主动拒绝的段混为一谈。
+struct SdpMediaLine {
+  std::string kind;
+  std::string proto;
+  std::string mid;
+  bool zero_port = false;
+  bool bundle_only = false;
+  bool rtcp_mux = false;
+  bool rtcp_mux_only = false;
+};
+
 struct PureVideoSdpDescription {
+  DataRate session_limit = DataRate::Infinity();
+  RtcpBandwidth session_rtcp;
   std::string session_type = "offer";
   uint64_t session_id = 4611731400430051336ULL;
   uint32_t session_version = 2;
   IceParameters ice_params;
   std::string dtls_fingerprint_sha256;
   std::string dtls_setup = "actpass";
+  std::string tls_id;
+  std::vector<SdpMediaLine> media_lines;
+  std::vector<std::string> bundle_mids;
+  bool initial_bundle = false;
+  bool bundle_rtcp_mux = false;
+  bool rtcp_mux_only = false;
+  bool extmap_allow_mixed = true;
+  std::set<std::string> ice_options{"trickle", "ice2"};
   std::vector<IceCandidate> candidates;
   std::vector<std::string> raw_candidate_lines;
   std::vector<VideoMediaTrackDesc> video_m_sections;
+  std::optional<AudioMediaTrackDesc> audio_m_section;
   std::optional<DataChannelMediaDesc> data_m_section;
   std::vector<RejectedMediaDesc> rejected_m_sections;
   std::vector<SdpMediaKind> m_section_order;
 
+  static std::vector<SdpMediaLine> ReadMediaLines(std::string_view text);
   std::string Serialize() const;
   static std::optional<PureVideoSdpDescription> Parse(
-      std::string_view sdp_text,
-      VideoCodec preferred_codec = VideoCodec::kH264);
+      std::string_view sdp_text, VideoCodec preferred_codec = VideoCodec::kH264,
+      bool enable_datachannel = true, const AudioConfig* audio = nullptr, bool enable_video = true);
 };
 
 }  // namespace rtc

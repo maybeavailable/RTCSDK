@@ -47,7 +47,7 @@ std::vector<ArrayView<const uint8_t>> ParseAnnexBNalus(
   std::vector<ArrayView<const uint8_t>> nalus;
   const uint8_t* data = bitstream.data();
   const size_t size = bitstream.size();
-  if (data == nullptr || size < 4) {
+  if (data == nullptr || size == 0) {
     return nalus;
   }
 
@@ -91,11 +91,12 @@ std::vector<ArrayView<const uint8_t>> ParseAnnexBNalus(
 // ======================= H.264 RTP 打包与解包（RFC 6184） =======================
 
 H264Packetizer::H264Packetizer(size_t max_payload_len)
-    : max_payload_len_(std::max<size_t>(max_payload_len, 256)) {}
+    : max_payload_len_(std::clamp<size_t>(max_payload_len, 3, 65535)) {}
 
 std::vector<PacketizedPayload> H264Packetizer::PacketizeAnnexB(
     ArrayView<const uint8_t> bitstream,
-    bool* out_is_keyframe) {
+    bool* out_is_keyframe,
+    bool single_nalu) {
   const auto raw_nalus = ParseAnnexBNalus(bitstream);
   std::vector<ArrayView<const uint8_t>> effective_nalus;
   effective_nalus.reserve(raw_nalus.size() + 2);
@@ -145,7 +146,7 @@ std::vector<PacketizedPayload> H264Packetizer::PacketizeAnnexB(
       size_t agg_count = 1;
       size_t stap_bytes = 1 + 2 + cur.size();
       uint8_t max_nri = cur[0] & 0x60;
-      while (i + agg_count < effective_nalus.size()) {
+      while (!single_nalu && i + agg_count < effective_nalus.size()) {
         const auto& next = effective_nalus[i + agg_count];
         if (stap_bytes + 2 + next.size() > max_payload_len_) {
           break;
@@ -177,6 +178,10 @@ std::vector<PacketizedPayload> H264Packetizer::PacketizeAnnexB(
         ++i;
       }
     } else {
+      if (single_nalu) {
+        // RFC 6184 第 6.2 节：模式 0 不能发送分片或部分帧。
+        return {};
+      }
       const uint8_t nalu_hdr = cur[0];
       const uint8_t fu_indicator = (nalu_hdr & 0xE0) | kH264FuA;
       const uint8_t nalu_type = nalu_hdr & 0x1F;
@@ -277,7 +282,8 @@ std::optional<DepacketizedUnit> H264Depacketizer::ParsePayload(
     return out;
   }
   if (nal_type == kH264FuA) {
-    if (payload.size() <= 2) {
+    // RFC 6184 第 5.8 节允许空分片，至少保留两个分片头字节。
+    if (payload.size() < 2) {
       return std::nullopt;
     }
     const bool start_bit = (payload[1] & 0x80) != 0;
@@ -293,6 +299,7 @@ std::optional<DepacketizedUnit> H264Depacketizer::ParsePayload(
     out.has_sps = (orig_type == kH264NaluSps);
     out.has_pps = (orig_type == kH264NaluPps);
     const uint8_t reconstructed_hdr = (payload[0] & 0x60) | orig_type;
+    out.fu_nalu_header = reconstructed_hdr;
 
     if (start_bit) {
       out.is_first_in_frame = true;
@@ -311,7 +318,7 @@ std::optional<DepacketizedUnit> H264Depacketizer::ParsePayload(
 // ======================= H.265 RTP 打包与解包（RFC 7798） =======================
 
 H265Packetizer::H265Packetizer(size_t max_payload_len)
-    : max_payload_len_(std::max<size_t>(max_payload_len, 256)) {}
+    : max_payload_len_(std::clamp<size_t>(max_payload_len, 4, 65535)) {}
 
 std::vector<PacketizedPayload> H265Packetizer::PacketizeAnnexB(
     ArrayView<const uint8_t> bitstream,
@@ -488,7 +495,9 @@ std::optional<DepacketizedUnit> H265Depacketizer::ParsePayload(
     out.is_first_in_frame = true;
     out.nalu_type = kH265Ap;
     size_t offset = 2;
+    size_t units = 0;
     while (offset + 2 <= payload.size()) {
+      ++units;
       const uint16_t nalu_len = ReadBigEndian16(payload.data() + offset);
       offset += 2;
       if (nalu_len < 2 || offset + nalu_len > payload.size()) {
@@ -515,7 +524,7 @@ std::optional<DepacketizedUnit> H265Depacketizer::ParsePayload(
       AppendAnnexBNalu(payload.subview(offset, nalu_len), &out.annexb_bytes);
       offset += nalu_len;
     }
-    if (offset != payload.size()) {
+    if (units < 2 || offset != payload.size()) {
       return std::nullopt;
     }
     return out;
@@ -534,14 +543,15 @@ std::optional<DepacketizedUnit> H265Depacketizer::ParsePayload(
     out.is_fu_start = start_bit;
     out.is_fu_end = end_bit;
     out.nalu_type = orig_type;
+    out.fu_nalu_header = static_cast<uint16_t>(
+        (((payload[0] & 0x01) | (orig_type << 1)) << 8) | payload[1]);
     out.has_vps = (orig_type == kH265Vps);
     out.has_sps = (orig_type == kH265Sps);
     out.has_pps = (orig_type == kH265Pps);
     if (start_bit) {
       out.is_first_in_frame = true;
       out.is_keyframe = IsH265IrapSlice(orig_type);
-      const uint8_t rec_hdr0 =
-          static_cast<uint8_t>((payload[0] & 0x01) | (orig_type << 1));
+      const uint8_t rec_hdr0 = static_cast<uint8_t>(out.fu_nalu_header >> 8);
       const uint8_t rec_hdr1 = payload[1];
       out.annexb_bytes.insert(out.annexb_bytes.end(), kAnnexBStartCode,
                               kAnnexBStartCode + 4);
